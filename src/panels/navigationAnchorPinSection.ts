@@ -1,4 +1,4 @@
-import type { createIconButton } from "@foss-earth/ui/browser";
+import type { createIconButton } from "@g-ai/3d-ui/browser";
 import type { GlobeNavigationAnchors, NavigationAnchorStatus, PinnedPoint } from "../input/navigationAnchors.js";
 
 export interface NavigationAnchorPinSectionPorts {

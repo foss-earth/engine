@@ -1,4 +1,4 @@
-import type { SettingsRegistry } from "@foss-earth/ui/settings";
+import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
 import type { createMapCache } from "../browser/mapCache.js";
 
 /** The supplied existing Engine cache; presentation creates no storage service. */

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 import { NullEngine, Scene, FreeCamera, TransformNode, Vector3 } from "@babylonjs/core";
-import { createSettingsRegistry } from "@foss-earth/ui/settings";
+import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
 import { createFrameProfiler, createFrameProfileSession } from "@foss-earth/renderer/profiling";
 import { createBabylonRendererLifecycle } from "@foss-earth/renderer/babylon";
 import { RENDERER_PARAMETERS } from "@foss-earth/renderer/settings";

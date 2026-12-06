@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_GOOGLE_DETAIL_POLICY, type GoogleDetailPolicy, type RasterDetailPolicy } from "../src/terrain/mapDetailPolicy.js";
 import { createDetailDistribution } from "../src/terrain/detailDistribution.js";
-import { SETTINGS_STORAGE_KEY } from "@foss-earth/ui/settings";
+import { SETTINGS_STORAGE_KEY } from "@g-ai/3d-ui/settings";
 import { createMapDetailController as createMapDetailControllerCore, MAP_DETAIL_STORAGE_KEY, type MapDetailStorage, type MapDetailControllerOptions } from "../src/map/mapDetailController.js";
 
-import { createSettingsRegistry } from "@foss-earth/ui/settings";
+import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
 import { MAP_DETAIL_PARAMETERS } from "../src/settings/catalogue/map.js";
 import { createEngineMigrations } from "../src/settings/migrations.js";
 function createMapDetailController(options: Partial<MapDetailControllerOptions> = {}) {

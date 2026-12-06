@@ -1,4 +1,4 @@
-import type { ParameterSpec } from "@foss-earth/ui/settings";
+import type { ParameterSpec } from "@g-ai/3d-ui/settings";
 import { SEARCH_DEFAULTS } from "../../location/provider/searchDefaults.js";
 const LOCATION_TAB = "location";
 /** Place-lookup limits live at the bottom of the Location tab. */

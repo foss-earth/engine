@@ -1,12 +1,12 @@
-import type { ParameterSpec } from "@foss-earth/ui/settings";
-import { MAP_TAB } from "./map.js";
+import type { ParameterSpec } from "@g-ai/3d-ui/settings";
+import { BASEMAP_TAB } from "./map.js";
 
 const CONTROLLER = "src/terrain/autoDetail.ts";
 const REPLACED = "the quality profiles' automatic mode this replaces";
 
 function auto(spec: Omit<ParameterSpec, "home" | "appliesLive" | "source"> & { level?: "main" | "all" }): ParameterSpec {
   const { level, ...rest } = spec;
-  return { ...rest, home: { tab: MAP_TAB, section: "auto", level: level ?? "all" }, appliesLive: true, source: CONTROLLER };
+  return { ...rest, home: { tab: BASEMAP_TAB, section: "auto", level: level ?? "all" }, appliesLive: true, source: CONTROLLER };
 }
 
 /**

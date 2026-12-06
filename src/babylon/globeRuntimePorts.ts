@@ -1,5 +1,5 @@
 import type { AbstractMesh, Matrix, Scene, TransformNode } from "@babylonjs/core";
-import type { SettingsRegistry } from "@foss-earth/ui/settings";
+import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
 import type { RendererSelection, BabylonRendererLifecycle, FrameProfileSession } from "@foss-earth/renderer/babylon";
 import type { SkyRuntime } from "@foss-earth/sky/babylon";
 import type { NavigationHost } from "../navigation/navigationLease.js";
@@ -110,6 +110,8 @@ export interface GlobeRuntimeOptions {
   rasterBaseMap?: RasterBaseMapSource | null;
   getSurfaceHeightMeters?: (latDeg: number, lonDeg: number) => number | null;
   terrainSource?: TerrainSource;
+  /** Optional base URL for static `foss-earth/ocean-data` coastline & bathymetry supertiles. */
+  oceanDataBaseUrl?: string;
   /** Retired quality profiles are ignored for compatibility. */ rasterQuality?: unknown;
   rasterImagery?: "atlas" | "legacy";
   terrainPerformanceCapture?: TerrainPerformanceCapture;

@@ -25,7 +25,7 @@ The 15 required direct prerequisites must match the current Engine package sourc
 
 | Package | Current source version |
 | --- | --- |
-| `@foss-earth/engine`, `@foss-earth/ui`, `@foss-earth/renderer`, `@foss-earth/images`, `@foss-earth/sky`, `@felipegalind0/gamepad-tools` | 0.1.0 each |
+| `@foss-earth/engine`, `@g-ai/3d-ui`, `@foss-earth/renderer`, `@foss-earth/images`, `@foss-earth/sky`, `@felipegalind0/gamepad-tools` | 0.1.0 each |
 | `@babylonjs/core` | 8.56.2 |
 | `3d-tiles-renderer` | 0.4.24 |
 | `react`, `react-dom` | 19.2.6 each |

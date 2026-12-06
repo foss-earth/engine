@@ -1,4 +1,4 @@
-import type { ParameterSpec } from "@foss-earth/ui/settings";
+import type { ParameterSpec } from "@g-ai/3d-ui/settings";
 import { DEFAULT_POI_REFINEMENT_POLICY } from "../../sprites/core.js";
 import { DEFAULT_DOT_TEXTURE_SIZE, DEFAULT_SPRITE_CAPACITY } from "../../sprites/types.js";
 import { DEFAULT_HORIZON_MARGIN } from "../../perf/culling.js";

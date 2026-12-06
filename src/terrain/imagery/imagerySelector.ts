@@ -74,6 +74,8 @@ export interface ImagerySurface {
   heightsAt?(coordinates: Float64Array): Float64Array;
   /** Conservative height bounds of a region from adopted terrain or coarse data. */
   boundsFor(tile: TileId): { min: number; max: number };
+  /** True when the whole tile is sea-level ocean rendered procedurally, so no imagery tile is needed. */
+  isSea?(tile: TileId): boolean;
   /**
    * Changes whenever a height or bound this surface reports may change. When
    * given with `heightsAt`, the heights at points on a 65x65 lattice over each
@@ -196,6 +198,8 @@ export interface ImageryPlanLeaf {
    * it has this one: a resident ancestor stands in, and it is not requested.
    */
   presumedMissing: boolean;
+  /** True when the whole region is rendered as a procedural ocean surface without imagery. */
+  sea?: boolean;
 }
 
 /**
@@ -302,6 +306,7 @@ interface Evaluated {
   presumedMissing: boolean;
   /** A budget stopped it although resident imagery the last plan showed lies below it. */
   reduced: boolean;
+  sea: boolean;
 }
 
 /**
@@ -714,7 +719,7 @@ function unmeasured(tile: TileId, outside: boolean): Evaluated {
   return {
     tile, key: tileKey(tile), visible: false, footprint: 0, priority: 0, physicalFootprint: 0, screenArea: 0, outsideCoverage: outside,
     limit: null, shortfall: null, extraPages: 0, bindingLevel: null, inFocus: false,
-    unproven: false, pastMissing: false, presumedMissing: false, reduced: false,
+    unproven: false, pastMissing: false, presumedMissing: false, reduced: false, sea: false,
   };
 }
 
@@ -1111,6 +1116,7 @@ function gatherEvidence(input: ImagerySelectionInput, sourceKey: string, previou
   // The finest resident ancestor of each node walked, or null for none.
   const standIn = new Map<string, TileId | null>();
   for (const leaf of previous.leaves) {
+    if (leaf.sea) continue;
     if (availability.isResident(leaf.imageKey)) {
       addPath(leaf.tile);
       continue;
@@ -1181,6 +1187,13 @@ export function createImagerySelector(clockPort: () => number): ImagerySelector 
       next.coverage.push(tile);
       const evaluated = evaluate(next, tile);
       if (!evaluated.visible) continue;
+      if (input.surface.isSea?.(tile)) {
+        evaluated.sea = true;
+        evaluated.presumedMissing = true;
+        remember(next, evaluated, false, null);
+        next.leaves.push(evaluated);
+        continue;
+      }
       next.leafCount += 1;
       heapPush(next.heap, evaluated);
     }
@@ -1206,6 +1219,15 @@ export function createImagerySelector(clockPort: () => number): ImagerySelector 
   function decide(current: Job, node: Evaluated): { split: boolean; coarsenSince: number | null } {
     const { input } = current;
     node.pastMissing = false;
+    // Whole-tile ocean is shaded procedurally at sea level: stop immediately
+    // without waiting on hysteresis or requesting imagery or merge candidates.
+    if (node.sea || input.surface.isSea?.(node.tile)) {
+      node.sea = true;
+      node.presumedMissing = true;
+      node.limit = null;
+      node.shortfall = null;
+      return { split: false, coarsenSince: null };
+    }
     // Below an image the source does not have, go on only toward imagery
     // already resident, or under an image of this node's own. Nothing else
     // there is requested.
@@ -1334,7 +1356,14 @@ export function createImagerySelector(clockPort: () => number): ImagerySelector 
         }
         if (split) {
           children = childTiles(node.tile).map(child => evaluate(current, child));
-          const visible = children.filter(child => child.visible).length;
+          let visible = 0;
+          let pagedVisible = 0;
+          for (const child of children) {
+            if (!child.visible) continue;
+            visible += 1;
+            if (input.surface.isSea?.(child.tile)) child.sea = true;
+            else pagedVisible += 1;
+          }
           if (visible === 0) {
             // The hull was conservative and no child is actually in view: keep
             // the node, so a finer target never drops coverage it had, but it
@@ -1344,16 +1373,17 @@ export function createImagerySelector(clockPort: () => number): ImagerySelector 
             node.priority = 0;
             node.physicalFootprint = 0;
             node.screenArea = 0;
-          } else if (current.leafCount - 1 + visible > input.maxPages) {
+          } else if (current.leafCount - 1 + pagedVisible > input.maxPages) {
             split = false;
             node.limit = "memory";
             node.shortfall = "pages";
-            node.extraPages = visible - 1;
+            node.extraPages = Math.max(1, pagedVisible - 1);
             node.reduced = leadsToResident(current, node);
           }
         }
         remember(current, node, split, coarsenSince);
         if (!split) {
+          if (node.sea) current.leafCount = Math.max(0, current.leafCount - 1);
           current.leaves.push(node);
           continue;
         }
@@ -1366,6 +1396,12 @@ export function createImagerySelector(clockPort: () => number): ImagerySelector 
         const unproven = node.unproven || node.pastMissing;
         for (const child of children) {
           if (!child.visible) continue;
+          if (child.sea) {
+            child.presumedMissing = true;
+            remember(current, child, false, null);
+            current.leaves.push(child);
+            continue;
+          }
           child.unproven = unproven;
           current.leafCount += 1;
           heapPush(current.heap, child);
@@ -1383,7 +1419,8 @@ export function createImagerySelector(clockPort: () => number): ImagerySelector 
     const reduced = { pages: 0, nodes: 0 };
     let morePages = 0;
     let finestBinding = Infinity, coarsestBinding = -Infinity;
-    let pages = current.leaves.length;
+    let pages = 0;
+    for (const node of current.leaves) if (!node.sea) pages += 1;
     // Leaves come out in footprint order, so variant pages go where they help most.
     for (const node of current.leaves) {
       let limit = node.limit;
@@ -1391,7 +1428,7 @@ export function createImagerySelector(clockPort: () => number): ImagerySelector 
       let extraPages = node.extraPages;
       let variant: string | null = null;
       let footprintPx = node.physicalFootprint;
-      let imagePages = 1;
+      let imagePages = node.sea ? 0 : 1;
       const standardMissing = input.availability.isMissing(imageKey(input.source, node.tile, null));
       const atCeiling = node.tile.z >= input.source.maxLevel || limit === "source";
       // Cartographic leaves meet the physical sampling target with verified
@@ -1420,18 +1457,20 @@ export function createImagerySelector(clockPort: () => number): ImagerySelector 
           if (footprintPx <= current.physicalTarget) break;
         }
       }
-      // A missing image is the source's limit, unless this device's budget
-      // or binding is what stops refinement toward imagery below it.
-      if (variant === null && standardMissing && (limit === null || limit === "source")) {
-        limit = "source";
-        shortfall = "missing";
-      }
-      if (limit === null && footprintPx > current.physicalTarget && Number.isFinite(footprintPx)) {
-        // A cartographic level is chosen for readable scale, so sampling
-        // density it cannot reach at that level is the source's limit.
-        if (current.cartographic || atCeiling) {
+      if (!node.sea) {
+        // A missing image is the source's limit, unless this device's budget
+        // or binding is what stops refinement toward imagery below it.
+        if (variant === null && standardMissing && (limit === null || limit === "source")) {
           limit = "source";
-          shortfall = atCeiling ? "ceiling" : "density";
+          shortfall = "missing";
+        }
+        if (limit === null && footprintPx > current.physicalTarget && Number.isFinite(footprintPx)) {
+          // A cartographic level is chosen for readable scale, so sampling
+          // density it cannot reach at that level is the source's limit.
+          if (current.cartographic || atCeiling) {
+            limit = "source";
+            shortfall = atCeiling ? "ceiling" : "density";
+          }
         }
       }
       // Only what is on screen limits what the user sees.
@@ -1458,6 +1497,7 @@ export function createImagerySelector(clockPort: () => number): ImagerySelector 
         shortfall,
         inFocus: node.inFocus,
         presumedMissing: node.presumedMissing,
+        ...(node.sea ? { sea: true } : {}),
       });
     }
     memory = current.nextMemory;

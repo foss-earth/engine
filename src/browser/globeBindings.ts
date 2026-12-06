@@ -4,7 +4,7 @@ import type { ImageSessionBroker } from "@foss-earth/images";
 import { createCanvasRgbaSurface, type ImageTransferLimits } from "@foss-earth/images/browser";
 import { checkUntilSettled, type ReadinessPolicy, type ReadinessTimers } from "@foss-earth/renderer";
 import { whenMeshesReady, type RendererSelection, type createNativeImageResources } from "@foss-earth/renderer/babylon";
-import type { SettingsRegistry } from "@foss-earth/ui/settings";
+import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
 import { createTerrainTileLoader, type TerrainLoaderLimits } from "../terrain/terrainLoader.js";
 import { createTerrainImageDecodeLimits, loadGlobeAnchorRotationPreference, saveGlobeAnchorRotationPreference } from "../settings/index.js";
 import { createBoundedMapTextureLoader } from "../babylon/imagery/boundedMapTextureLoader.js";

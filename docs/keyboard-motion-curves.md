@@ -1,6 +1,6 @@
 # Keyboard motion curves and additive forces
 
-The map's Navigation tab tunes WASD pan, Q/E heading, F/R pitch and Shift/Control zoom (in/out), matching 0SFS throttle controls.
+The map's Navigation tab tunes WASD pan, Q/E heading, F/R pitch and +/− zoom (in/out). The equals key zooms in as well.
 T/G zoom is available through the opt-in Enable T/G zoom toggle.
 Each retains its 0.2 default sensitivity. Keyboard controls now have an
 acceleration duration and shape plus a slowdown duration and shape. Values

@@ -1,0 +1,339 @@
+import { geodeticToEcef } from "../camera/cameraMath.js";
+import type { BuildingFootprint, RoadLine } from "./openMapTiles.js";
+import { ROAD_KINDS, roadColor, roadVisible, strokeMeters, type RoadKind } from "./style.js";
+import { tilePointToLonLat, type Ecef, type TileCoord } from "./tileMath.js";
+import { triangulateFootprint } from "./triangulate.js";
+
+export interface MeshData {
+  origin: Ecef;
+  positions: Float32Array;
+  indices: Uint32Array;
+  color: [number, number, number, number];
+  vertexCount: number;
+  triangleCount: number;
+}
+
+const VERTEX_BUDGET = 16_000;
+const scratch = { x: 0, y: 0, z: 0 };
+
+interface Group {
+  color: [number, number, number, number];
+  positions: number[];
+  indices: number[];
+}
+
+function colorKey(color: readonly [number, number, number, number]): string {
+  return `${Math.round(color[0] * 255)},${Math.round(color[1] * 255)},${Math.round(color[2] * 255)}`;
+}
+
+function finish(origin: Ecef, groups: ReadonlyMap<string, Group>): MeshData[] {
+  const meshes: MeshData[] = [];
+  for (const group of groups.values()) {
+    if (group.indices.length < 3) continue;
+    meshes.push({
+      origin,
+      positions: Float32Array.from(group.positions),
+      indices: Uint32Array.from(group.indices),
+      color: group.color,
+      vertexCount: group.positions.length / 3,
+      triangleCount: group.indices.length / 3,
+    });
+  }
+  return meshes;
+}
+
+export function meshBytes(meshes: readonly MeshData[]): number {
+  let bytes = 0;
+  for (const mesh of meshes) bytes += mesh.positions.byteLength + mesh.indices.byteLength;
+  return bytes;
+}
+
+export function vertexCount(meshes: readonly MeshData[]): number {
+  let count = 0;
+  for (const mesh of meshes) count += mesh.vertexCount;
+  return count;
+}
+
+function tileOrigin(tile: TileCoord): Ecef {
+  const center = tilePointToLonLat(tile, 0.5, 0.5, 1);
+  return geodeticToEcef(center.latDeg * Math.PI / 180, center.lonDeg * Math.PI / 180, 0);
+}
+
+function at(tile: TileCoord, extent: number, x: number, y: number, height: number, out: Ecef): Ecef {
+  const point = tilePointToLonLat(tile, x, y, extent);
+  return geodeticToEcef(point.latDeg * Math.PI / 180, point.lonDeg * Math.PI / 180, height, out);
+}
+
+function decimate(line: Int16Array, maxPoints: number): Int16Array {
+  const points = line.length / 2;
+  if (points <= maxPoints) return line;
+  const out = new Int16Array(maxPoints * 2);
+  for (let i = 0; i < maxPoints; i++) {
+    const source = i === maxPoints - 1 ? points - 1 : Math.round((i * (points - 1)) / (maxPoints - 1));
+    out[i * 2] = line[source * 2];
+    out[i * 2 + 1] = line[source * 2 + 1];
+  }
+  return out;
+}
+
+function liftMeters(brunnel: "" | "bridge" | "tunnel", layer: number, roadLift: number): number {
+  const lift = Math.max(0, roadLift);
+  const stack = Math.max(0, layer) * 3;
+  if (brunnel === "tunnel") return 0.4 + stack;
+  if (brunnel === "bridge") return lift + 8 + stack;
+  return lift + stack;
+}
+
+function raise(points: Ecef[], meters: number): void {
+  if (!(meters > 0)) return;
+  for (const point of points) {
+    const radius = Math.hypot(point.x, point.y, point.z) || 1;
+    point.x += point.x / radius * meters;
+    point.y += point.y / radius * meters;
+    point.z += point.z / radius * meters;
+  }
+}
+
+/** A road can follow a hill. It cannot ramp up the side of a building between two lower samples. */
+function hugGround(points: Ecef[]): void {
+  if (points.length < 3) return;
+  const radii = new Float64Array(points.length);
+  for (let i = 0; i < points.length; i++) radii[i] = Math.hypot(points[i].x, points[i].y, points[i].z);
+  const pull = (from: number, to: number): void => {
+    const previous = points[from];
+    const next = points[to];
+    const run = Math.hypot(next.x - previous.x, next.y - previous.y, next.z - previous.z);
+    const allowed = radii[from] + Math.max(2, run * 0.22);
+    if (radii[to] <= allowed) return;
+    const scale = allowed / radii[to];
+    next.x *= scale;
+    next.y *= scale;
+    next.z *= scale;
+    radii[to] = allowed;
+  };
+  for (let i = 1; i < points.length; i++) pull(i - 1, i);
+  for (let i = points.length - 2; i >= 0; i--) pull(i + 1, i);
+}
+
+function addRibbon(group: Group, origin: Ecef, points: readonly Ecef[], halfWidth: number): void {
+  const count = points.length;
+  if (count < 2) return;
+  const base = group.positions.length / 3;
+  let prevX = 0;
+  let prevY = 0;
+  let prevZ = 0;
+  let haveSide = false;
+  for (let i = 0; i < count; i++) {
+    const prev = points[Math.max(0, i - 1)];
+    const next = points[Math.min(count - 1, i + 1)];
+    let tx = next.x - prev.x;
+    let ty = next.y - prev.y;
+    let tz = next.z - prev.z;
+    const tlen = Math.hypot(tx, ty, tz) || 1;
+    tx /= tlen;
+    ty /= tlen;
+    tz /= tlen;
+    const px = points[i].x;
+    const py = points[i].y;
+    const pz = points[i].z;
+    const ulen = Math.hypot(px, py, pz) || 1;
+    const ux = px / ulen;
+    const uy = py / ulen;
+    const uz = pz / ulen;
+    let sx = uy * tz - uz * ty;
+    let sy = uz * tx - ux * tz;
+    let sz = ux * ty - uy * tx;
+    let sl = Math.hypot(sx, sy, sz);
+    if (sl < 1e-6) {
+      sx = -uy;
+      sy = ux;
+      sz = 0;
+      sl = Math.hypot(sx, sy, sz) || 1;
+    }
+    sx /= sl;
+    sy /= sl;
+    sz /= sl;
+    if (haveSide && sx * prevX + sy * prevY + sz * prevZ < 0) {
+      sx = -sx;
+      sy = -sy;
+      sz = -sz;
+    }
+    prevX = sx;
+    prevY = sy;
+    prevZ = sz;
+    haveSide = true;
+    group.positions.push(
+      px + sx * halfWidth - origin.x, py + sy * halfWidth - origin.y, pz + sz * halfWidth - origin.z,
+      px - sx * halfWidth - origin.x, py - sy * halfWidth - origin.y, pz - sz * halfWidth - origin.z,
+    );
+  }
+  for (let i = 0; i < count - 1; i++) {
+    const a = base + i * 2;
+    group.indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+  }
+}
+
+/** Classed road ribbons in local ECEF, widest highways first when a tile is over budget. */
+export function buildRoadMeshes(
+  tile: TileCoord,
+  roads: readonly RoadLine[],
+  extent: number,
+  zoom: number,
+  metersPerPixelValue: number,
+  heightAt: (latDeg: number, lonDeg: number) => number,
+  roadLiftMeters = 0,
+): MeshData[] {
+  const origin = tileOrigin(tile);
+  const groups = new Map<string, Group>();
+  let estimate = 0;
+  for (const road of roads) for (const line of road.lines) estimate += line.length / 2;
+  const ordered = estimate > 4000
+    ? roads.slice().sort((a, b) => ROAD_KINDS.indexOf(a.kind) - ROAD_KINDS.indexOf(b.kind))
+    : roads;
+  let vertices = 0;
+  const center: Ecef[] = [];
+  for (const road of ordered) {
+    if (!roadVisible(road.kind, zoom) || vertices >= VERTEX_BUDGET) continue;
+    const color = roadColor(road.kind, road.brunnel);
+    const key = colorKey(color);
+    let group = groups.get(key);
+    if (!group) {
+      group = { color, positions: [], indices: [] };
+      groups.set(key, group);
+    }
+    const width = strokeMeters(road.kind, metersPerPixelValue) * (road.narrow ? 0.7 : 1);
+    const lift = liftMeters(road.brunnel, road.layer, roadLiftMeters);
+    for (const source of road.lines) {
+      const line = decimate(source, 64);
+      center.length = 0;
+      for (let i = 0; i < line.length; i += 2) {
+        const ll = tilePointToLonLat(tile, line[i], line[i + 1], extent);
+        const point = at(tile, extent, line[i], line[i + 1], heightAt(ll.latDeg, ll.lonDeg), { x: 0, y: 0, z: 0 });
+        const previous = center[center.length - 1];
+        if (previous && Math.hypot(point.x - previous.x, point.y - previous.y, point.z - previous.z) < 0.4) continue;
+        center.push(point);
+      }
+      if (road.brunnel !== "bridge") hugGround(center);
+      raise(center, lift);
+      if (center.length < 2 || vertices + center.length * 2 > VERTEX_BUDGET) continue;
+      addRibbon(group, origin, center, width * 0.5);
+      vertices += center.length * 2;
+    }
+  }
+  return finish(origin, groups);
+}
+
+function shade(height: number): [number, number, number, number] {
+  const t = Math.round(Math.min(1, height / 120) * 5) / 5;
+  return [0.58 + 0.24 * t, 0.6 + 0.2 * t, 0.64 + 0.16 * t, 1];
+}
+
+/** Extruded footprints. Each corner sits on the sampled ground; the roof is that height along the normal. */
+export function buildBuildingMeshes(
+  tile: TileCoord,
+  footprints: readonly BuildingFootprint[],
+  extent: number,
+  heightAt: (latDeg: number, lonDeg: number) => number,
+): MeshData[] {
+  const origin = tileOrigin(tile);
+  const groups = new Map<string, Group>();
+  let vertices = 0;
+  for (const footprint of footprints) {
+    if (vertices >= VERTEX_BUDGET) break;
+    const poly = triangulateFootprint(footprint.outer, footprint.holes);
+    if (!poly) continue;
+    const color = shade(footprint.height - footprint.minHeight);
+    const key = colorKey(color);
+    let group = groups.get(key);
+    if (!group) {
+      group = { color, positions: [], indices: [] };
+      groups.set(key, group);
+    }
+    const count = poly.x.length;
+    if (vertices + count * 2 > VERTEX_BUDGET) continue;
+    const base = group.positions.length / 3;
+    for (let i = 0; i < count; i++) {
+      const ll = tilePointToLonLat(tile, poly.x[i], poly.y[i], extent);
+      const ground = heightAt(ll.latDeg, ll.lonDeg);
+      const low = at(tile, extent, poly.x[i], poly.y[i], ground + footprint.minHeight, scratch);
+      group.positions.push(low.x - origin.x, low.y - origin.y, low.z - origin.z);
+      const high = at(tile, extent, poly.x[i], poly.y[i], ground + footprint.height, scratch);
+      group.positions.push(high.x - origin.x, high.y - origin.y, high.z - origin.z);
+    }
+    for (let i = 0; i < poly.triangles.length; i += 3) {
+      group.indices.push(base + poly.triangles[i] * 2 + 1, base + poly.triangles[i + 1] * 2 + 1, base + poly.triangles[i + 2] * 2 + 1);
+    }
+    for (let i = 0; i < count; i++) {
+      const j = (i + 1) % count;
+      const a = base + i * 2;
+      const b = base + j * 2;
+      group.indices.push(a, b, b + 1, a, b + 1, a + 1);
+    }
+    vertices += count * 2;
+  }
+  return finish(origin, groups);
+}
+
+/**
+ * Four camera-facing corners, written into `out` at `offset` as twelve floats.
+ * Positions are offsets from `origin`. No allocations.
+ */
+export function writeBillboardQuad(
+  anchor: Ecef,
+  origin: Ecef,
+  eye: Ecef,
+  cameraUp: Ecef,
+  halfW: number,
+  halfH: number,
+  lift: number,
+  shiftUp: number,
+  out: Float32Array,
+  offset: number,
+): void {
+  let fx = eye.x - anchor.x;
+  let fy = eye.y - anchor.y;
+  let fz = eye.z - anchor.z;
+  const fl = Math.hypot(fx, fy, fz) || 1;
+  fx /= fl;
+  fy /= fl;
+  fz /= fl;
+  let rx = cameraUp.y * fz - cameraUp.z * fy;
+  let ry = cameraUp.z * fx - cameraUp.x * fz;
+  let rz = cameraUp.x * fy - cameraUp.y * fx;
+  let rl = Math.hypot(rx, ry, rz);
+  if (rl < 1e-5) {
+    rx = -anchor.y;
+    ry = anchor.x;
+    rz = 0;
+    rl = Math.hypot(rx, ry, rz) || 1;
+  }
+  rx /= rl;
+  ry /= rl;
+  rz /= rl;
+  let ux = fy * rz - fz * ry;
+  let uy = fz * rx - fx * rz;
+  let uz = fx * ry - fy * rx;
+  const ul = Math.hypot(ux, uy, uz) || 1;
+  ux /= ul;
+  uy /= ul;
+  uz /= ul;
+  const ox = anchor.x - origin.x + fx * lift + ux * shiftUp;
+  const oy = anchor.y - origin.y + fy * lift + uy * shiftUp;
+  const oz = anchor.z - origin.z + fz * lift + uz * shiftUp;
+  out[offset] = ox - rx * halfW - ux * halfH;
+  out[offset + 1] = oy - ry * halfW - uy * halfH;
+  out[offset + 2] = oz - rz * halfW - uz * halfH;
+  out[offset + 3] = ox + rx * halfW - ux * halfH;
+  out[offset + 4] = oy + ry * halfW - uy * halfH;
+  out[offset + 5] = oz + rz * halfW - uz * halfH;
+  out[offset + 6] = ox + rx * halfW + ux * halfH;
+  out[offset + 7] = oy + ry * halfW + uy * halfH;
+  out[offset + 8] = oz + rz * halfW + uz * halfH;
+  out[offset + 9] = ox - rx * halfW + ux * halfH;
+  out[offset + 10] = oy - ry * halfW + uy * halfH;
+  out[offset + 11] = oz - rz * halfW + uz * halfH;
+}
+
+export function roadKindOrder(kind: RoadKind): number {
+  return ROAD_KINDS.indexOf(kind);
+}

@@ -20,8 +20,8 @@ import {
 } from "../terrain/mapDetailPolicy.js";
 import { copyDetailDistribution } from "../terrain/detailDistribution.js";
 import type { ImageryConstraint } from "../terrain/imagery/imageryConstraints.js";
-import type { SettingsRegistry, SettingsStorage } from "@foss-earth/ui/settings";
-import type { NumberRange, ParameterValue } from "@foss-earth/ui/settings";
+import type { SettingsRegistry, SettingsStorage } from "@g-ai/3d-ui/settings";
+import type { NumberRange, ParameterValue } from "@g-ai/3d-ui/settings";
 
 /**
  * @deprecated The record before the settings registry. It is migrated once into

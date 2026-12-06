@@ -1,4 +1,5 @@
 import { Constants, Mesh, ShaderLanguage, ShaderMaterial, VertexBuffer, type Scene } from "@babylonjs/core";
+import { isPaniniWarped } from "@foss-earth/renderer/babylon";
 import { cssRectToClip, type ClipRect, type CssBox } from "./uiCover.js";
 import { worldViewportClientRect } from "../browser/worldViewport.js";
 
@@ -105,6 +106,7 @@ export function coveredWorldClips(canvas: HTMLCanvasElement): ClipRect[] {
  * A camera viewport is one rectangle and cannot punch several windows out of a full-screen pass.
  * Split's world viewport excludes its windows; only its opaque bottom toolbar needs this mask.
  * A stereo camera, such as a VR headset's eyes, sees past the page's windows and toolbar.
+ * A Panini view draws the whole world, since its warp would move the masked pixels into view.
  */
 export function attachWorldOcclusion(scene: Scene, canvas: HTMLCanvasElement): { dispose(): void } {
   const draws = scene.onBeforeDrawPhaseObservable;
@@ -148,6 +150,8 @@ export function attachWorldOcclusion(scene: Scene, canvas: HTMLCanvasElement): {
     if (failed) return;
     const camera = scene.activeCamera;
     if (camera && (camera.isRigCamera || camera.rigCameras.length > 0)) return;
+    // A warped view moves the masked pixels out from under the windows.
+    if (camera && isPaniniWarped(camera)) return;
     try {
       const covers = coveredWorldClips(canvas);
       if (covers.length === 0) return;

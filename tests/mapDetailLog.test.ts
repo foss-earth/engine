@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
-import type { GameLogEntry } from "@foss-earth/ui/browser";
+import type { GameLogEntry } from "@g-ai/3d-ui/browser";
 import { connectMapDetailLog } from "../src/map/mapDetailLog.js";
 import type { RasterDetailFeedback } from "../src/map/runtimeContracts.js";
 import type { ImageryConstraint } from "../src/terrain/imagery/imageryConstraints.js";
-import { createSettingsRegistry, type SettingsRegistry } from "@foss-earth/ui/settings";
+import { createSettingsRegistry, type SettingsRegistry } from "@g-ai/3d-ui/settings";
 import { MAP_LOADING_PARAMETERS } from "../src/settings/catalogue/loading.js";
 
 function connect(settings?: SettingsRegistry) {

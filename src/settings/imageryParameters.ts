@@ -1,4 +1,4 @@
-import type { SettingsRegistry } from "@foss-earth/ui/settings";
+import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
 import type { ImageryTuning } from "../babylon/imagery/createImageryRuntime.js";
 import type { ImageryResourceLimits } from "../terrain/imagery/imageryResidency.js";
 

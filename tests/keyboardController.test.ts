@@ -16,15 +16,23 @@ it("holds navigation keys, preserves typing and shortcuts, and clears on blur an
   key("keydown", "KeyW"); callback(0);
   expect(camera.panBy).toHaveBeenCalledWith(0, expect.any(Number), 800);
   expect(camera.panBy.mock.calls[0][1]).toBeLessThan(0);
-  key("keydown", "ShiftLeft", { shiftKey: true });
+  key("keydown", "Equal", { key: "=" });
   key("keydown", "KeyE"); key("keydown", "KeyR"); callback(16);
   expect(camera.zoomBy).toHaveBeenCalledWith(expect.any(Number));
   expect(camera.zoomBy.mock.calls[0][0]).toBeLessThan(1);
   expect(camera.orbitBy).toHaveBeenCalledWith(expect.any(Number), expect.any(Number));
   expect(camera.orbitBy.mock.calls[0].every(n => n > 0)).toBe(true);
   window.dispatchEvent(new Event("blur"));
-  camera.panBy.mockClear(); camera.orbitBy.mockClear(); callback(32);
+  camera.panBy.mockClear(); camera.orbitBy.mockClear(); camera.zoomBy.mockClear(); callback(32);
   expect(camera.panBy).not.toHaveBeenCalled(); expect(camera.orbitBy).not.toHaveBeenCalled();
+  expect(key("keydown", "ShiftLeft", { key: "Shift", shiftKey: true })).toBe(true);
+  expect(key("keydown", "ControlLeft", { key: "Control", ctrlKey: true })).toBe(true);
+  expect(key("keydown", "Equal", { key: "=", ctrlKey: true })).toBe(true);
+  expect(camera.zoomBy).not.toHaveBeenCalled();
+  expect(key("keydown", "NumpadAdd")).toBe(false);
+  callback(48);
+  expect(camera.zoomBy.mock.calls.at(-1)?.[0]).toBeLessThan(1);
+  key("keyup", "NumpadAdd");
   expect(key("keydown", "KeyW", { metaKey: true })).toBe(true);
   const input = document.createElement("input"); document.body.append(input); input.focus();
   expect(key("keydown", "KeyW")).toBe(true);
@@ -34,7 +42,7 @@ it("holds navigation keys, preserves typing and shortcuts, and clears on blur an
 });
 
 
-it("uses Shift/Control zoom, gates T/G behind opt-in, and keeps keyboard force while swiping with Cmd", () => {
+it("uses +/− zoom, gates T/G behind opt-in, and keeps keyboard force while swiping with Cmd", () => {
   let callback: FrameRequestCallback = () => {};
   const raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation(fn => { callback = fn; return 1; });
   vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
@@ -46,13 +54,15 @@ it("uses Shift/Control zoom, gates T/G behind opt-in, and keeps keyboard force w
   const detach = attachKeyboardController(canvas, camera, window, () => rates);
   const key = (type: string, code: string, extra = {}) => document.dispatchEvent(new KeyboardEvent(type, { code, cancelable: true, ...extra }));
   expect(key("keydown", "KeyT")).toBe(true);
+  expect(key("keydown", "ShiftLeft", { key: "Shift", shiftKey: true })).toBe(true);
+  expect(key("keydown", "Minus", { key: "-", ctrlKey: true })).toBe(true);
   expect(raf).not.toHaveBeenCalled();
-  key("keydown", "ShiftLeft", { shiftKey: true }); callback(0);
+  key("keydown", "Equal", { key: "+" }); callback(0);
   expect(camera.motion().zoom.log).toBeLessThan(0);
-  key("keyup", "ShiftLeft"); callback(100);
-  key("keydown", "ControlLeft", { ctrlKey: true }); callback(120);
+  key("keyup", "Equal", { key: "=" }); callback(100);
+  key("keydown", "Minus", { key: "-" }); callback(120);
   expect(camera.motion().zoom.log).toBeGreaterThan(0);
-  key("keyup", "ControlLeft"); callback(220); callback(270);
+  key("keyup", "Minus", { key: "_" }); callback(220); callback(270);
   rates.keyboardTGZoomEnabled = 1;
   key("keydown", "KeyT"); callback(300);
   expect(camera.motion().zoom.log).toBeLessThan(0);

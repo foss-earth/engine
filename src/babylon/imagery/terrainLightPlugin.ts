@@ -41,6 +41,32 @@ export interface TerrainLightingAdapter {
   createMaterialPlugin(material: Material): TerrainLightingMaterialPlugin;
 }
 
+export interface TerrainAerialPerspective {
+  /** RGBA16F transfer lookup with 64 view-zenith rows per band and 32 distance samples. */
+  lutTexture: BaseTexture;
+  /** Observer position in scene coordinates before floating-origin subtraction, m. */
+  eyePosition: Vec3;
+  /** Live radius in the atmospheric model, separate from the radius baked into the LUT. */
+  eyeRadiusMeters?: number;
+  /** Unit vector radially outward from Earth centre at the observer, in scene coordinates. */
+  eyeUp: Vec3;
+  /** Unit vector toward the Sun in scene coordinates. */
+  sunDirection: Vec3;
+  /** [builtEyeRadiusMeters, builtHorizonMu, solarIlluminanceOverWhiteDivFp16, clusterEndFlag]. */
+  params: readonly [number, number, number, number];
+}
+export interface TerrainSurfaceLighting {
+  /** Unit vector in the scene towards the dominant surface light (Sun, or Moon at night). */
+  directDirection: Vec3;
+  /** Direct illuminance on a surface facing the light at sea level, over white, in each band. */
+  directColor: Readonly<Rgb>;
+  /** Diffuse sky radiance on a level surface at sea level (E_sky / π), over white, in each band. */
+  skyColor: Readonly<Rgb>;
+  /** Ground bounce luminance from below at sea level, over white, in each band. */
+  groundColor: Readonly<Rgb>;
+  /** Reciprocal of `sky.surface.albedoScale`, to convert local light factors to irradiance / π for PBR albedo. */
+  localLightScale: number;
+}
 export interface TerrainLighting {
   perPoint: boolean;
   /** The Earth's centre in the scene's coordinates, m: a pixel's up is its direction from here. */
@@ -64,6 +90,10 @@ export interface TerrainLighting {
   table: Float32Array;
   /** The night lights, read from the map `setTerrainNightLightMap` sets; none when null or absent. */
   night?: TerrainNightLighting | null;
+  /** Surface-anchored lighting for lit PBR terrain materials; absent leaves lit PBR on scene lights. */
+  surfaceLit?: TerrainSurfaceLighting | null;
+  /** Finite-segment aerial perspective for terrain; absent or null disables distance haze. */
+  aerial?: TerrainAerialPerspective | null;
 }
 export interface TerrainNightLighting {
   /** Unit vectors in the scene along the Earth's x, y and z axes, which place a pixel on the map. */
@@ -123,6 +153,10 @@ class TerrainLightDefines extends MaterialDefines {
   TERRAIN_LIGHT_PER_POINT = false;
   /** Night lights read from a map of the radiance a satellite saw, at each pixel's place. */
   TERRAIN_NIGHT_LIGHTS = false;
+  /** Lit PBR terrain material shaded by surface-anchored direct, sky and ground light instead of camera-altitude scene lights. */
+  TERRAIN_LIGHT_LIT = false;
+  /** Finite-segment atmospheric haze (transmittance + in-scatter) in linear light. */
+  TERRAIN_AERIAL_PERSPECTIVE = false;
 }
 
 
@@ -212,8 +246,14 @@ function setTerrainLighting(scene: Scene, lighting: TerrainLighting | null): boo
   const previous = light.lighting;
   if (previous === lighting) return false;
   const hadNight = hasNightLights(light);
+  const hadSurfaceLit = Boolean(previous?.surfaceLit);
+  const hadAerial = Boolean(previous?.aerial);
   light.lighting = lighting;
-  if ((previous === null) !== (lighting === null) || (previous && lighting && previous.perPoint !== lighting.perPoint) || hadNight !== hasNightLights(light)) {
+  if ((previous === null) !== (lighting === null)
+    || (previous && lighting && previous.perPoint !== lighting.perPoint)
+    || hadNight !== hasNightLights(light)
+    || hadSurfaceLit !== Boolean(lighting?.surfaceLit)
+    || hadAerial !== Boolean(lighting?.aerial)) {
     for (const plugin of light.plugins) plugin.markAllDefinesAsDirty();
   }
   return true;
@@ -312,12 +352,15 @@ function isUnlitMaterial(material: Material): boolean {
 
 /**
  * The material policy for terrain whose materials its source decides, such
- * as Google 3D Tiles: an unlit material is shown under the scene's terrain
- * light, as 2D map imagery is, and a lit one is left to the scene's lights.
- * Returns whether it attached the light; at most once a material.
+ * as Google 3D Tiles: unlit materials are shown under the terrain light factor
+ * as 2D map imagery is, and lit PBR terrain materials receive surface-anchored
+ * direct, sky and ground lighting so terrain brightness stays invariant to
+ * camera altitude while aircraft stay on the scene's altitude-specific lights.
+ * Returns whether it attached the plugin; at most once a material.
  */
 function followTerrainLight(material: Material): boolean {
-  if (!isUnlitMaterial(material) || material.pluginManager?.getPlugin(PLUGIN_NAME)) return false;
+  const supported = isUnlitMaterial(material) || isMaterialOfClass(material, "PBRBaseMaterial");
+  if (!supported || material.pluginManager?.getPlugin(PLUGIN_NAME)) return false;
   new TerrainLightMaterialPlugin(material);
   return true;
 }
@@ -384,6 +427,280 @@ fn terrainNightRadiance(positionW: vec3f) -> f32 {
 }
 #endif`;
 
+// Must match AERIAL_STATIC_LUT_LAYOUT in Sky: static 64×64 RGBA16F atlas
+// (rows 0..31 = sun transmittance, rows 32..63 = scaled multiple scattering)
+// sampled by a fused 10-step exponential-slab ray-march in both GLSL and WGSL.
+const AERIAL_MARCH_STEPS = 10;
+
+const GLSL_AERIAL = `#ifdef TERRAIN_AERIAL_PERSPECTIVE
+uniform sampler2D terrainAerialLut;
+float aerialExpSlabMean(float e0, float e1, float h0, float h1, float invH) {
+  float dh = (h1 - h0) * invH;
+  return abs(dh) < 1e-4 ? 0.5 * (e0 + e1) : (e0 - e1) / dh;
+}
+vec3 terrainApplyAerial(vec3 linearColor, vec3 positionW) {
+  vec3 toFrag = positionW - terrainAerialEye.xyz;
+  float dist = length(toFrag);
+  if (dist <= 1e-3) { return linearColor; }
+  vec3 viewDir = toFrag / dist;
+  float liveRadius = terrainAerialEye.w;
+  float r0 = max(6371000.0, liveRadius);
+  float scale = terrainAerialParams.y;
+  float aerosol = terrainAerialParams.z;
+  float msInvScale = terrainAerialParams.w;
+  vec3 up = terrainAerialUp.xyz;
+  vec3 sunDir = terrainAerialSunDir.xyz;
+  float mu = clamp(dot(viewDir, up), -1.0, 1.0);
+  float nu = clamp(dot(viewDir, sunDir), -1.0, 1.0);
+  float muSun0 = clamp(dot(up, sunDir), -1.0, 1.0);
+  float sinTheta = length(viewDir - mu * up);
+  float b = r0 * sinTheta;
+  float topDisc = (6471000.0 - b) * (6471000.0 + b);
+  if (topDisc <= 0.0) { return linearColor; }
+  float sqrtTop = sqrt(topDisc);
+  float tClosest = -r0 * mu;
+  float topDiff = (6471000.0 - r0) * (6471000.0 + r0);
+  float tEnter = (r0 > 6471000.0 && mu < 0.0)
+    ? ((r0 - 6471000.0) * (r0 + 6471000.0) / max(-r0 * mu + sqrtTop, 1.0))
+    : max(0.0, tClosest - sqrtTop);
+  float tExitTop = (r0 <= 6471000.0 && mu >= 0.0)
+    ? (topDiff / max(sqrtTop + r0 * mu, 1.0))
+    : (tClosest + sqrtTop);
+  if (tExitTop <= 0.0) { return linearColor; }
+  float referenceWeight = smoothstep(6471000.0, 6671000.0, liveRadius);
+  bool isBelow = (mu < 0.0) && (b < 6371000.0);
+  float maxLen = max(0.0, tExitTop - tEnter);
+  if (isBelow) {
+    float gSqrt = sqrt(max(0.0, (6371000.0 - b) * (6371000.0 + b)));
+    float tGround = max(0.0, r0 - 6371000.0) * (r0 + 6371000.0) / max(-r0 * mu + gSqrt, 1.0);
+    maxLen = min(maxLen, max(0.0, tGround - tEnter));
+  }
+  if (maxLen <= 1e-3) { return linearColor; }
+  float rawLen = clamp(min(dist, tExitTop) - tEnter, 0.0, maxLen);
+  // Orbital tile meshes approximate curved ground with large planar facets, some
+  // on either side of the atmosphere model's ground sphere. Use the smooth
+  // reference surface for their optical endpoint and keep the true raster depth.
+  // At the limb a first hit and the midpoint of a clear chord meet continuously.
+  float refLen = isBelow ? maxLen : (mu < 0.0 ? 0.5 * maxLen : maxLen);
+  float len = mix(rawLen, refLen, referenceWeight);
+  if (len <= 1e-3) { return linearColor; }
+
+  bool outside = tEnter > 0.0;
+  float rStart = outside ? 6471000.0 : r0;
+  float hStart = outside ? 100000.0 : max(0.0, r0 - 6371000.0);
+  float muStart = outside ? (-sqrtTop / 6471000.0) : mu;
+  float muSunStart = outside ? clamp((r0 * muSun0 + tEnter * nu) / 6471000.0, -1.0, 1.0) : muSun0;
+  bool descending = len * (2.0 * rStart * muStart + len) < 0.0;
+
+  float invR = 1.0 / 8000.0;
+  float invM = 1.0 / 1200.0;
+  float invT = 1.0 / 100000.0;
+  vec3 rayleigh = vec3(5.802e-6, 13.558e-6, 33.1e-6);
+  vec3 ozone = vec3(0.65e-6, 1.881e-6, 0.085e-6);
+  float mieExt = aerosol * invM;
+  float mieScat = mieExt * 0.9;
+  float phaseR = 0.059683103659 * (1.0 + nu * nu);
+  float denomM = max(1.64 - 1.6 * nu, 1e-4);
+  float phaseM = 0.016277210089 * (1.0 + nu * nu) / (denomM * sqrt(denomM));
+
+  vec3 trans = vec3(1.0);
+  vec3 scat = vec3(0.0);
+  float sPrev = 0.0;
+  float hPrev = hStart;
+  float ePrevR = exp(-hStart * invR);
+  float ePrevM = exp(-hStart * invM);
+  for (int i = 1; i <= ${AERIAL_MARCH_STEPS}; i++) {
+    float f = float(i) / ${float(AERIAL_MARCH_STEPS)};
+    float g = descending ? (1.0 - f) : f;
+    float s = len * (descending ? (1.0 - g * g) : (g * g));
+    float stepLen = s - sPrev;
+    float mid = sPrev + 0.5 * stepLen;
+
+    float dMid = mid * (2.0 * rStart * muStart + mid);
+    float rMid = sqrt(max(rStart * rStart + dMid, 6371000.0 * 6371000.0));
+    float hMid = max(0.0, hStart + dMid / (rMid + rStart));
+
+    float dEnd = s * (2.0 * rStart * muStart + s);
+    float rEnd = sqrt(max(rStart * rStart + dEnd, 6371000.0 * 6371000.0));
+    float hEnd = max(0.0, hStart + dEnd / (rEnd + rStart));
+
+    float eMidR = exp(-hMid * invR);
+    float eMidM = exp(-hMid * invM);
+    float eEndR = exp(-hEnd * invR);
+    float eEndM = exp(-hEnd * invM);
+
+    float pathR = 0.5 * (aerialExpSlabMean(ePrevR, eMidR, hPrev, hMid, invR) + aerialExpSlabMean(eMidR, eEndR, hMid, hEnd, invR)) * stepLen;
+    float pathM = 0.5 * (aerialExpSlabMean(ePrevM, eMidM, hPrev, hMid, invM) + aerialExpSlabMean(eMidM, eEndM, hMid, hEnd, invM)) * stepLen;
+    float pathO = max(0.0, 1.0 - abs(hMid - 25000.0) / 15000.0) * stepLen;
+
+    sPrev = s;
+    hPrev = hEnd;
+    ePrevR = eEndR;
+    ePrevM = eEndM;
+
+    float muSunMid = clamp((rStart * muSunStart + mid * nu) / rMid, -1.0, 1.0);
+    float vH = sqrt(clamp(hMid * invT, 0.0, 1.0));
+    float sinH = min(1.0, 6371000.0 / rMid);
+    float horizon = -sqrt(max(0.0, 1.0 - sinH * sinH));
+    float shadowCos = horizon - sinH * 0.0046542;
+    vec3 sunT = vec3(0.0);
+    if (muSunMid > shadowCos) {
+      float muMin = horizon - 0.01;
+      float uSun = sqrt(clamp((muSunMid - muMin) / max(1.0 - muMin, 1e-6), 0.0, 1.0));
+      sunT = texture2D(terrainAerialLut, vec2((0.5 + uSun * 63.0) / 64.0, (0.5 + vH * 31.0) / 64.0)).rgb;
+    }
+    vec3 psi = vec3(0.0);
+    if (muSunMid > -0.45) {
+      float uMs = sqrt(clamp((muSunMid + 0.45) / 1.45, 0.0, 1.0));
+      psi = texture2D(terrainAerialLut, vec2((0.5 + uMs * 63.0) / 64.0, (32.5 + vH * 31.0) / 64.0)).rgb * msInvScale;
+    }
+    vec3 sr = rayleigh * pathR;
+    float sm = mieScat * pathM;
+    vec3 depth = sr + vec3(mieExt * pathM) + ozone * pathO;
+    vec3 stepT = exp(-depth);
+    vec3 reach = trans * mix(vec3(1.0), (vec3(1.0) - stepT) / max(depth, vec3(1e-6)), step(vec3(1e-6), depth));
+    scat += ((sr * phaseR + vec3(sm * phaseM)) * sunT + (sr + vec3(sm)) * psi) * reach;
+    trans *= stepT;
+  }
+  return linearColor * trans + max(scat * scale, vec3(0.0));
+}
+#endif`;
+
+const WGSL_AERIAL = `#ifdef TERRAIN_AERIAL_PERSPECTIVE
+var terrainAerialLutSampler: sampler;
+var terrainAerialLut: texture_2d<f32>;
+fn aerialExpSlabMean(e0: f32, e1: f32, h0: f32, h1: f32, invH: f32) -> f32 {
+  let dh = (h1 - h0) * invH;
+  return select((e0 - e1) / dh, 0.5 * (e0 + e1), abs(dh) < 1e-4);
+}
+fn terrainApplyAerial(linearColor: vec3f, positionW: vec3f) -> vec3f {
+  let toFrag = positionW - uniforms.terrainAerialEye.xyz;
+  let dist = length(toFrag);
+  if (dist <= 1e-3) { return linearColor; }
+  let viewDir = toFrag / dist;
+  let liveRadius = uniforms.terrainAerialEye.w;
+  let r0 = max(6371000.0, liveRadius);
+  let scale = uniforms.terrainAerialParams.y;
+  let aerosol = uniforms.terrainAerialParams.z;
+  let msInvScale = uniforms.terrainAerialParams.w;
+  let up = uniforms.terrainAerialUp.xyz;
+  let sunDir = uniforms.terrainAerialSunDir.xyz;
+  let mu = clamp(dot(viewDir, up), -1.0, 1.0);
+  let nu = clamp(dot(viewDir, sunDir), -1.0, 1.0);
+  let muSun0 = clamp(dot(up, sunDir), -1.0, 1.0);
+  let sinTheta = length(viewDir - mu * up);
+  let b = r0 * sinTheta;
+  let topDisc = (6471000.0 - b) * (6471000.0 + b);
+  if (topDisc <= 0.0) { return linearColor; }
+  let sqrtTop = sqrt(topDisc);
+  let tClosest = -r0 * mu;
+  let topDiff = (6471000.0 - r0) * (6471000.0 + r0);
+  let tEnter = select(
+    max(0.0, tClosest - sqrtTop),
+    (r0 - 6471000.0) * (r0 + 6471000.0) / max(-r0 * mu + sqrtTop, 1.0),
+    r0 > 6471000.0 && mu < 0.0
+  );
+  let tExitTop = select(
+    tClosest + sqrtTop,
+    topDiff / max(sqrtTop + r0 * mu, 1.0),
+    r0 <= 6471000.0 && mu >= 0.0
+  );
+  if (tExitTop <= 0.0) { return linearColor; }
+  let referenceWeight = smoothstep(6471000.0, 6671000.0, liveRadius);
+  let isBelow = (mu < 0.0) && (b < 6371000.0);
+  var maxLen = max(0.0, tExitTop - tEnter);
+  if (isBelow) {
+    let gSqrt = sqrt(max(0.0, (6371000.0 - b) * (6371000.0 + b)));
+    let tGround = max(0.0, r0 - 6371000.0) * (r0 + 6371000.0) / max(-r0 * mu + gSqrt, 1.0);
+    maxLen = min(maxLen, max(0.0, tGround - tEnter));
+  }
+  if (maxLen <= 1e-3) { return linearColor; }
+  let rawLen = clamp(min(dist, tExitTop) - tEnter, 0.0, maxLen);
+  let refLen = select(select(maxLen, 0.5 * maxLen, mu < 0.0), maxLen, isBelow);
+  let len = mix(rawLen, refLen, referenceWeight);
+  if (len <= 1e-3) { return linearColor; }
+
+  let outside = tEnter > 0.0;
+  let rStart = select(r0, 6471000.0, outside);
+  let hStart = select(max(0.0, r0 - 6371000.0), 100000.0, outside);
+  let muStart = select(mu, -sqrtTop / 6471000.0, outside);
+  let muSunStart = select(muSun0, clamp((r0 * muSun0 + tEnter * nu) / 6471000.0, -1.0, 1.0), outside);
+  let descending = len * (2.0 * rStart * muStart + len) < 0.0;
+
+  let invR = 1.0 / 8000.0;
+  let invM = 1.0 / 1200.0;
+  let invT = 1.0 / 100000.0;
+  let rayleigh = vec3f(5.802e-6, 13.558e-6, 33.1e-6);
+  let ozone = vec3f(0.65e-6, 1.881e-6, 0.085e-6);
+  let mieExt = aerosol * invM;
+  let mieScat = mieExt * 0.9;
+  let phaseR = 0.059683103659 * (1.0 + nu * nu);
+  let denomM = max(1.64 - 1.6 * nu, 1e-4);
+  let phaseM = 0.016277210089 * (1.0 + nu * nu) / (denomM * sqrt(denomM));
+
+  var trans = vec3f(1.0);
+  var scat = vec3f(0.0);
+  var sPrev = 0.0;
+  var hPrev = hStart;
+  var ePrevR = exp(-hStart * invR);
+  var ePrevM = exp(-hStart * invM);
+  for (var i: i32 = 1; i <= ${AERIAL_MARCH_STEPS}; i = i + 1) {
+    let f = f32(i) / ${float(AERIAL_MARCH_STEPS)};
+    let g = select(f, 1.0 - f, descending);
+    let s = len * select(g * g, 1.0 - g * g, descending);
+    let stepLen = s - sPrev;
+    let mid = sPrev + 0.5 * stepLen;
+
+    let dMid = mid * (2.0 * rStart * muStart + mid);
+    let rMid = sqrt(max(rStart * rStart + dMid, 6371000.0 * 6371000.0));
+    let hMid = max(0.0, hStart + dMid / (rMid + rStart));
+
+    let dEnd = s * (2.0 * rStart * muStart + s);
+    let rEnd = sqrt(max(rStart * rStart + dEnd, 6371000.0 * 6371000.0));
+    let hEnd = max(0.0, hStart + dEnd / (rEnd + rStart));
+
+    let eMidR = exp(-hMid * invR);
+    let eMidM = exp(-hMid * invM);
+    let eEndR = exp(-hEnd * invR);
+    let eEndM = exp(-hEnd * invM);
+
+    let pathR = 0.5 * (aerialExpSlabMean(ePrevR, eMidR, hPrev, hMid, invR) + aerialExpSlabMean(eMidR, eEndR, hMid, hEnd, invR)) * stepLen;
+    let pathM = 0.5 * (aerialExpSlabMean(ePrevM, eMidM, hPrev, hMid, invM) + aerialExpSlabMean(eMidM, eEndM, hMid, hEnd, invM)) * stepLen;
+    let pathO = max(0.0, 1.0 - abs(hMid - 25000.0) / 15000.0) * stepLen;
+
+    sPrev = s;
+    hPrev = hEnd;
+    ePrevR = eEndR;
+    ePrevM = eEndM;
+
+    let muSunMid = clamp((rStart * muSunStart + mid * nu) / rMid, -1.0, 1.0);
+    let vH = sqrt(clamp(hMid * invT, 0.0, 1.0));
+    let sinH = min(1.0, 6371000.0 / rMid);
+    let horizon = -sqrt(max(0.0, 1.0 - sinH * sinH));
+    let shadowCos = horizon - sinH * 0.0046542;
+    var sunT = vec3f(0.0);
+    if (muSunMid > shadowCos) {
+      let muMin = horizon - 0.01;
+      let uSun = sqrt(clamp((muSunMid - muMin) / max(1.0 - muMin, 1e-6), 0.0, 1.0));
+      sunT = textureSampleLevel(terrainAerialLut, terrainAerialLutSampler, vec2f((0.5 + uSun * 63.0) / 64.0, (0.5 + vH * 31.0) / 64.0), 0.0).rgb;
+    }
+    var psi = vec3f(0.0);
+    if (muSunMid > -0.45) {
+      let uMs = sqrt(clamp((muSunMid + 0.45) / 1.45, 0.0, 1.0));
+      psi = textureSampleLevel(terrainAerialLut, terrainAerialLutSampler, vec2f((0.5 + uMs * 63.0) / 64.0, (32.5 + vH * 31.0) / 64.0), 0.0).rgb * msInvScale;
+    }
+    let sr = rayleigh * pathR;
+    let sm = mieScat * pathM;
+    let depth = sr + vec3f(mieExt * pathM) + ozone * pathO;
+    let stepT = exp(-depth);
+    let reach = trans * select((vec3f(1.0) - stepT) / max(depth, vec3f(1e-6)), vec3f(1.0), depth < vec3f(1e-6));
+    scat = scat + ((sr * phaseR + vec3f(sm * phaseM)) * sunT + (sr + vec3f(sm)) * psi) * reach;
+    trans = trans * stepT;
+  }
+  return linearColor * trans + max(scat * scale, vec3f(0.0));
+}
+#endif`;
+
 /**
  * GLSL. WebGL 1 may index a uniform array only by a loop's index, so there
  * the table is walked; WebGL 2 indexes it directly.
@@ -426,7 +743,22 @@ vec3 terrainLightAt(vec3 positionW) {
   }
   return light;
 }
+#ifdef TERRAIN_LIGHT_LIT
+vec3 terrainSurfaceLocalLight(vec3 positionW, vec3 normalW) {
+  vec3 acc = vec3(0.0);
+  for (int i = 0; i < ${TERRAIN_LOCAL_LIGHTS_MAX}; i++) {
+    if (float(i) >= terrainLightAmbient.w) break;
+    vec3 toLight = terrainLocalPosition[i].xyz - positionW;
+    float squared = max(dot(toLight, toLight), 1.0);
+    vec3 l = toLight * inversesqrt(squared);
+    float spot = smoothstep(terrainLocalDirection[i].w, terrainLocalFactor[i].w, -dot(l, terrainLocalDirection[i].xyz));
+    acc += terrainLocalFactor[i].rgb * (spot * max(dot(normalW, l), 0.0) / squared);
+  }
+  return acc * terrainSurfaceDirectDir.w;
+}
+#endif
 ${GLSL_NIGHT}
+${GLSL_AERIAL}
 #endif`;
 }
 
@@ -460,7 +792,22 @@ fn terrainLightAt(positionW: vec3f) -> vec3f {
   }
   return light;
 }
+#ifdef TERRAIN_LIGHT_LIT
+fn terrainSurfaceLocalLight(positionW: vec3f, normalW: vec3f) -> vec3f {
+  var acc = vec3f(0.0);
+  for (var i = 0; i < ${TERRAIN_LOCAL_LIGHTS_MAX}; i++) {
+    if (f32(i) >= uniforms.terrainLightAmbient.w) { break; }
+    let toLight = uniforms.terrainLocalPosition[i].xyz - positionW;
+    let squared = max(dot(toLight, toLight), 1.0);
+    let l = toLight * inverseSqrt(squared);
+    let spot = smoothstep(uniforms.terrainLocalDirection[i].w, uniforms.terrainLocalFactor[i].w, -dot(l, uniforms.terrainLocalDirection[i].xyz));
+    acc = acc + uniforms.terrainLocalFactor[i].rgb * (spot * max(dot(normalW, l), 0.0) / squared);
+  }
+  return acc * uniforms.terrainSurfaceDirectDir.w;
+}
+#endif
 ${WGSL_NIGHT}
+${WGSL_AERIAL}
 #endif`;
 
 /** The plugin's uniforms, all vec4: names, and array lengths for the arrays. */
@@ -485,6 +832,16 @@ const UNIFORMS: ReadonlyArray<readonly [string, number]> = [
   ["terrainNightLight", 0],
   // The satellite's picture per unit of radiance in rgb, and in w the sine of the Sun's height lamps are on at or below.
   ["terrainNightPicture", 0],
+  // Surface-anchored direct, sky and ground light for lit PBR terrain materials.
+  ["terrainSurfaceDirectDir", 0],
+  ["terrainSurfaceDirect", 0],
+  ["terrainSurfaceSky", 0],
+  ["terrainSurfaceGround", 0],
+  // Finite-segment aerial perspective uniforms.
+  ["terrainAerialEye", 0],
+  ["terrainAerialUp", 0],
+  ["terrainAerialSunDir", 0],
+  ["terrainAerialParams", 0],
 ];
 
 /**
@@ -589,13 +946,16 @@ class TerrainLightMaterialPlugin extends MaterialPluginBase {
 
   override prepareDefines(defines: TerrainLightDefines): void {
     const lighting = this.light.lighting;
-    defines.TERRAIN_LIGHT = lighting !== null;
-    defines.TERRAIN_LIGHT_PER_POINT = lighting?.perPoint ?? false;
-    defines.TERRAIN_NIGHT_LIGHTS = hasNightLights(this.light);
+    const litPbr = this.linearColour && !isUnlitMaterial(this._material);
+    defines.TERRAIN_LIGHT = lighting !== null && (!litPbr || Boolean(lighting.surfaceLit) || Boolean(lighting.aerial));
+    defines.TERRAIN_LIGHT_PER_POINT = !litPbr && (lighting?.perPoint ?? false);
+    defines.TERRAIN_NIGHT_LIGHTS = !litPbr && !(defines as { TERRAIN_OCEAN?: boolean }).TERRAIN_OCEAN && hasNightLights(this.light);
+    defines.TERRAIN_LIGHT_LIT = litPbr && Boolean(lighting?.surfaceLit);
+    defines.TERRAIN_AERIAL_PERSPECTIVE = defines.TERRAIN_LIGHT && Boolean(lighting?.aerial);
   }
 
   override getSamplers(samplers: string[]): void {
-    samplers.push("terrainNightMap");
+    samplers.push("terrainNightMap", "terrainAerialLut");
   }
 
   override getUniforms(shaderLanguage: ShaderLanguage = ShaderLanguage.GLSL) {
@@ -638,6 +998,24 @@ class TerrainLightMaterialPlugin extends MaterialPluginBase {
       writeFloatArray(uniformBuffer, cached, "terrainLocalDirection", direction);
       writeFloatArray(uniformBuffer, cached, "terrainLocalFactor", factor);
     }
+    const surfaceLit = lighting.surfaceLit;
+    if (surfaceLit) {
+      writeFloat4(uniformBuffer, cached, "terrainSurfaceDirectDir", surfaceLit.directDirection[0], surfaceLit.directDirection[1], surfaceLit.directDirection[2], surfaceLit.localLightScale);
+      vec("terrainSurfaceDirect", surfaceLit.directColor);
+      vec("terrainSurfaceSky", surfaceLit.skyColor);
+      vec("terrainSurfaceGround", surfaceLit.groundColor);
+    }
+    const aerial = lighting.aerial;
+    if (aerial) {
+      const eyeX = aerial.eyePosition[0] - eye.x;
+      const eyeY = aerial.eyePosition[1] - eye.y;
+      const eyeZ = aerial.eyePosition[2] - eye.z;
+      writeFloat4(uniformBuffer, cached, "terrainAerialEye", eyeX, eyeY, eyeZ, aerial.eyeRadiusMeters ?? aerial.params[0]);
+      vec("terrainAerialUp", aerial.eyeUp);
+      vec("terrainAerialSunDir", aerial.sunDirection);
+      writeFloat4(uniformBuffer, cached, "terrainAerialParams", aerial.params[0], aerial.params[1], aerial.params[2], aerial.params[3]);
+      uniformBuffer.setTexture("terrainAerialLut", aerial.lutTexture);
+    }
     const night = lighting.night;
     const map = this.light.nightMap;
     if (!night || !map) return;
@@ -660,21 +1038,100 @@ class TerrainLightMaterialPlugin extends MaterialPluginBase {
     const at = `terrainLightAt(${position})`;
     const u = wgsl ? "uniforms." : "";
     // With night lights, the lamps' light joins the factor and the satellite's picture is added after it.
-    const night = `${wgsl ? "let" : "float"} terrainNight = terrainNightRadiance(${position});`;
+    const night = wgsl
+      ? `var terrainNight = terrainNightRadiance(${position});\n#ifdef TERRAIN_OCEAN_MASK\nterrainNight = terrainNight * (1.0 - terrainOceanMaskFactor);\n#endif`
+      : `float terrainNight = terrainNightRadiance(${position});\n#ifdef TERRAIN_OCEAN_MASK\nterrainNight *= (1.0 - terrainOceanMaskFactor);\n#endif`;
     const lit = `(${at} + terrainNight * ${u}terrainNightLight.rgb)`;
     const shown = `terrainNight * ${u}terrainNightPicture.rgb`;
     const gamma = float(DISPLAY_GAMMA);
     const inverse = float(1 / DISPLAY_GAMMA);
-    // The PBR shader's albedo, before any light or the unlit path reads it.
+    // The PBR shader: unlit terrain scales albedo before lights; lit PBR terrain replaces camera-altitude lights with surface-anchored lighting.
     if (this.linearColour) {
+      const litPbrCode = wgsl
+        ? `#if defined(TERRAIN_LIGHT_LIT) && !defined(UNLIT)
+{
+  let terrainUp = normalize(${position} - uniforms.terrainLightCentre.xyz);
+  let terrainL = uniforms.terrainSurfaceDirectDir.xyz;
+  let terrainNdotL = max(dot(normalW, terrainL), 0.0);
+  let terrainHemi = dot(normalW, terrainUp) * 0.5 + 0.5;
+  let terrainHemiLight = mix(uniforms.terrainSurfaceGround.rgb, uniforms.terrainSurfaceSky.rgb, terrainHemi);
+  let terrainDiffLight = uniforms.terrainSurfaceDirect.rgb * (terrainNdotL * 0.31830988618) + terrainHemiLight + terrainSurfaceLocalLight(${position}, normalW);
+  finalDiffuse = max(terrainDiffLight * surfaceAlbedo, vec3f(0.0)) * uniforms.vLightingIntensity.x * ambientOcclusionForDirectDiffuse;
+#ifdef SPECULARTERM
+  var terrainSpec = vec3f(0.0);
+  if (terrainNdotL > 0.0) {
+    let terrainNdotV = max(dot(normalW, viewDirectionW), 1e-4);
+    let terrainHalf = normalize(terrainL + viewDirectionW);
+    let terrainNdotH = max(dot(normalW, terrainHalf), 0.0);
+    let terrainVdotH = max(dot(viewDirectionW, terrainHalf), 0.0);
+    let terrainA = max(alphaG, 0.001);
+    let terrainA2 = terrainA * terrainA;
+    let terrainDenom = terrainNdotH * terrainNdotH * (terrainA2 - 1.0) + 1.0;
+    let terrainD = terrainA2 / max(3.14159265 * terrainDenom * terrainDenom, 1e-7);
+    let terrainGV = terrainNdotL * sqrt(terrainNdotV * terrainNdotV * (1.0 - terrainA2) + terrainA2);
+    let terrainGL = terrainNdotV * sqrt(terrainNdotL * terrainNdotL * (1.0 - terrainA2) + terrainA2);
+    let terrainV = 0.5 / max(terrainGV + terrainGL, 1e-5);
+    let terrainPow = pow(max(1.0 - terrainVdotH, 0.0), 5.0);
+    let terrainF = reflectivityOut.colorReflectanceF0 + (vec3f(1.0) - reflectivityOut.colorReflectanceF0) * terrainPow;
+    terrainSpec = max(uniforms.terrainSurfaceDirect.rgb * (terrainNdotL * terrainD * terrainV) * terrainF, vec3f(0.0));
+  }
+  finalSpecularScaled = terrainSpec * uniforms.vLightingIntensity.x * uniforms.vLightingIntensity.w;
+#if defined(ENVIRONMENTBRDF) && defined(MS_BRDF_ENERGY_CONSERVATION)
+  finalSpecularScaled *= coloredEnergyConservationFactor;
+#endif
+#endif
+}
+#endif`
+        : `#if defined(TERRAIN_LIGHT_LIT) && !defined(UNLIT)
+{
+  vec3 terrainUp = normalize(${position} - terrainLightCentre.xyz);
+  vec3 terrainL = terrainSurfaceDirectDir.xyz;
+  float terrainNdotL = max(dot(normalW, terrainL), 0.0);
+  float terrainHemi = dot(normalW, terrainUp) * 0.5 + 0.5;
+  vec3 terrainHemiLight = mix(terrainSurfaceGround.rgb, terrainSurfaceSky.rgb, terrainHemi);
+  vec3 terrainDiffLight = terrainSurfaceDirect.rgb * (terrainNdotL * 0.31830988618) + terrainHemiLight + terrainSurfaceLocalLight(${position}, normalW);
+  finalDiffuse = max(terrainDiffLight * surfaceAlbedo, vec3(0.0)) * vLightingIntensity.x * ambientOcclusionForDirectDiffuse;
+#ifdef SPECULARTERM
+  vec3 terrainSpec = vec3(0.0);
+  if (terrainNdotL > 0.0) {
+    float terrainNdotV = max(dot(normalW, viewDirectionW), 1e-4);
+    vec3 terrainHalf = normalize(terrainL + viewDirectionW);
+    float terrainNdotH = max(dot(normalW, terrainHalf), 0.0);
+    float terrainVdotH = max(dot(viewDirectionW, terrainHalf), 0.0);
+    float terrainA = max(alphaG, 0.001);
+    float terrainA2 = terrainA * terrainA;
+    float terrainDenom = terrainNdotH * terrainNdotH * (terrainA2 - 1.0) + 1.0;
+    float terrainD = terrainA2 / max(3.14159265 * terrainDenom * terrainDenom, 1e-7);
+    float terrainGV = terrainNdotL * sqrt(terrainNdotV * terrainNdotV * (1.0 - terrainA2) + terrainA2);
+    float terrainGL = terrainNdotV * sqrt(terrainNdotL * terrainNdotL * (1.0 - terrainA2) + terrainA2);
+    float terrainV = 0.5 / max(terrainGV + terrainGL, 1e-5);
+    float terrainPow = pow(max(1.0 - terrainVdotH, 0.0), 5.0);
+    vec3 terrainF = reflectivityOut.colorReflectanceF0 + (vec3(1.0) - reflectivityOut.colorReflectanceF0) * terrainPow;
+    terrainSpec = max(terrainSurfaceDirect.rgb * (terrainNdotL * terrainD * terrainV) * terrainF, vec3(0.0));
+  }
+  finalSpecularScaled = terrainSpec * vLightingIntensity.x * vLightingIntensity.w;
+#if defined(ENVIRONMENTBRDF) && defined(MS_BRDF_ENERGY_CONSERVATION)
+  finalSpecularScaled *= coloredEnergyConservationFactor;
+#endif
+#endif
+}
+#endif`;
       return {
         ...definitions,
-        CUSTOM_FRAGMENT_BEFORE_LIGHTS: `#ifdef TERRAIN_LIGHT
+        CUSTOM_FRAGMENT_BEFORE_LIGHTS: `#if defined(TERRAIN_LIGHT) && !defined(TERRAIN_LIGHT_LIT)
 #ifdef TERRAIN_NIGHT_LIGHTS
 ${night}
 surfaceAlbedo = surfaceAlbedo * ${lit} + ${shown};
 #else
 ${wgsl ? `surfaceAlbedo = surfaceAlbedo * ${at};` : `surfaceAlbedo *= ${at};`}
+#endif
+#endif`,
+        CUSTOM_FRAGMENT_BEFORE_FINALCOLORCOMPOSITION: litPbrCode,
+        CUSTOM_FRAGMENT_BEFORE_FOG: `#ifdef TERRAIN_LIGHT
+#ifdef TERRAIN_AERIAL_PERSPECTIVE
+${wgsl
+    ? `finalColor = vec4f(terrainApplyAerial(finalColor.rgb, ${position}), finalColor.a);`
+    : `finalColor.rgb = terrainApplyAerial(finalColor.rgb, ${position});`}
 #endif
 #endif`,
       };
@@ -692,6 +1149,13 @@ ${wgsl
 ${wgsl
     ? `baseColor = vec4f(baseColor.rgb * pow(${at}, vec3f(${inverse})), baseColor.a);`
     : `baseColor.rgb *= pow(${at}, vec3(${inverse}));`}
+#endif
+#endif`,
+      CUSTOM_FRAGMENT_BEFORE_FOG: `#ifdef TERRAIN_LIGHT
+#ifdef TERRAIN_AERIAL_PERSPECTIVE
+${wgsl
+    ? `color = vec4f(pow(max(terrainApplyAerial(pow(max(color.rgb, vec3f(0.0)), vec3f(${gamma})), ${position}), vec3f(0.0)), vec3f(${inverse})), color.a);`
+    : `color.rgb = pow(max(terrainApplyAerial(pow(max(color.rgb, vec3(0.0)), vec3(${gamma})), ${position}), vec3(0.0)), vec3(${inverse}));`}
 #endif
 #endif`,
     };

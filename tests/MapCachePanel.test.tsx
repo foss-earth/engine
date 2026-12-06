@@ -5,7 +5,7 @@ import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import { MapCachePanel, type MapCachePanelProps } from "../src/react.js";
 import type { MapCacheSnapshot } from "../src/browser/mapCache.js";
 import { createMapCachePresentationPolicy, MAP_CACHE_PRESENTATION_PARAMETERS } from "../src/settings/index.js";
-import { createSettingsRegistry } from "@foss-earth/ui/settings";
+import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
 import { createManagedMapCacheFixture, createMapCachePresentationHost } from "../fixtures/composition/mapCacheHost.js";
 
 const empty: MapCacheSnapshot = { available: true, entries: [], bytes: 0, maxBytes: 65536, hits: 0, browserRequests: [] };
@@ -26,7 +26,7 @@ afterEach(() => { vi.unstubAllGlobals();document.body.replaceChildren(); });
 it("presents the actual public cache provider totals, dynamic budget, browser requests and shared registry policy", async () => {
   const settings = createSettingsRegistry({ storage: null });settings.register(MAP_CACHE_PRESENTATION_PARAMETERS);
   expect(settings.get("map.cache.rowsShown")).toBe(40);expect(settings.get("map.cache.inspectInterval")).toBe(2000);
-  expect(MAP_CACHE_PRESENTATION_PARAMETERS.every(spec => spec.home.tab === "map" && spec.home.section === "loading")).toBe(true);
+  expect(MAP_CACHE_PRESENTATION_PARAMETERS.every(spec => spec.home.tab === "basemap" && spec.home.section === "loading")).toBe(true);
   settings.setMany({ "map.cache.rowsShown": 2 });
   const cache = await createManagedMapCacheFixture(["https://tile.openstreetmap.org/1/0/0.png", "https://tile.openstreetmap.org/1/0/1.png", "https://tile.openstreetmap.org/1/1/0.png", "https://tiles.mapterhorn.com/1/0/0.png"]);
   cache.recordBrowserRequest("https://tile.googleapis.com/v1/3dtiles/root.json?key=not-managed");

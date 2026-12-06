@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createSettingsRegistry } from "@foss-earth/ui/settings";
-import { appendHostSections, createIconButton, createParameterSection, createSectionsElement } from "@foss-earth/ui/browser";
+import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
+import { appendHostSections, createIconButton, createParameterSection, createSectionsElement } from "@g-ai/3d-ui/browser";
 import { CONTROLS_PARAMETERS } from "../src/settings/catalogue/controls.js";
 import { createControlsPanel } from "../src/panels/controlsPanel.js";
 import { createNavigationAnchorPinSection, formatPinnedPoint, navigationAnchorPinMessage } from "../src/panels/navigationAnchorPinSection.js";

@@ -108,6 +108,7 @@ describe("public GlobeRuntime current displayed surface wiring", () => {
   it("redacts request credentials, query keys and fragments from exported failed-source errors", () => {
     const host = createLocalSurfaceHost(document);
     try {
+      host.settings.set("map.ocean", "off");
       const observation = host.runtime.displayedSurface.observe(center), listener = vi.fn(); observation.subscribe(listener);
       host.runtime.setMapSource({ ...RASTER_BASE_MAP_SOURCES[0],
         urlTemplate: "https://fixture-user:fixture-password@fixture.invalid/signed-private/{z}/{x}/{y}?key=fixture-key#fixture-fragment" });

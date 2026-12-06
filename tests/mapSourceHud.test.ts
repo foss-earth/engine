@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from "vitest";
-import { createExternalLinkIcon } from "@foss-earth/ui/browser";
+import { createExternalLinkIcon } from "@g-ai/3d-ui/browser";
 import { RASTER_BASE_MAP_SOURCES } from "../src/map/rasterBaseMaps.js";
 import { createMapSourceHud, type MapSourceHudOptions, type MapSourceHudStatus } from "../src/map/mapSourceHud.js";
 import { createMapDetailController } from "../fixtures/composition/mapPanelHost.js";

@@ -18,8 +18,8 @@ import {
 } from "../terrain/mapDetailPolicy.js";
 import type { MapDetailController } from "./mapDetailController.js";
 import { describeDetailStatus } from "./mapDetailSlider.js";
-import type { createChoiceGroup, createHelpTooltip, createIconButton, createTrack, TrackThumb } from "@foss-earth/ui/browser";
-import { numberFaces, parseShownNumber, type NumberFaces } from "@foss-earth/ui/settings";
+import type { createChoiceGroup, createHelpTooltip, createIconButton, createTrack, TrackThumb } from "@g-ai/3d-ui/browser";
+import { numberFaces, parseShownNumber, type NumberFaces } from "@g-ai/3d-ui/settings";
 
 export interface MapDetailPanelHandle {
   element: HTMLElement;

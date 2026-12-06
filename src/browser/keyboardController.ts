@@ -4,12 +4,20 @@ import { DEFAULT_INPUT_RATES, type InputRates } from "../input/inputRates.js";
 import { createNavigationSpeedAxis } from "../input/navigationSpeedCurve.js";
 import { worldViewportHeight } from "./worldViewport.js";
 
-const KEYS = new Set(["KeyW", "KeyA", "KeyS", "KeyD", "KeyQ", "KeyE", "KeyF", "KeyR", "KeyT", "KeyG", "ShiftLeft", "ShiftRight", "ControlLeft", "ControlRight"]);
+const KEYS = new Set(["KeyW", "KeyA", "KeyS", "KeyD", "KeyQ", "KeyE", "KeyF", "KeyR", "KeyT", "KeyG"]);
+
+/** −1 zooms in, +1 zooms out. Plus, equals, and minus, including the numpad. */
+function zoomSign(event: KeyboardEvent): number {
+  if (event.code === "NumpadAdd" || event.key === "+" || event.key === "=") return -1;
+  if (event.code === "NumpadSubtract" || event.key === "-" || event.key === "_") return 1;
+  return 0;
+}
 
 /** Held keys feed the same inertial pan and compass orbit as trackpad input. */
 export function attachKeyboardController(canvas: HTMLCanvasElement, camera: CameraInputTarget<HTMLCanvasElement>, window: Window, getRates: () => InputRates = () => DEFAULT_INPUT_RATES): () => void {
   const document = canvas.ownerDocument;
   const held = new Set<string>();
+  const zoomKeys = new Map<string, number>();
   let frame: number | null = null;
   let previous: number | null = null;
   let anchors: AnchorAcquisition | null = null;
@@ -34,6 +42,7 @@ export function attachKeyboardController(canvas: HTMLCanvasElement, camera: Came
     forceActive = false;
     lastVelocity.fill(0);
     held.clear();
+    zoomKeys.clear();
     if (frame !== null) window.cancelAnimationFrame(frame);
     frame = previous = null;
     releaseOrbit();
@@ -47,9 +56,9 @@ export function attachKeyboardController(canvas: HTMLCanvasElement, camera: Came
     const length = Math.max(1, Math.hypot(x, y));
     targets[0] = x / length; targets[1] = y / length;
     targets[2] = axis("KeyE", "KeyQ"); targets[3] = axis("KeyR", "KeyF");
-    const control = held.has("ControlLeft") || held.has("ControlRight");
-    const shift = held.has("ShiftLeft") || held.has("ShiftRight");
-    targets[4] = Math.max(-1, Math.min(1, Number(control) - Number(shift) + (rates.keyboardTGZoomEnabled ? axis("KeyG", "KeyT") : 0)));
+    let zoomTarget = 0;
+    for (const sign of zoomKeys.values()) zoomTarget += sign;
+    targets[4] = Math.max(-1, Math.min(1, zoomTarget + (rates.keyboardTGZoomEnabled ? axis("KeyG", "KeyT") : 0)));
     curve.accelerationMs = rates.keyboardAccelerationMs; curve.accelerationPower = rates.keyboardAccelerationPower;
     curve.slowdownMs = rates.keyboardSlowdownMs; curve.slowdownPower = rates.keyboardSlowdownPower;
     let moving = false;
@@ -87,18 +96,23 @@ export function attachKeyboardController(canvas: HTMLCanvasElement, camera: Came
     else clear();
   }
   function down(event: KeyboardEvent): void {
-    const zoomModifier = event.code === "ControlLeft" || event.code === "ControlRight" || event.code === "ShiftLeft" || event.code === "ShiftRight";
-    if (event.metaKey || event.altKey || (event.ctrlKey && !zoomModifier)) return;
+    if (event.metaKey || event.altKey || event.ctrlKey) return;
+    const zoom = zoomSign(event);
     if ((event.code === "KeyT" || event.code === "KeyG") && !getRates().keyboardTGZoomEnabled) return;
-    if (!KEYS.has(event.code) || event.defaultPrevented || editing(event.target) || editing(document.activeElement)) return;
+    if ((zoom === 0 && !KEYS.has(event.code)) || event.defaultPrevented || editing(event.target) || editing(document.activeElement)) return;
     event.preventDefault();
     held.add(event.code);
+    if (zoom !== 0) zoomKeys.set(event.code, zoom);
     if (frame === null) frame = window.requestAnimationFrame(tick);
   }
   function up(event: KeyboardEvent): void {
     held.delete(event.code);
+    zoomKeys.delete(event.code);
     // macOS may omit letter keyups while Cmd is held. Let the normal slowdown finish them.
-    if (event.key === "Meta" || event.code === "MetaLeft" || event.code === "MetaRight") held.clear();
+    if (event.key === "Meta" || event.code === "MetaLeft" || event.code === "MetaRight") {
+      held.clear();
+      zoomKeys.clear();
+    }
   }
   function focus(event: FocusEvent): void { if (editing(event.target)) clear(); }
   function visibility(): void { if (document.hidden) clear(); }

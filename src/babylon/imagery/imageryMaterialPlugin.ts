@@ -284,11 +284,11 @@ vertexOutputs.vImageryUV = vertexInputs.uv;
         }
         : {
           CUSTOM_FRAGMENT_DEFINITIONS: WGSL_FRAGMENT_DEFINITIONS,
-          CUSTOM_FRAGMENT_MAIN_BEGIN: `#ifdef IMAGERY_ATLAS
+          CUSTOM_FRAGMENT_MAIN_BEGIN: `#if defined(IMAGERY_ATLAS) && !defined(TERRAIN_OCEAN)
 let imageryDx = dpdx(fragmentInputs.vImageryUV);
 let imageryDy = dpdy(fragmentInputs.vImageryUV);
 #endif`,
-          CUSTOM_FRAGMENT_UPDATE_DIFFUSE: `#ifdef IMAGERY_ATLAS
+          CUSTOM_FRAGMENT_UPDATE_DIFFUSE: `#if defined(IMAGERY_ATLAS) && !defined(TERRAIN_OCEAN)
 baseColor = imagerySample(fragmentInputs.vImageryUV, imageryDx, imageryDy);
 #endif`,
         };
@@ -311,11 +311,11 @@ vImageryUV = uv;
 #extension GL_EXT_shader_texture_lod : enable
 #endif`,
         CUSTOM_FRAGMENT_DEFINITIONS: GLSL_FRAGMENT_DEFINITIONS,
-        CUSTOM_FRAGMENT_MAIN_BEGIN: `#ifdef IMAGERY_ATLAS
+        CUSTOM_FRAGMENT_MAIN_BEGIN: `#if defined(IMAGERY_ATLAS) && !defined(TERRAIN_OCEAN)
 vec2 imageryDx = dFdx(vImageryUV);
 vec2 imageryDy = dFdy(vImageryUV);
 #endif`,
-        CUSTOM_FRAGMENT_UPDATE_DIFFUSE: `#ifdef IMAGERY_ATLAS
+        CUSTOM_FRAGMENT_UPDATE_DIFFUSE: `#if defined(IMAGERY_ATLAS) && !defined(TERRAIN_OCEAN)
 baseColor = imagerySample(vImageryUV, imageryDx, imageryDy);
 #endif`,
       };

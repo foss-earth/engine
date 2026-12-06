@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createSettingsRegistry } from "@foss-earth/ui/settings";
-import { appendHostSections, checkChoice, createChoiceGroup, createChoiceNote, createHelpTooltip, createIconButton, createParameterSection, createSectionsElement, createTrack } from "@foss-earth/ui/browser";
+import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
+import { appendHostSections, checkChoice, createChoiceGroup, createChoiceNote, createHelpTooltip, createIconButton, createParameterSection, createSectionsElement, createTrack } from "@g-ai/3d-ui/browser";
 import { createMapSourcePanel } from "../src/map/mapSourcePanel.js";
 import { MAP_SOURCE_PARAMETERS } from "../src/settings/catalogue/map.js";
 import { createMapDetailController } from "../fixtures/composition/mapPanelHost.js";

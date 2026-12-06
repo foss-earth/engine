@@ -31,7 +31,7 @@ import { MAP_CACHE_PRESENTATION_PARAMETERS, createMapCachePresentationPolicy }
   from '@foss-earth/engine/settings';
 import { createMapCacheSection } from '@foss-earth/engine/panels';
 import '@foss-earth/engine/map-cache.css';
-import '@foss-earth/ui/styles.css';
+import '@g-ai/3d-ui/styles.css';
 
 settings.register(MAP_CACHE_PRESENTATION_PARAMETERS);
 const policy = createMapCachePresentationPolicy(settings);
@@ -49,7 +49,7 @@ The React panel retains provider grouping, counts/bytes/expiration rows, availab
 
 Inspection is deduplicated. Clear actions lock synchronously before React commits, invalidate older inspection publication and read the post-clear answer only while still mounted and visible. A requested clear itself may finish after hiding/unmounting because the existing cache clear method has no cancellation port; it performs no late panel inspection/state update. Cache-binding replacement retires old answers. Both refresh/visibility subscriptions are detached even if one acquired stop throws; single cleanup errors retain identity and multiple errors aggregate. Native/pulse port callbacks should be nonthrowing, stable and synchronous at their documented boundaries. The host owns side effects of a subscription constructor throwing before returning its stop handle.
 
-`./map-cache.css` contains only the original React `.foss-earth-map-cache` rules and a scoped tile selector from mixed `src/styles/hud.css`. No generic `.foss-earth-map-cache-section` rule is copied into Engine; those shared list/progress styles are UI-owned at the new `@foss-earth/ui/styles.css` source entry. Class names and original React cache spacing/progress/button/details/list/note styles are retained. That UI stylesheet and its new contracts need a checked current artifact; no old frozen archive is equivalent.
+`./map-cache.css` contains only the original React `.foss-earth-map-cache` rules and a scoped tile selector from mixed `src/styles/hud.css`. No generic `.foss-earth-map-cache-section` rule is copied into Engine; those shared list/progress styles are UI-owned at the new `@g-ai/3d-ui/styles.css` source entry. Class names and original React cache spacing/progress/button/details/list/note styles are retained. That UI stylesheet and its new contracts need a checked current artifact; no old frozen archive is equivalent.
 
 Ten source cases in `tests/MapCachePanel.test.tsx` cover actual-cache provider/policy/budget behavior, shared visibility/pending inspection, repeated clear/stale answers, hidden/unmounted clear, binding replacement, unavailable/empty/secret-free presentation, inspection and clear failures/retry, partial subscription setup and all-stop detach. One added DOM case covers shared live row policy without extra inspection, retaining the prior three DOM lifecycle cases. `fixtures/map-cache-consumer.mjs` prepares a real installed public React/cache/policy/CSS host fixture with fake IO and explicit host subscriptions. `fixtures/publicEntries.ts` covers actual public declaration names. The existing guarded installed consumer copies and runs this fixture in its isolated workspace only after a separately granted slot and exact full archive closure. No fixture/check/import has run here, and no consumer adoption/platform qualification is claimed.
 

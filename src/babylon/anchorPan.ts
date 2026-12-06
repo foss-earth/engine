@@ -1,4 +1,6 @@
 import { Vector3, type Camera, type Scene } from "@babylonjs/core";
+import { paniniOutputToSourceNdc, paniniSourceToOutputNdc } from "@foss-earth/renderer";
+import { paniniDrawnProjection } from "@foss-earth/renderer/babylon";
 import {
   WGS84_A,
   WGS84_B,
@@ -139,8 +141,9 @@ function canvasMapping(canvas: HTMLCanvasElement, scene: Scene, camera: Camera) 
 /**
  * The ray through a client (CSS) point, from the eye, in float64: the exact
  * inverse of `projectEcefToClient`, through the camera's own view,
- * projection and viewport and the canvas's CSS scaling. Null when the
- * camera's matrices cannot be inverted.
+ * projection and viewport, the Panini projection the picture is drawn with,
+ * if any, and the canvas's CSS scaling. Null when the camera's matrices
+ * cannot be inverted.
  */
 export function clientRay(
   scene: Scene,
@@ -155,8 +158,11 @@ export function clientRay(
   if (!(viewport.width > 0) || !(viewport.height > 0)) return null;
   const x = (clientX - mapping.left) / mapping.scaleX;
   const y = (clientY - mapping.top) / mapping.scaleY;
-  const ndcX = ((x - viewport.x) / viewport.width) * 2 - 1;
-  const ndcY = 1 - ((y - viewport.y) / viewport.height) * 2;
+  let ndcX = ((x - viewport.x) / viewport.width) * 2 - 1;
+  let ndcY = 1 - ((y - viewport.y) / viewport.height) * 2;
+  // Under Panini the point on screen shows the rectilinear ray at another place.
+  const panini = paniniDrawnProjection(camera);
+  if (panini) [ndcX, ndcY] = paniniOutputToSourceNdc(ndcX, ndcY, panini);
   // Into view space through the projection alone, then out through the view: the large
   // ECEF translation never mixes with the projection's terms.
   const unproject = invert4(camera.getProjectionMatrix().m);
@@ -193,7 +199,8 @@ export function pickEllipsoidFromScreen(
 
 /**
  * Project a world/ECEF point to client (CSS) coordinates, in float64, through
- * the camera's viewport and the canvas's CSS scaling. Null behind the camera.
+ * the camera's projection, the Panini projection the picture is drawn with,
+ * if any, its viewport and the canvas's CSS scaling. Null behind the camera.
  */
 export function projectEcefToClient(
   worldPoint: Vector3,
@@ -205,7 +212,13 @@ export function projectEcefToClient(
   const view = transform4(camera.getViewMatrix().m, worldPoint.x, worldPoint.y, worldPoint.z);
   const clip = transform4(camera.getProjectionMatrix().m, view[0], view[1], view[2], view[3]);
   if (!(clip[3] > 0)) return null;
-  const ndcX = clip[0] / clip[3], ndcY = clip[1] / clip[3];
+  let ndcX = clip[0] / clip[3], ndcY = clip[1] / clip[3];
+  const panini = paniniDrawnProjection(camera);
+  if (panini) {
+    const shown = paniniSourceToOutputNdc(ndcX, ndcY, panini);
+    if (!shown) return null;
+    [ndcX, ndcY] = shown;
+  }
   const { viewport } = mapping;
   const x = viewport.x + ((ndcX + 1) / 2) * viewport.width;
   const y = viewport.y + ((1 - ndcY) / 2) * viewport.height;

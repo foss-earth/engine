@@ -3,8 +3,8 @@ import { measureMapResponse } from "../browser/mapDownloadMeter.js";
 import { Frustum, Matrix, Plane, Vector3, type Scene, type TransformNode } from "@babylonjs/core";
 import type { Tile, TilesRendererBase, TilesRendererBaseEventMap } from "3d-tiles-renderer/core";
 import type { GoogleCloudAuthPlugin } from "3d-tiles-renderer/core/plugins";
-import type { SettingsRegistry } from "@foss-earth/ui/settings";
-import type { NumberRange } from "@foss-earth/ui/settings";
+import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { NumberRange } from "@g-ai/3d-ui/settings";
 import { isSphereBelowHorizon } from "../terrain/imagery/imageryGeometry.js";
 import { ecefToGeodetic } from "../camera/cameraMath.js";
 import type { TerrainLightingAdapter } from "./imagery/terrainLightPlugin.js";
@@ -19,6 +19,21 @@ import { terrainRegionPriority, terrainRegionSupportPriority, type TerrainRegion
 import { attachTerrainRegionHighlight } from "./terrainRegionHighlight.js";
 import type { TerrainRegionCoverage } from "../surface/terrainRegion.js";
 import { blendTerrainErrors, TERRAIN_PROXIMITY_DEFAULTS } from "../terrain/terrainSelector.js";
+import { MAPTERHORN, type TerrainGrid, type TerrainSource, type TerrainTile } from "../terrain/terrainGrid.js";
+import {
+  createGoogleOceanMask,
+  googleBoundsMercatorRect,
+  googleOceanTileErrorMeters,
+  GOOGLE_OCEAN_MASK_ZOOM,
+  type GoogleOceanMask,
+} from "../terrain/googleOcean.js";
+import type { CoastlineRuntime } from "./imagery/coastlineTexture.js";
+import {
+  attachOceanSurfacePlugin,
+  getOceanSurfacePlugin,
+  GOOGLE_OCEAN_COLOR,
+  type OceanSurfaceMode,
+} from "./imagery/oceanSurfacePlugin.js";
 
 /** Structural Babylon binding over the public core traversal contract. */
 export interface GoogleTilesRenderer extends TilesRendererBase<TilesRendererBaseEventMap<TransformNode>> {
@@ -29,6 +44,22 @@ export interface GoogleTilesRenderer extends TilesRendererBase<TilesRendererBase
     adapter: "babylonjs-0.4.24";
     calculateTileViewError(tile: TileWithBabylonBounds, target: TileViewErrorTarget): void;
   };
+}
+
+/** Minimal elevation loader surface used to classify open-ocean Google 3D Tiles. */
+export interface GoogleOceanTerrainLoaderPort {
+  load(tile: TerrainTile): Promise<TerrainGrid>;
+  setPaused?(paused: boolean): void;
+  dispose(): void;
+}
+
+/** Diagnostic snapshot of Google 3D Tiles procedural ocean classification and shading. */
+export interface GoogleOceanStats {
+  enabled: boolean;
+  visibleSeaTiles: number;
+  loadedMaskTiles: number;
+  pendingMaskTiles: number;
+  failedMaskTiles: number;
 }
 
 const GOOGLE_3D_TILES_ROOT_URL = "https://tile.googleapis.com/v1/3dtiles/root.json";
@@ -70,6 +101,16 @@ export interface GoogleTilesRuntimeOptions {
   onDetailFeedback?: () => void;
   /** Actual visibility/disposal/adoption or loading/suspension status changed. */
   onSurfaceChange?: (change: SurfaceOwnerChange) => void;
+  /** Optional shared streaming vector-coastline SDF runtime for smooth per-pixel ocean masking. */
+  coastline?: CoastlineRuntime;
+  /** Optional coarse Mapterhorn elevation loader used when `map.ocean` is active without `coastline`. */
+  createTerrainLoader?: (
+    source: TerrainSource | undefined,
+    onBytes: ((bytes: number) => void) | undefined,
+    trackMemory: boolean,
+  ) => GoogleOceanTerrainLoaderPort;
+  /** Request another rendered frame when async ocean mask arrivals or setting changes alter shading/refinement. */
+  requestRender?: () => void;
   /** The registry holding `map.google.*`, followed live. Required from the host. */
   settings: SettingsRegistry;
   /** Third-party map traversal/parser consumes the supplied scene/device. */
@@ -99,6 +140,8 @@ export interface GoogleTilesRuntime {
   getRevision(): number;
   /** What the `map.google.*` budgets bound right now. */
   getLoadingState(): GoogleLoadingState;
+  /** Current procedural ocean mask & visible sea tile counts. */
+  getOceanStats(): GoogleOceanStats;
   /** The renderer's pixel-based detail target, optionally overridden for a session. */
   getTerrainDetailState(): GoogleTerrainDetailState;
   setTerrainDetailTarget(errorTarget: number | null): void;
@@ -205,7 +248,8 @@ interface TileWithBabylonBounds extends Tile {
 /** A tile's bounding sphere in tileset space, from its sphere or the corners of its box. */
 const tileSpheres = new WeakMap<object, { center: { x: number; y: number; z: number }; radius: number } | null>();
 function tileSphere(tile: TileWithBabylonBounds): { center: { x: number; y: number; z: number }; radius: number } | null {
-  const volume = tile.engineData.boundingVolume;
+  const volume = tile.engineData?.boundingVolume;
+  if (!volume) return null;
   const cached = tileSpheres.get(volume);
   if (cached !== undefined) return cached;
   let sphere: { center: { x: number; y: number; z: number }; radius: number } | null = null;
@@ -292,6 +336,104 @@ function cacheNativeViewMeasurement(tiles: GoogleTilesRenderer, scene: Scene): v
   };
 }
 
+interface TileOceanClassification {
+  readonly sea: boolean;
+  readonly mode: OceanSurfaceMode;
+  readonly radius: number;
+}
+
+/**
+ * Clamps screen-space error of verified open-ocean Google 3D Tiles to their
+ * ellipsoid cell sagitta before `observeLoadedError` and `applyViewMeasure`.
+ * Handles cameras inside a coarse ocean tile's curved OBB (`distance === 0`,
+ * native `error === Infinity`) by evaluating error at the camera's ellipsoid
+ * altitude instead of leaving `Infinity * scale = Infinity`.
+ */
+function applyOceanViewError(
+  tiles: GoogleTilesRenderer,
+  scene: Scene,
+  isOceanEnabled: () => boolean,
+  classifyTile: (tile: Tile, requestLoad: boolean) => TileOceanClassification,
+): void {
+  const renderer = tiles as GoogleTilesRendererWithViewError;
+  const innerCalculate = renderer.calculateTileViewError.bind(renderer);
+  const innerUpdate = tiles.update.bind(tiles);
+  const worldToTiles = Matrix.Identity();
+  const cameraInTiles = Vector3.Zero();
+  let updateDepth = 0;
+  let prepared = false;
+  let cameraAvailable = false;
+  let isOrthographic = false;
+  let orthographicPixelSize = 0;
+  let screenSpaceErrorDenominator = 0;
+  let cameraAltMeters = 1;
+
+  const prepareCamera = (): void => {
+    if (prepared && updateDepth > 0) return;
+    prepared = updateDepth > 0;
+    cameraAvailable = false;
+    const camera = scene.activeCamera;
+    if (!camera || !camera.globalPosition || typeof camera.getProjectionMatrix !== "function" || typeof scene.getEngine !== "function") {
+      return;
+    }
+    const engine = scene.getEngine();
+    if (!engine || typeof engine.getRenderWidth !== "function" || typeof engine.getRenderHeight !== "function") {
+      return;
+    }
+    const scaling = typeof engine.getHardwareScalingLevel === "function" ? engine.getHardwareScalingLevel() : 1;
+    const width = engine.getRenderWidth() * scaling;
+    const height = engine.getRenderHeight() * scaling;
+    const projection = camera.getProjectionMatrix().m;
+    if (!projection || width <= 0 || height <= 0 || projection[5] === 0) return;
+    isOrthographic = projection[15] === 1;
+    if (isOrthographic) {
+      if (projection[0] === 0) return;
+      orthographicPixelSize = Math.max((2 / projection[5]) / height, (2 / projection[0]) / width);
+      if (!(orthographicPixelSize > 0)) return;
+    } else {
+      screenSpaceErrorDenominator = (2 / projection[5]) / height;
+      if (!(screenSpaceErrorDenominator > 0)) return;
+    }
+    if (typeof tiles.group?.getWorldMatrix === "function") {
+      tiles.group.getWorldMatrix().invertToRef(worldToTiles);
+      Vector3.TransformCoordinatesToRef(camera.globalPosition, worldToTiles, cameraInTiles);
+    } else {
+      cameraInTiles.copyFrom(camera.globalPosition);
+    }
+    const alt = ecefToGeodetic(cameraInTiles.x, cameraInTiles.y, cameraInTiles.z).altMeters;
+    cameraAltMeters = Number.isFinite(alt) ? Math.max(1, Math.abs(alt)) : 1;
+    cameraAvailable = true;
+  };
+
+  tiles.update = () => {
+    updateDepth += 1;
+    prepared = false;
+    try { innerUpdate(); } finally { updateDepth -= 1; prepared = false; }
+  };
+
+  renderer.calculateTileViewError = (tile, target) => {
+    innerCalculate(tile, target);
+    if (!isOceanEnabled() || !target.inView) return;
+    const info = classifyTile(tile, true);
+    if (!info.sea || !(tile.geometricError > 0)) return;
+    const effectiveError = Math.min(tile.geometricError, googleOceanTileErrorMeters(info.radius));
+    prepareCamera();
+    if (cameraAvailable && isOrthographic) {
+      target.error = effectiveError / orthographicPixelSize;
+      return;
+    }
+    if (cameraAvailable && !isOrthographic && (!Number.isFinite(target.error) || target.distanceFromCamera < cameraAltMeters)) {
+      // Camera is inside or near the curved/padded OBB of a sea-level tile; true distance to 0 m ocean is at least cameraAltMeters.
+      const effectiveDistance = Math.max(1, target.distanceFromCamera, cameraAltMeters);
+      target.error = effectiveError / (effectiveDistance * screenSpaceErrorDenominator);
+      return;
+    }
+    if (effectiveError < tile.geometricError && Number.isFinite(target.error)) {
+      target.error = target.error * (effectiveError / tile.geometricError);
+    }
+  };
+}
+
 /**
  * On, the view leaves out a tile whose bounding sphere lies wholly below the
  * horizon of a sphere 1 km inside the ellipsoid's polar radius, seen from the
@@ -317,9 +459,15 @@ const STAND_IN_MIN_HEIGHT_METERS = 100;
  * the ground's own scale stay, as the finer tiles they stand in for are often
  * all that would show instead. The renderer still counts a hidden tile
  * visible; it is shown again here, unless the renderer has hidden it since.
+ * Intentional open-ocean leaves (`isOceanTile(tile)`) are never hidden as
+ * stand-ins because traversal deliberately stops refining them.
  * True when what is drawn changed.
  */
-function createStandInFilter(tiles: GoogleTilesRenderer, scene: Scene): (enabled: boolean) => boolean {
+function createStandInFilter(
+  tiles: GoogleTilesRenderer,
+  scene: Scene,
+  isOceanTile: (tile: Tile) => boolean,
+): (enabled: boolean) => boolean {
   type StandIn = TileWithBabylonBounds & { engineData: { scene?: TransformNode | null } };
   const hidden = new Set<StandIn>();
   const worldToTiles = Matrix.Identity(), eye = Vector3.Zero();
@@ -339,7 +487,9 @@ function createStandInFilter(tiles: GoogleTilesRenderer, scene: Scene): (enabled
       const node = tile.engineData.scene;
       if (!node) continue;
       let hide = false;
-      if (tile.geometricError > STAND_IN_HEIGHT_RATIO * STAND_IN_MIN_HEIGHT_METERS && (tile.children?.length ?? 0) > 0) {
+      const traversal = (tile as Tile & { traversal?: { isLeaf?: boolean; error?: number } }).traversal;
+      const isIntentionalOceanLeaf = isOceanTile(tile) && (!traversal || (typeof traversal.error === "number" ? traversal.error <= tiles.errorTarget : traversal.isLeaf === true));
+      if (!isIntentionalOceanLeaf && tile.geometricError > STAND_IN_HEIGHT_RATIO * STAND_IN_MIN_HEIGHT_METERS && (tile.children?.length ?? 0) > 0) {
         if (coarsest === null) {
           tiles.group.getWorldMatrix().invertToRef(worldToTiles);
           Vector3.TransformCoordinatesToRef(camera.globalPosition, worldToTiles, eye);
@@ -440,6 +590,9 @@ function applyViewMeasure(
   getProximityFocus: GoogleTilesRuntimeOptions["getProximityFocus"],
   nowMs: GoogleTilesRuntimeOptions["nowMs"],
   getTerrainRegions: GoogleTilesRuntimeOptions["getTerrainRegions"],
+  effectiveGeometricError: (tile: Tile, requestLoad: boolean) => number,
+  isOceanTile: (tile: Tile, requestLoad: boolean) => boolean,
+  getOceanRevision: () => number,
 ): () => void {
   const renderer = tiles as GoogleTilesRendererWithViewError;
   const nativeCalculateTileViewError = renderer.calculateTileViewError.bind(renderer);
@@ -463,7 +616,7 @@ function applyViewMeasure(
   const proximityMeasures = new WeakMap<TileWithBabylonBounds, { revision: number; volume: TileWithBabylonBounds["engineData"]["boundingVolume"]; measure: TileWithBabylonBounds["engineData"]["boundingVolume"]["distanceToPoint"]; geometricError: number; inView: boolean; error: number; distance: number }>();
   const proximityTarget = { inView: false, error: 0, distanceFromCamera: Infinity };
   let settingsDirty = true;
-  let proximityRevision = 0, measuredEyeVersion = -1, measuredFocusVersion = -1;
+  let proximityRevision = 0, measuredEyeVersion = -1, measuredFocusVersion = -1, measuredOceanRevision = -1;
   let measuredProjection = Number.NaN, measuredOrthographic = false, measuredErrorTarget = Number.NaN;
   let distinctFocusTrajectory = false;
   let lookaheadSeconds = 1.5;
@@ -480,9 +633,11 @@ function applyViewMeasure(
   let blendPower: number = TERRAIN_PROXIMITY_DEFAULTS.blendPower;
   let maxProximityErrorPx = 8;
   let hasDetailAnchor = false;
+  let anchorAltMeters = 1;
   let focus: GoogleFocus | null = null;
   let regions: readonly TerrainRegionDemand[] = [];
   let focusMinDistance = 0;
+  let focusAltMeters = 1;
   let focusErrorScale = 1;
   let focusViewer = { x: 0, y: 0, z: 0 };
   // `map.terrain.horizonCull`: the eye, in the tiles' frame, that the view's tiles are tested against.
@@ -536,6 +691,8 @@ function applyViewMeasure(
       screenSpaceErrorDenominator = 2 / projection[5] / height;
       if (anchor) {
         Vector3.TransformCoordinatesToRef(anchor, worldToTiles, anchorInTiles);
+        const alt = ecefToGeodetic(anchorInTiles.x, anchorInTiles.y, anchorInTiles.z).altMeters;
+        anchorAltMeters = Number.isFinite(alt) ? Math.max(1, Math.abs(alt)) : 1;
         hasDetailAnchor = true;
       }
       if (proximityEnabled) {
@@ -573,14 +730,19 @@ function applyViewMeasure(
         updateTrajectory(focusTrajectory, proximityAnchor === "eye" ? null : getProximityFocus?.() ?? nextFocus?.position ?? (hasDetailAnchor ? anchorInTiles : null), at, lookaheadSeconds);
         distinctFocusTrajectory = focusTrajectory.active && (!eyeTrajectory.active || !focusTrajectory.start.equals(eyeTrajectory.start) || !focusTrajectory.end.equals(eyeTrajectory.end));
         const projection = isOrthographic ? orthographicPixelSize : screenSpaceErrorDenominator;
+        const oceanRev = getOceanRevision();
         if (eyeTrajectory.version !== measuredEyeVersion || focusTrajectory.version !== measuredFocusVersion
-          || projection !== measuredProjection || isOrthographic !== measuredOrthographic || tiles.errorTarget !== measuredErrorTarget) proximityRevision++;
+          || projection !== measuredProjection || isOrthographic !== measuredOrthographic || tiles.errorTarget !== measuredErrorTarget
+          || oceanRev !== measuredOceanRevision) proximityRevision++;
         measuredEyeVersion = eyeTrajectory.version; measuredFocusVersion = focusTrajectory.version;
         measuredProjection = projection; measuredOrthographic = isOrthographic; measuredErrorTarget = tiles.errorTarget;
+        measuredOceanRevision = oceanRev;
       }
       if (nextFocus) {
         focus = nextFocus;
         focusInTiles.set(nextFocus.position.x, nextFocus.position.y, nextFocus.position.z);
+        const focusAlt = ecefToGeodetic(focusInTiles.x, focusInTiles.y, focusInTiles.z).altMeters;
+        focusAltMeters = Number.isFinite(focusAlt) ? Math.max(1, Math.abs(focusAlt)) : 1;
         Vector3.TransformCoordinatesToRef(camera.globalPosition, worldToTiles, cameraInTiles);
         focusMinDistance = Vector3.Distance(cameraInTiles, focusInTiles);
         const finest = nextFocus.finestErrorPx ?? tiles.errorTarget;
@@ -605,9 +767,14 @@ function applyViewMeasure(
     nativeUpdate();
   };
 
-  const errorAt = (tile: TileWithBabylonBounds, distance: number): number => {
-    if (isOrthographic) return tile.geometricError / orthographicPixelSize;
-    return distance === 0 ? Infinity : tile.geometricError / (distance * screenSpaceErrorDenominator);
+  const errorAt = (tile: TileWithBabylonBounds, distance: number, requestLoad: boolean, seaMinDistance = 0): number => {
+    const geometricError = effectiveGeometricError(tile, requestLoad);
+    if (isOrthographic) return geometricError / orthographicPixelSize;
+    let effectiveDistance = distance;
+    if (seaMinDistance > 0 && effectiveDistance < seaMinDistance && isOceanTile(tile, requestLoad)) {
+      effectiveDistance = seaMinDistance;
+    }
+    return effectiveDistance === 0 ? Infinity : geometricError / (effectiveDistance * screenSpaceErrorDenominator);
   };
 
   // Within each interval between local box-face crossings, clamping is affine.
@@ -717,8 +884,15 @@ function applyViewMeasure(
     const sphere = tileSphere(tile);
     if (sphere && isSphereBelowHorizon(closestAnchor, sphere.center, sphere.radius)) return 0;
     const u = Math.max(0, Math.min(1, (distance - coreMeters) / Math.max(1, radiusMeters - coreMeters)));
-    let error = proximityWeight === 0 ? 0 : proximityWeight * (1 - u ** falloffExponent) * errorAt(tile, Math.max(1, distance));
-    if (distance <= coreMeters) error = Math.max(error, tiles.errorTarget * (tile.geometricError / maxProximityErrorPx));
+    const geometricError = effectiveGeometricError(tile, true);
+    const sea = isOceanTile(tile, true);
+    let proxDistance = Math.max(1, distance);
+    if (sea) {
+      const closestAlt = ecefToGeodetic(closestAnchor.x, closestAnchor.y, closestAnchor.z).altMeters;
+      if (Number.isFinite(closestAlt)) proxDistance = Math.max(proxDistance, Math.abs(closestAlt));
+    }
+    let error = proximityWeight === 0 ? 0 : proximityWeight * (1 - u ** falloffExponent) * errorAt(tile, proxDistance, true);
+    if (distance <= coreMeters) error = Math.max(error, tiles.errorTarget * (geometricError / maxProximityErrorPx));
     target.inView = true;
     target.distanceFromCamera = Math.min(target.distanceFromCamera, distance);
     return error;
@@ -733,7 +907,7 @@ function applyViewMeasure(
       const errorMeters = priority === null ? demand.minimum.googleErrorMeters : demand.final.googleErrorMeters;
       target.inView = true;
       // Metres of geometric error, explicitly independent of camera SSE.
-      target.error = Math.max(target.error, tiles.errorTarget * tile.geometricError / errorMeters * 1.001);
+      target.error = Math.max(target.error, tiles.errorTarget * effectiveGeometricError(tile, true) / errorMeters * 1.001);
       // Sphere first; the cone follows predicted time to arrival.
       target.distanceFromCamera = Math.min(target.distanceFromCamera, priority ?? support!);
     }
@@ -749,14 +923,14 @@ function applyViewMeasure(
     if (hasDetailAnchor) {
       const distance = tile.engineData.boundingVolume.distanceToPoint(anchorInTiles);
       target.distanceFromCamera = distance;
-      target.error = errorAt(tile, distance);
+      target.error = errorAt(tile, distance, target.inView, anchorAltMeters);
     }
     if (focus) {
       const distance = tile.engineData.boundingVolume.distanceToPoint(focusInTiles);
       const sphere = focus.horizonCull ? tileSphere(tile) : null;
       const hidden = sphere !== null && isSphereBelowHorizon(focusViewer, sphere.center, sphere.radius);
       const within = !hidden && distance <= focus.radiusMeters;
-      const focusError = errorAt(tile, Math.max(1, distance, focusMinDistance)) * focusErrorScale;
+      const focusError = errorAt(tile, Math.max(1, distance, focusMinDistance), within, focusAltMeters) * focusErrorScale;
       if (focus.mode === "around") {
         // Every tile the point can see takes part; only those within the radius refine.
         target.inView = !hidden;
@@ -889,6 +1063,9 @@ function createHostedTilesPlugin(credential: Extract<GoogleTilesCredential, { ki
   return plugin;
 }
 
+const NOT_SEA: TileOceanClassification = Object.freeze({ sea: false, mode: "land", radius: 0 });
+const GOOGLE_OCEAN_MASK_MAX_IN_FLIGHT = 8;
+
 export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): SettledGoogleTilesRuntime {
   const {
     scene,
@@ -923,22 +1100,321 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
     const root = rootOwner.loadRootTileset.bind(tiles);
     rootOwner.loadRootTileset = () => work.run(() => root());
   }
+  const settings = options.settings;
+  let suspended = false;
+  let disposed = false;
+
+  const oceanEnabled = (): boolean =>
+    Boolean(options.coastline || options.createTerrainLoader) && (settings.has("map.ocean") ? settings.get("map.ocean") !== "off" : true);
+  const coastBufferMeters = (): number => {
+    if (!settings.has("map.ocean.coastBufferMeters")) return 0;
+    const value = settings.get("map.ocean.coastBufferMeters");
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+  };
+  const minFetchDepthMeters = (): number => {
+    if (!settings.has("map.ocean.minFetchDepthMeters")) return 0;
+    const value = settings.get("map.ocean.minFetchDepthMeters");
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+  };
+  let oceanLoader: GoogleOceanTerrainLoaderPort | null = null;
+  let oceanMask: GoogleOceanMask | null = null;
+  let oceanRevision = 0;
+  let oceanSyncPending = false;
+  let refreshViewSettings: () => void = () => {};
+  const loadedModels = new Map<Tile, TransformNode>();
+  const oceanNowMs = options.nowMs ?? (typeof performance !== "undefined" && typeof performance.now === "function" ? () => performance.now() : Date.now);
+  const tileOceanCache = new WeakMap<Tile, { revision: number; maskVersion: number; bufferMeters: number; minFetchDepth: number; enabled: boolean; requested: boolean; sea: boolean; mode: OceanSurfaceMode; radius: number; retryAt: number }>();
+  const tileRectCache = new WeakMap<Tile, ReturnType<typeof googleBoundsMercatorRect>>();
+
+  const syncModelOcean = (model: TransformNode, mode: OceanSurfaceMode): boolean => {
+    let changed = false;
+    for (const mesh of model.getChildMeshes()) {
+      const material = mesh.material;
+      if (!material) continue;
+      // Never attach OceanSurfaceMaterialPlugin lazily after first draw: all Google tile
+      // materials attach it in one fixed order in handleLoadModel so their UBO layouts match.
+      const plugin = getOceanSurfacePlugin(material);
+      if (plugin?.setOceanMode(mode, mode !== "land" ? GOOGLE_OCEAN_COLOR : undefined)) changed = true;
+    }
+    return changed;
+  };
+
+  const syncLoadedModelsOcean = (): void => {
+    for (const [tile, model] of loadedModels) {
+      syncModelOcean(model, classifyTile(tile, false).mode);
+    }
+  };
+
+  const handleOceanMaskLoaded = (): void => {
+    if (disposed) return;
+    oceanRevision += 1;
+    if (suspended || !oceanEnabled()) {
+      if (suspended) oceanSyncPending = true;
+      return;
+    }
+    syncLoadedModelsOcean();
+    refreshViewSettings();
+    options.onSurfaceChange?.("status");
+    options.requestRender?.();
+  };
+
+  const handleOceanSaturationCleared = (): void => {
+    if (disposed) return;
+    oceanRevision += 1;
+    if (suspended || !oceanEnabled()) {
+      if (suspended) oceanSyncPending = true;
+      return;
+    }
+    refreshViewSettings();
+    options.requestRender?.();
+  };
+
+  const ensureOceanMask = (): GoogleOceanMask | null => {
+    if (disposed || options.coastline || !oceanEnabled() || !options.createTerrainLoader) return null;
+    if (oceanMask) return oceanMask;
+    const loader = options.createTerrainLoader(MAPTERHORN, options.onDownloadBytes, false);
+    loader.setPaused?.(suspended);
+    oceanLoader = loader;
+    const mask = createGoogleOceanMask({
+      loadGrid: tile => work.run(() => loader.load(tile)),
+      zoom: Math.min(GOOGLE_OCEAN_MASK_ZOOM, MAPTERHORN.maxZoom),
+      maxInFlight: GOOGLE_OCEAN_MASK_MAX_IN_FLIGHT,
+      nowMs: oceanNowMs,
+      onMaskLoaded: handleOceanMaskLoaded,
+      onSaturationCleared: handleOceanSaturationCleared,
+    });
+    oceanMask = mask;
+    return mask;
+  };
+
+  const classifyTile = (tile: Tile, requestLoad: boolean): TileOceanClassification => {
+    const enabled = oceanEnabled();
+    if (!enabled || disposed) return NOT_SEA;
+    const bounded = tile as TileWithBabylonBounds;
+    if (options.coastline) {
+      const coastlineRev = options.coastline.getRevision();
+      const bufferMeters = coastBufferMeters();
+      const minFetchDepth = minFetchDepthMeters();
+      const cached = tileOceanCache.get(tile);
+      if (
+        cached
+        && cached.revision === oceanRevision
+        && cached.maskVersion === coastlineRev
+        && cached.bufferMeters === bufferMeters
+        && cached.minFetchDepth === minFetchDepth
+        && cached.enabled === enabled
+      ) {
+        return cached;
+      }
+      const sphere = tileSphere(bounded);
+      if (!sphere) return NOT_SEA;
+      let rect = tileRectCache.get(tile);
+      if (rect === undefined) {
+        const obbPoints = bounded.engineData?.boundingVolume?.obb?.points;
+        rect = googleBoundsMercatorRect({
+          sphereCenter: sphere.center,
+          sphereRadius: sphere.radius,
+          obbPoints: obbPoints && obbPoints.length > 0 ? obbPoints : undefined,
+        });
+        tileRectCache.set(tile, rect);
+      }
+      // Hemisphere/global roots or polar volumes (rect === null) keep refining
+      // normally (sea: false) while shading with the global coastline SDF mask.
+      const mode: OceanSurfaceMode = rect
+        ? options.coastline.classifyMercatorBounds(rect.u0, rect.u1, rect.v0, rect.v1, bufferMeters, minFetchDepth)
+        : "coastal";
+      const sea = mode === "ocean";
+      const entry = {
+        revision: oceanRevision,
+        maskVersion: coastlineRev,
+        bufferMeters,
+        minFetchDepth,
+        enabled,
+        requested: true,
+        sea,
+        mode,
+        radius: sphere.radius,
+        retryAt: Infinity,
+      };
+      tileOceanCache.set(tile, entry);
+      return entry;
+    }
+    const allowRequest = requestLoad && !suspended;
+    const mask = allowRequest ? ensureOceanMask() : oceanMask;
+    if (!mask) return NOT_SEA;
+    const now = oceanNowMs();
+    const currentMaskVersion = mask.getVersion();
+    const cached = tileOceanCache.get(tile);
+    if (
+      cached
+      && cached.revision === oceanRevision
+      && cached.maskVersion === currentMaskVersion
+      && cached.enabled === enabled
+      && (!allowRequest || cached.sea || (cached.requested && now < cached.retryAt))
+    ) {
+      return cached;
+    }
+    const sphere = tileSphere(bounded);
+    if (!sphere) return NOT_SEA;
+    const obbPoints = bounded.engineData?.boundingVolume?.obb?.points;
+    const sea = mask.classify({
+      sphereCenter: sphere.center,
+      sphereRadius: sphere.radius,
+      obbPoints: obbPoints && obbPoints.length > 0 ? obbPoints : undefined,
+    }, allowRequest, now);
+    const saturated = allowRequest && mask.getStats().pendingTiles >= GOOGLE_OCEAN_MASK_MAX_IN_FLIGHT;
+    const entry = {
+      revision: oceanRevision,
+      maskVersion: mask.getVersion(),
+      bufferMeters: 0,
+      minFetchDepth: 0,
+      enabled,
+      requested: allowRequest && !saturated,
+      sea,
+      mode: (sea ? "ocean" : "land") as OceanSurfaceMode,
+      radius: sphere.radius,
+      retryAt: sea ? Infinity : mask.getNextRetryAt(now),
+    };
+    tileOceanCache.set(tile, entry);
+    return entry;
+  };
+
+  const isOceanTile = (tile: Tile, requestLoad = false): boolean => classifyTile(tile, requestLoad).sea;
+
+  const effectiveGeometricError = (tile: Tile, requestLoad: boolean): number => {
+    if (!(tile.geometricError > 0)) return tile.geometricError;
+    const info = classifyTile(tile, requestLoad);
+    if (!info.sea) return tile.geometricError;
+    return Math.min(tile.geometricError, googleOceanTileErrorMeters(info.radius));
+  };
+
+  let proximityOceanEpoch = 0;
+  let lastObservedOceanRevision = -1;
+  let lastObservedMaskVersion = -1;
+  let lastObservedBufferMeters = -1;
+  let lastObservedMinFetchDepth = -1;
+  let lastObservedRetryAt = Infinity;
+  const getOceanMeasureRevision = (): number => {
+    if (options.coastline) {
+      const coastlineRev = options.coastline.getRevision();
+      const bufferMeters = coastBufferMeters();
+      const minFetchDepth = minFetchDepthMeters();
+      if (
+        oceanRevision !== lastObservedOceanRevision
+        || coastlineRev !== lastObservedMaskVersion
+        || bufferMeters !== lastObservedBufferMeters
+        || minFetchDepth !== lastObservedMinFetchDepth
+      ) {
+        proximityOceanEpoch += 1;
+        lastObservedOceanRevision = oceanRevision;
+        lastObservedMaskVersion = coastlineRev;
+        lastObservedBufferMeters = bufferMeters;
+        lastObservedMinFetchDepth = minFetchDepth;
+      }
+      return proximityOceanEpoch;
+    }
+    const mask = oceanMask;
+    const maskVersion = mask?.getVersion() ?? 0;
+    const now = oceanNowMs();
+    if (
+      oceanRevision !== lastObservedOceanRevision
+      || maskVersion !== lastObservedMaskVersion
+      || now >= lastObservedRetryAt
+    ) {
+      proximityOceanEpoch += 1;
+      lastObservedOceanRevision = oceanRevision;
+      lastObservedMaskVersion = maskVersion;
+      lastObservedRetryAt = mask ? mask.getNextRetryAt(now) : Infinity;
+    }
+    return proximityOceanEpoch;
+  };
+
+  setupCleanup.push(() => { oceanMask?.dispose(); oceanLoader?.dispose(); loadedModels.clear(); });
+
   prepareDrawableTiles(tiles, drawableLifetime.signal, options, work);
   cacheNativeViewMeasurement(tiles, scene);
-  const filterStandIns = createStandInFilter(tiles, scene);
+  applyOceanViewError(tiles, scene, oceanEnabled, classifyTile);
+  const filterStandIns = createStandInFilter(tiles, scene, tile => isOceanTile(tile, false));
   const readLoadedError = observeLoadedError(tiles);
   let loadedErrorTarget: number | null = null;
   let loadedDistribution: DetailDistribution = unavailableDetailDistribution("google", "google", 1, "Loaded detail has not been measured.");
-  const refreshViewSettings = applyViewMeasure(tiles, scene, options.getTerrainDetailAnchor, options.getFocus, options.settings, options.getProximityFocus, options.nowMs, options.getTerrainRegions);
-  const settings = options.settings;
-  let suspended = false;
+  refreshViewSettings = applyViewMeasure(
+    tiles,
+    scene,
+    options.getTerrainDetailAnchor,
+    options.getFocus,
+    options.settings,
+    options.getProximityFocus,
+    options.nowMs,
+    options.getTerrainRegions,
+    effectiveGeometricError,
+    isOceanTile,
+    getOceanMeasureRevision,
+  );
   applyLoadingParameters(tiles, settings);
   const loadingIds = new Set<string>(GOOGLE_LOADING_IDS);
+  let appliedOcean = oceanEnabled();
+  let appliedCoastBuffer = coastBufferMeters();
+  let appliedMinFetchDepth = minFetchDepthMeters();
   const unsubscribeSettings = settings.subscribe(changed => {
+    if (disposed) return;
     if ([...changed].some(id => loadingIds.has(id))) applyLoadingParameters(tiles, settings, suspended);
     for (const id of changed) if (id.startsWith("map.terrain.")) { refreshViewSettings(); break; }
+    let oceanSettingChanged = false;
+    if (changed.has("map.ocean")) {
+      const nextOcean = oceanEnabled();
+      if (nextOcean !== appliedOcean) {
+        appliedOcean = nextOcean;
+        oceanSettingChanged = true;
+        if (nextOcean) {
+          if (!suspended && !options.coastline) ensureOceanMask();
+          oceanLoader?.setPaused?.(suspended);
+        } else {
+          oceanLoader?.setPaused?.(true);
+        }
+      }
+    }
+    if (changed.has("map.ocean.coastBufferMeters")) {
+      const nextBuffer = coastBufferMeters();
+      if (nextBuffer !== appliedCoastBuffer) {
+        appliedCoastBuffer = nextBuffer;
+        if (oceanEnabled()) oceanSettingChanged = true;
+      }
+    }
+    if (changed.has("map.ocean.minFetchDepthMeters")) {
+      const nextDepth = minFetchDepthMeters();
+      if (nextDepth !== appliedMinFetchDepth) {
+        appliedMinFetchDepth = nextDepth;
+        if (oceanEnabled()) oceanSettingChanged = true;
+      }
+    }
+    if (oceanSettingChanged) {
+      oceanRevision += 1;
+      if (suspended) {
+        oceanSyncPending = true;
+      } else {
+        oceanSyncPending = false;
+        syncLoadedModelsOcean();
+        refreshViewSettings();
+        options.onSurfaceChange?.("status");
+        options.requestRender?.();
+      }
+    }
   });
   setupCleanup.push(unsubscribeSettings);
+  const unsubscribeCoastline = options.coastline?.subscribe(() => {
+    if (disposed) return;
+    oceanRevision += 1;
+    if (suspended || !oceanEnabled()) {
+      if (suspended) oceanSyncPending = true;
+      return;
+    }
+    syncLoadedModelsOcean();
+    refreshViewSettings();
+    options.onSurfaceChange?.("status");
+    options.requestRender?.();
+  }) ?? (() => {});
+  setupCleanup.push(unsubscribeCoastline);
   tiles.fetchOptions.mode = "cors";
   // A reload reuses the browser's copies of models and child tilesets. Their
   // URLs carry the session the root issued, so the root is revalidated instead
@@ -997,7 +1473,6 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
   const defaultErrorTarget = tiles.errorTarget;
   let overrideErrorTarget: number | null = null;
   let surfaceRevision = 0;
-  let disposed = false;
   const handleSurfaceChange = (): void => {
     if (disposed) return;
     surfaceRevision += 1;
@@ -1027,14 +1502,26 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
 
   const handleLoadModel = (event: { scene: TransformNode; tile: Tile }): void => {
     if (disposed) return;
+    if (event.tile && event.scene) loadedModels.set(event.tile, event.scene);
+    const mode = event.tile ? classifyTile(event.tile, false).mode : "land";
     for (const mesh of event.scene.getChildMeshes()) {
       mesh.metadata = { ...mesh.metadata, googleGeometricErrorMeters: event.tile.geometricError };
+      // Attach OceanSurface unconditionally in fixed order (250 < TerrainLight 300 < TerrainRegionHighlight 400)
+      // when ocean support is wired, so land, coastal, and ocean tiles share an identical UBO layout and shader cache key.
+      if (mesh.material && (options.coastline || options.createTerrainLoader)) {
+        const oceanPlugin = attachOceanSurfacePlugin(mesh.material);
+        if (mode !== "land") oceanPlugin?.setOceanMode(mode, GOOGLE_OCEAN_COLOR);
+      }
       // A tile whose material comes unlit is shown under the sky's light on the ground, as 2D imagery is.
       if (mesh.material) options.lighting.followTerrainLight(mesh.material);
       // Its surface inside a shown aircraft region is tinted red.
       if (mesh.material) attachTerrainRegionHighlight(mesh.material);
     }
     options.onSurfaceChange?.("loading");
+  };
+  const handleDisposeModel = (event: { tile?: Tile }): void => {
+    if (event?.tile) loadedModels.delete(event.tile);
+    handleSurfaceChange();
   };
   const handleAsyncLoadChange = (): void => { if (!disposed) options.onSurfaceChange?.("loading"); };
 
@@ -1068,7 +1555,7 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
   tiles.addEventListener("load-tileset", handleAsyncLoadChange);
   tiles.addEventListener("tile-download-start", handleAsyncLoadChange);
   tiles.addEventListener("tile-visibility-change", handleSurfaceChange);
-  tiles.addEventListener("dispose-model", handleSurfaceChange);
+  tiles.addEventListener("dispose-model", handleDisposeModel);
 
   return {
     tiles, whenSettled: () => work.whenSettled(),
@@ -1081,7 +1568,7 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
         if (terrainRegionPriority(demand, point => bound.distanceToPoint(point)) === null) return;
         const node = (tile as Tile & { engineData?: { scene?: TransformNode } }).engineData?.scene;
         const loaded = tiles.visibleTiles.has(tile) && tileDrawable(tile) && (!node || node.isEnabled());
-        if (loaded && tile.geometricError <= target) { result.totalTiles++; result.readyTiles++; return; }
+        if (loaded && effectiveGeometricError(tile, false) <= target) { result.totalTiles++; result.readyTiles++; return; }
         if (tile.children?.length) { for (const child of tile.children) visit(child); return; }
         result.totalTiles++;
         // A drawn terminal tile is the finest this map has here, however far it
@@ -1114,6 +1601,33 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
         preparingChildren: children ? running(children) + waiting(children) : 0,
       };
     },
+    getOceanStats() {
+      const enabled = oceanEnabled();
+      let visibleSeaTiles = 0;
+      if (enabled) {
+        for (const tile of tiles.visibleTiles) {
+          if (isOceanTile(tile, false)) visibleSeaTiles += 1;
+        }
+      }
+      if (options.coastline) {
+        const stats = options.coastline.getStats();
+        return {
+          enabled,
+          visibleSeaTiles,
+          loadedMaskTiles: stats.cachedTiles,
+          pendingMaskTiles: stats.pendingTiles,
+          failedMaskTiles: stats.failedTiles,
+        };
+      }
+      const maskStats = oceanMask?.getStats() ?? { loadedTiles: 0, pendingTiles: 0, failedTiles: 0 };
+      return {
+        enabled,
+        visibleSeaTiles,
+        loadedMaskTiles: maskStats.loadedTiles,
+        pendingMaskTiles: maskStats.pendingTiles,
+        failedMaskTiles: maskStats.failedTiles,
+      };
+    },
     getTerrainDetailState() {
       return { defaultErrorTarget, errorTarget: tiles.errorTarget, overrideErrorTarget, loadedErrorTarget, loadedDistribution };
     },
@@ -1137,7 +1651,14 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
       if (suspended === next || disposed) return;
       suspended = next;
       applyLoadingParameters(tiles, settings, suspended);
+      oceanLoader?.setPaused?.(suspended || !oceanEnabled());
       if (!suspended) {
+        if (oceanSyncPending || oceanEnabled()) {
+          oceanSyncPending = false;
+          syncLoadedModelsOcean();
+          refreshViewSettings();
+          options.requestRender?.();
+        }
         // Queued jobs wait for an addition or a completion to run; start them now.
         for (const queue of [tiles.downloadQueue, tiles.parseQueue]) (queue as unknown as { scheduleJobRun?: () => void }).scheduleJobRun?.();
       }
@@ -1149,7 +1670,10 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
       surfaceRevision += 1;
       work.close();
       try { finishOwnedCleanup([
-        () => drawableLifetime.abort(), unsubscribeSettings,
+        () => drawableLifetime.abort(), unsubscribeSettings, unsubscribeCoastline,
+        () => oceanMask?.dispose(),
+        () => oceanLoader?.dispose(),
+        () => loadedModels.clear(),
         ...[tiles.downloadQueue, tiles.parseQueue, ...(childQueue ? [childQueue] : [])].map(queue => () => queue.removeByFilter?.(() => true)),
         () => tiles.removeEventListener("tiles-load-start", handleLoadStart),
         () => tiles.removeEventListener("tiles-load-end", handleLoadEnd),
@@ -1159,7 +1683,7 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
         () => tiles.removeEventListener("load-tileset", handleAsyncLoadChange),
         () => tiles.removeEventListener("tile-download-start", handleAsyncLoadChange),
         () => tiles.removeEventListener("tile-visibility-change", handleSurfaceChange),
-        () => tiles.removeEventListener("dispose-model", handleSurfaceChange),
+        () => tiles.removeEventListener("dispose-model", handleDisposeModel),
         () => tiles.dispose(), () => options.onSurfaceChange?.("disposed"),
       ], "Google map cleanup failed."); } catch (error) { work.recordCleanupFailure(error); throw error; }
     },

@@ -1,6 +1,6 @@
 /** Prepared installed-artifact declaration fixture; no private or checkout imports. */
 import type { Scene, GeospatialCamera } from "@babylonjs/core";
-import type { SettingsRegistry } from "@foss-earth/ui/settings";
+import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
 import type { RenderScheduler } from "@foss-earth/renderer";
 import { createTextureDevicePorts, createPendingImageTexture, createTextureTransferTracker, createCanvasTextureDevicePorts } from "@foss-earth/renderer/babylon";
 import { createNavigationCameraAdapter, createMapTextureLoader, type ImageryAtlasDevicePorts, type RasterTilesRuntimeOptions,
