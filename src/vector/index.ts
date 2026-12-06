@@ -1,3 +1,4 @@
+export * from "./bootstrap.js";
 export * from "./cache.js";
 export * from "./client.js";
 export * from "./declutter.js";

@@ -57,7 +57,7 @@ import { ecefToVector3, projectEcefToClient } from "./anchorPan.js";
 import type { NavigationAnchorMarkers, NavigationAnchorMarkerView } from "../browser/navigationAnchorMarkers.js";
 import { createBorrowedRuntimeAuthority } from "./borrowedRuntimeAuthority.js";
 import type { GlobeRuntimeOptions, GlobeMapDebugSnapshot } from "./globeRuntimePorts.js";
-import { gateWorldInput, worldViewportHeight } from "../browser/worldViewport.js";
+import { gateWorldInput, worldViewportHeight, worldViewportRect } from "../browser/worldViewport.js";
 import { attachWorldViewport } from "./worldViewport.js";
 export type * from "./globeRuntimePorts.js";
 export { NAVIGATION_PRESENTATION_LAYER };
@@ -2407,8 +2407,13 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
         out.distanceMeters = Math.max(1, geospatialCamera.radius);
       } else return false;
       out.fovRad = geospatialCamera?.fov ?? cameraFieldOfViewRad();
-      out.viewportWidthPx = Math.max(1, renderer.engine.getRenderWidth());
-      out.viewportHeightPx = Math.max(1, renderer.engine.getRenderHeight());
+      const worldRect = worldViewportRect(canvas);
+      const scale = renderer.engine.getHardwareScalingLevel() || 1;
+      out.viewportWidthPx = Math.max(1, worldRect.width > 0 ? worldRect.width : renderer.engine.getRenderWidth() * scale);
+      out.viewportHeightPx = Math.max(1, worldRect.height > 0 ? worldRect.height : renderer.engine.getRenderHeight() * scale);
+      out.paniniHorizontalScale = paniniGeometry.isActive() || paniniPass.isAttached()
+        ? 1 + 0.35 * Math.min(1, paniniShape().distance)
+        : 1;
       return true;
     },
     getFlags: (out) => { readVectorFlags(settings, status.mode === "google-tiles", out); },
@@ -2417,9 +2422,11 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     getWorldMatrix: worldMatrix,
     nowMs: () => clock.nowMs(),
     after: (callback, delayMs) => clock.after(callback, delayMs),
+    decodeTile: options.mapPorts.vector?.decodeTile,
   });
   authority.own(() => { vectorOverlay?.dispose(); vectorOverlay = null; });
   authority.own(options.lifecycle.onDeviceLost(() => { vectorOverlay?.invalidate(); }));
+  authority.own(options.lifecycle.onDeviceRestored(() => { vectorOverlay?.invalidate(); scheduler.requestRender(); }));
   authority.own(settings.subscribe(changed => {
     if (VECTOR_SETTING_IDS.some(id => changed.has(id))) scheduler.requestRender();
   }));

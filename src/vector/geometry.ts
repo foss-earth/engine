@@ -1,6 +1,9 @@
 import { geodeticToEcef } from "../camera/cameraMath.js";
-import type { BuildingFootprint, RoadLine } from "./openMapTiles.js";
-import { ROAD_KINDS, roadColor, roadVisible, strokeMeters, type RoadKind } from "./style.js";
+import type { BoundaryLine, BuildingFootprint, RoadLine } from "./openMapTiles.js";
+import {
+  boundaryColor, boundaryVisible, boundaryWidthMeters, ROAD_KINDS, roadColor, roadVisible, strokeMeters,
+  type RoadKind,
+} from "./style.js";
 import { tilePointToLonLat, type Ecef, type TileCoord } from "./tileMath.js";
 import { triangulateFootprint } from "./triangulate.js";
 
@@ -115,7 +118,7 @@ function hugGround(points: Ecef[]): void {
   for (let i = points.length - 2; i >= 0; i--) pull(i + 1, i);
 }
 
-function addRibbon(group: Group, origin: Ecef, points: readonly Ecef[], halfWidth: number): void {
+function addRibbon(group: Group, origin: Ecef, points: readonly Ecef[], halfWidth: number, dashed = false): void {
   const count = points.length;
   if (count < 2) return;
   const base = group.positions.length / 3;
@@ -168,6 +171,7 @@ function addRibbon(group: Group, origin: Ecef, points: readonly Ecef[], halfWidt
     );
   }
   for (let i = 0; i < count - 1; i++) {
+    if (dashed && (i & 1) === 1) continue;
     const a = base + i * 2;
     group.indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
   }
@@ -217,6 +221,58 @@ export function buildRoadMeshes(
       raise(center, lift);
       if (center.length < 2 || vertices + center.length * 2 > VERTEX_BUDGET) continue;
       addRibbon(group, origin, center, width * 0.5);
+      vertices += center.length * 2;
+    }
+  }
+  return finish(origin, groups);
+}
+
+/**
+ * Administrative border ribbons (country = admin_level 2, state/province = 4, county = 6)
+ * in local ECEF, ordered country-first so coarse geopolitical boundaries survive budget caps.
+ */
+export function buildBoundaryMeshes(
+  tile: TileCoord,
+  boundaries: readonly BoundaryLine[],
+  extent: number,
+  zoom: number,
+  metersPerPixelValue: number,
+  heightAt: (latDeg: number, lonDeg: number) => number,
+  liftBaseMeters = 4,
+): MeshData[] {
+  if (boundaries.length === 0) return [];
+  const origin = tileOrigin(tile);
+  const groups = new Map<string, Group>();
+  const ordered = boundaries.length > 64
+    ? boundaries.slice().sort((a, b) => a.adminLevel - b.adminLevel)
+    : boundaries;
+  let vertices = 0;
+  const center: Ecef[] = [];
+  const altitudeLift = Math.max(liftBaseMeters, Math.min(2500, metersPerPixelValue * 1.4));
+  for (const border of ordered) {
+    if (border.maritime || !boundaryVisible(border.adminLevel, zoom) || vertices >= VERTEX_BUDGET) continue;
+    const color = boundaryColor(border.adminLevel, border.disputed);
+    const key = `${border.adminLevel}:${border.disputed ? 1 : 0}:${colorKey(color)}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { color, positions: [], indices: [] };
+      groups.set(key, group);
+    }
+    const width = boundaryWidthMeters(border.adminLevel, metersPerPixelValue);
+    const tierLift = altitudeLift + (border.adminLevel === 2 ? 3 : border.adminLevel === 4 ? 1.5 : 0.5);
+    for (const source of border.lines) {
+      const line = decimate(source, 96);
+      center.length = 0;
+      for (let i = 0; i < line.length; i += 2) {
+        const ll = tilePointToLonLat(tile, line[i], line[i + 1], extent);
+        const point = at(tile, extent, line[i], line[i + 1], heightAt(ll.latDeg, ll.lonDeg), { x: 0, y: 0, z: 0 });
+        const previous = center[center.length - 1];
+        if (previous && Math.hypot(point.x - previous.x, point.y - previous.y, point.z - previous.z) < 0.8) continue;
+        center.push(point);
+      }
+      raise(center, tierLift);
+      if (center.length < 2 || vertices + center.length * 2 > VERTEX_BUDGET) continue;
+      addRibbon(group, origin, center, width * 0.5, border.disputed);
       vertices += center.length * 2;
     }
   }

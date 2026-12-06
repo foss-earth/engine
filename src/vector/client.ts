@@ -1,6 +1,6 @@
 import { createLru } from "./cache.js";
 import { decodeOpenMapTile, emptyOpenMapTile, openMapTileBytes, type OpenMapTile } from "./openMapTiles.js";
-import { FALLBACK_SOURCE, OPENFREEMAP_TILEJSON_URL, parseTileJson, tileUrl, type TileSource } from "./tilejson.js";
+import { FALLBACK_SOURCE, OPENFREEMAP_TILEJSON_URL, parseTileJson, resolveVectorProvider, tileUrl, type TileSource } from "./tilejson.js";
 import { idealZoom, latchedZoom, selectVectorTiles, tileKey, type TileCoord, type VectorView } from "./tileMath.js";
 
 const MAX_TILE_BYTES = 4_000_000;
@@ -14,11 +14,11 @@ export interface VectorLimits {
 }
 
 export const VECTOR_LIMITS: VectorLimits = {
-  maxResidentTiles: 32,
+  maxResidentTiles: 48,
   maxInflight: 4,
   maxAttempts: 4,
   retryBaseMs: 200,
-  maxTiles: 32,
+  maxTiles: 36,
 };
 
 export interface VectorResponse {
@@ -30,12 +30,19 @@ export interface VectorResponse {
 
 export type VectorFetch = (url: string, init: { signal: AbortSignal; credentials: RequestCredentials }) => Promise<VectorResponse>;
 
+/** Optional off-main-thread MVT decoder (e.g. Worker pool). */
+export type VectorTileDecoder = (bytes: Uint8Array, request: { priority: number; signal: AbortSignal }) => Promise<OpenMapTile>;
+
 export interface VectorClientOptions {
   fetch?: VectorFetch;
+  /** Off-thread decoder; falls back to synchronous `decodeOpenMapTile` when omitted. */
+  decodeTile?: VectorTileDecoder;
   nowMs: () => number;
   after: (callback: () => void, delayMs: number) => () => void;
   onDownloadBytes?: (bytes: number) => void;
   onChange?: () => void;
+  /** Provider ID from `VECTOR_PROVIDERS` (defaults to `openfreemap`). */
+  providerId?: string;
   tileJsonUrl?: string;
   limits?: Partial<VectorLimits>;
 }
@@ -70,6 +77,7 @@ interface Cached {
 export function createVectorClient(options: VectorClientOptions): VectorClient {
   const limits: VectorLimits = { ...VECTOR_LIMITS, ...options.limits };
   const fetchImpl: VectorFetch = options.fetch ?? ((url, init) => globalThis.fetch(url, init));
+  const provider = resolveVectorProvider(options.providerId);
   const cache = createLru<Cached>(limits.maxResidentTiles);
   const inflight = new Map<string, AbortController>();
   const attempts = new Map<string, number>();
@@ -88,7 +96,9 @@ export function createVectorClient(options: VectorClientOptions): VectorClient {
   let fetchesStarted = 0;
   let revision = 0;
   let latched = -1;
-  let source: TileSource = FALLBACK_SOURCE;
+  let source: TileSource = provider.template
+    ? { template: provider.template, minZoom: provider.minZoom, maxZoom: provider.maxZoom, attribution: provider.attribution }
+    : FALLBACK_SOURCE;
   let sourceState: "idle" | "loading" | "ready" = "idle";
   let sourceAbort: AbortController | null = null;
   let selected: TileCoord[] = [];
@@ -173,7 +183,7 @@ export function createVectorClient(options: VectorClientOptions): VectorClient {
     schedule(key, delay);
   }
 
-  function start(tile: TileCoord): void {
+  function start(tile: TileCoord, orderIndex: number): void {
     const key = tileKey(tile);
     if (cache.has(key) || inflight.has(key) || inflight.size >= limits.maxInflight) return;
     if ((retryAt.get(key) ?? 0) > options.nowMs()) return;
@@ -181,6 +191,7 @@ export function createVectorClient(options: VectorClientOptions): VectorClient {
     inflight.set(key, controller);
     fetchesStarted += 1;
     const url = tileUrl(source, tile);
+    const priority = Math.max(0, 64 - orderIndex);
     void Promise.resolve()
       .then(() => fetchImpl(url, { signal: controller.signal, credentials: "omit" }))
       .then(async response => {
@@ -190,7 +201,10 @@ export function createVectorClient(options: VectorClientOptions): VectorClient {
         if (controller.signal.aborted || disposed) return;
         if (bytes.byteLength > MAX_TILE_BYTES) throw new Error("tile too large");
         options.onDownloadBytes?.(bytes.byteLength);
-        const decoded = decodeOpenMapTile(bytes);
+        const decoded = options.decodeTile
+          ? await options.decodeTile(bytes, { priority, signal: controller.signal })
+          : decodeOpenMapTile(bytes);
+        if (controller.signal.aborted || disposed) return;
         attempts.delete(key);
         retryAt.delete(key);
         cache.set(key, { tile: decoded, failed: false }, openMapTileBytes(decoded));
@@ -212,7 +226,7 @@ export function createVectorClient(options: VectorClientOptions): VectorClient {
     const controller = new AbortController();
     sourceAbort = controller;
     fetchesStarted += 1;
-    const url = options.tileJsonUrl ?? OPENFREEMAP_TILEJSON_URL;
+    const url = options.tileJsonUrl ?? provider.tileJsonUrl ?? OPENFREEMAP_TILEJSON_URL;
     void Promise.resolve()
       .then(() => fetchImpl(url, { signal: controller.signal, credentials: "omit" }))
       .then(async response => {
@@ -225,7 +239,11 @@ export function createVectorClient(options: VectorClientOptions): VectorClient {
         source = parsed;
       })
       .catch(() => {
-        if (!controller.signal.aborted) source = FALLBACK_SOURCE;
+        if (!controller.signal.aborted) {
+          source = provider.template
+            ? { template: provider.template, minZoom: provider.minZoom, maxZoom: provider.maxZoom, attribution: provider.attribution }
+            : FALLBACK_SOURCE;
+        }
       })
       .finally(() => {
         if (disposed) return;
@@ -263,7 +281,7 @@ export function createVectorClient(options: VectorClientOptions): VectorClient {
         publish(selectVectorTiles(view, latched, { minZoom: source.minZoom, maxZoom: source.maxZoom, maxTiles: limits.maxTiles }, selected));
         abortUnwanted();
       }
-      for (let i = 0; i < selected.length; i++) start(selected[i]);
+      for (let i = 0; i < selected.length; i++) start(selected[i], i);
     } finally {
       pumping = false;
       if (queued) {
@@ -304,6 +322,7 @@ export function createVectorClient(options: VectorClientOptions): VectorClient {
       view.fovRad = next.fovRad;
       view.viewportWidthPx = next.viewportWidthPx;
       view.viewportHeightPx = next.viewportHeightPx;
+      view.paniniHorizontalScale = next.paniniHorizontalScale;
     },
     update: pump,
     tiles: () => selected,
@@ -322,13 +341,16 @@ export function createVectorClient(options: VectorClientOptions): VectorClient {
       revision,
     }),
     dispose() {
+      if (disposed) return;
       disposed = true;
-      enabled = false;
       active = false;
-      for (const controller of inflight.values()) controller.abort();
       sourceAbort?.abort();
+      for (const controller of inflight.values()) controller.abort();
+      inflight.clear();
       for (const stop of timers.values()) stop();
       timers.clear();
+      attempts.clear();
+      retryAt.clear();
       cache.clear();
       selected = [];
       wanted = new Set();

@@ -6,5 +6,6 @@ export * from "./location/provider/transport.js";
 export * from "./location/provider/airportTypes.js";
 export * from "./location/provider/airportGeometry.js";
 export * from "./location/provider/validateAirport.js";
+export * from "./location/provider/gazetteerCodec.js";
 export * from "./location/provider/searchAirports.js";
 export * from "./location/provider/locationSearch.js";

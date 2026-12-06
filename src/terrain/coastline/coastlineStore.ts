@@ -53,11 +53,11 @@ import {
   type OceanDataIndex,
 } from "./oceanDataFormat.js";
 
-/** Default OpenFreeMap TileJSON endpoint (resolves to immutable versioned PBF URL). */
-export const OPENFREEMAP_TILEJSON_URL = "https://tiles.openfreemap.org/planet";
-
-/** Direct fallback PBF template if TileJSON resolution fails. */
-export const OPENFREEMAP_FALLBACK_PBF_TEMPLATE = "https://tiles.openfreemap.org/planet/latest/{z}/{x}/{y}.pbf";
+import {
+  OPENFREEMAP_TILEJSON_URL,
+  OPENFREEMAP_FALLBACK_PBF_TEMPLATE,
+} from "../../vector/tilejson.js";
+export { OPENFREEMAP_TILEJSON_URL, OPENFREEMAP_FALLBACK_PBF_TEMPLATE };
 
 /** Size (width & height in texels) of both global and detail SDF textures. */
 export const COASTLINE_SDF_TEXTURE_SIZE = 512;

@@ -13,6 +13,8 @@ export interface MvtPath {
 }
 
 export interface MvtFeature {
+  /** Optional MVT feature id (field 1), when present and within JS safe integer range. */
+  id?: number;
   type: MvtGeomType;
   properties: Record<string, string | number | boolean>;
   paths: MvtPath[];
@@ -28,6 +30,9 @@ const KEEP_KEYS = new Set([
   "class", "subclass", "brunnel", "layer", "ramp", "oneway", "indoor",
   "name", "name:latin", "name:en", "ref", "rank", "capital",
   "render_height", "render_min_height", "hide_3d",
+  // Boundary (country/state/county), airport, peak, and semantic-ID attributes.
+  "admin_level", "adm0_l", "adm0_r", "maritime", "disputed",
+  "iata", "icao", "ele", "wikidata", "iso_a2", "population",
 ]);
 
 function clampInt16(value: number): number {
@@ -184,6 +189,7 @@ function decodeFeature(
   valueSlices: readonly { start: number; end: number }[],
 ): MvtFeature {
   const cursor: PbfCursor = { pos: start };
+  let id: number | undefined;
   let type: MvtGeomType = 2;
   let sawType = false;
   const tags: number[] = [];
@@ -192,7 +198,10 @@ function decodeFeature(
     const tag = readVarint(buf, cursor);
     const field = tag >>> 3;
     const wire = tag & 7;
-    if (field === 2 && wire === 2) {
+    if (field === 1 && wire === 0) {
+      const rawId = readVarint(buf, cursor);
+      if (rawId > 0 && rawId <= Number.MAX_SAFE_INTEGER) id = rawId;
+    } else if (field === 2 && wire === 2) {
       const length = readVarint(buf, cursor);
       const stop = Math.min(end, cursor.pos + length);
       while (cursor.pos < stop) tags.push(readVarint(buf, cursor));
@@ -227,7 +236,7 @@ function decodeFeature(
     if (paths.length > 0 && paths.every(path => path.closed)) type = 3;
     else if (paths.length > 0 && paths.every(path => path.xy.length === 2)) type = 1;
   }
-  return { type, properties, paths };
+  return id !== undefined ? { id, type, properties, paths } : { type, properties, paths };
 }
 
 /**

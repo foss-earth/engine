@@ -1,4 +1,7 @@
+import { isBelowHorizon } from "../terrain/imagery/imageryGeometry.js";
+
 export const WEB_MERCATOR_CIRCUMFERENCE = 2 * Math.PI * 6_378_137;
+export const MAX_MERCATOR_LAT = 85.05112878;
 
 export interface Ecef {
   x: number;
@@ -24,8 +27,12 @@ export interface VectorView {
   /** Metres from the camera to the ground it is orbiting. */
   distanceMeters: number;
   fovRad: number;
+  /** Active world viewport width in CSS pixels. */
   viewportWidthPx: number;
+  /** Active world viewport height in CSS pixels. */
   viewportHeightPx: number;
+  /** Optional Panini horizontal widening factor (>= 1) when Panini projection is active. */
+  paniniHorizontalScale?: number;
 }
 
 export interface TileSelectLimits {
@@ -47,7 +54,7 @@ export function wrapTileX(x: number, zoom: number): number {
 
 export function lonLatToTile(lonDeg: number, latDeg: number, zoom: number): { x: number; y: number } {
   const span = 2 ** zoom;
-  const lat = Math.max(-85.05112878, Math.min(85.05112878, latDeg)) * Math.PI / 180;
+  const lat = Math.max(-MAX_MERCATOR_LAT, Math.min(MAX_MERCATOR_LAT, latDeg)) * Math.PI / 180;
   let x = Math.floor(((lonDeg + 180) / 360) * span);
   const y = Math.floor((1 - Math.log(Math.tan(lat) + 1 / Math.cos(lat)) / Math.PI) / 2 * span);
   if (x < 0) x = 0;
@@ -92,8 +99,14 @@ export function latchedZoom(ideal: number, previous: number, minZoom: number, ma
   return zoom;
 }
 
+/**
+ * Analytical globe visibility test: rejects points on the far hemisphere and
+ * below the conservative WGS84 ellipsoid horizon.
+ */
 export function facesCamera(point: Ecef, eye: Ecef): boolean {
-  return point.x * (eye.x - point.x) + point.y * (eye.y - point.y) + point.z * (eye.z - point.z) > 0;
+  const facing = point.x * (eye.x - point.x) + point.y * (eye.y - point.y) + point.z * (eye.z - point.z) > 0;
+  if (!facing) return false;
+  return !isBelowHorizon(eye, point);
 }
 
 const EDGE_PAD = 0.28;
@@ -148,6 +161,9 @@ function cameraFrame(view: VectorView): Frame {
   const screenL = Math.hypot(screenX, screenY, screenZ) || 1;
   const target = groundPoint(view.latDeg, view.lonDeg);
   const distance = Math.max(1, view.distanceMeters);
+  const paniniScale = view.paniniHorizontalScale && Number.isFinite(view.paniniHorizontalScale)
+    ? Math.max(1, Math.min(2.2, view.paniniHorizontalScale))
+    : 1;
   return {
     eyeX: target.x - lookX * distance,
     eyeY: target.y - lookY * distance,
@@ -158,7 +174,7 @@ function cameraFrame(view: VectorView): Frame {
     upY: screenY / screenL,
     upZ: screenZ / screenL,
     tanHalf: Math.tan(Math.max(0.05, view.fovRad) * 0.5),
-    aspect: Math.max(0.2, view.viewportWidthPx / Math.max(1, view.viewportHeightPx)),
+    aspect: Math.max(0.2, (view.viewportWidthPx / Math.max(1, view.viewportHeightPx)) * paniniScale),
   };
 }
 
@@ -170,7 +186,7 @@ function groundPoint(latDeg: number, lonDeg: number): Ecef {
   return { x: radius * cosLat * Math.cos(lon), y: radius * cosLat * Math.sin(lon), z: radius * Math.sin(lat) };
 }
 
-/** Eye and screen-up for `view`, in ECEF. Label billboards face this instead of a parented camera position. */
+/** Eye and screen-up for `view`, in ECEF. */
 export function viewEye(view: VectorView, eye: Ecef, up: Ecef): void {
   const frame = cameraFrame(view);
   eye.x = frame.eyeX;
@@ -210,6 +226,8 @@ function ecefToLonLat(x: number, y: number, z: number): { latDeg: number; lonDeg
 
 function sees(frame: Frame, latDeg: number, lonDeg: number, margin: number): boolean {
   const point = groundPoint(latDeg, lonDeg);
+  const eye: Ecef = { x: frame.eyeX, y: frame.eyeY, z: frame.eyeZ };
+  if (!facesCamera(point, eye)) return false;
   const dx = point.x - frame.eyeX;
   const dy = point.y - frame.eyeY;
   const dz = point.z - frame.eyeZ;
@@ -224,9 +242,10 @@ function sees(frame: Frame, latDeg: number, lonDeg: number, margin: number): boo
 
 interface Picked { tile: TileCoord; distance: number }
 
-function addCovered(found: Map<string, Picked>, latDeg: number, lonDeg: number, zoom: number, distance: number): void {
+function addCovered(found: Map<string, Picked>, latDeg: number, lonDeg: number, zoom: number, distance: number, pad = EDGE_PAD): void {
+  if (Math.abs(latDeg) > MAX_MERCATOR_LAT + 0.5) return;
   const span = 2 ** zoom;
-  const lat = Math.max(-85.05112878, Math.min(85.05112878, latDeg)) * Math.PI / 180;
+  const lat = Math.max(-MAX_MERCATOR_LAT, Math.min(MAX_MERCATOR_LAT, latDeg)) * Math.PI / 180;
   const fx = ((lonDeg + 180) / 360) * span;
   const fy = (1 - Math.log(Math.tan(lat) + 1 / Math.cos(lat)) / Math.PI) / 2 * span;
   const x0 = Math.floor(fx);
@@ -234,10 +253,12 @@ function addCovered(found: Map<string, Picked>, latDeg: number, lonDeg: number, 
   const fracX = fx - x0;
   const fracY = fy - y0;
   const shifts: Array<[number, number]> = [[0, 0]];
-  if (fracX < EDGE_PAD) shifts.push([-1, 0]);
-  if (fracX > 1 - EDGE_PAD) shifts.push([1, 0]);
-  if (fracY < EDGE_PAD) shifts.push([0, -1]);
-  if (fracY > 1 - EDGE_PAD) shifts.push([0, 1]);
+  if (pad > 0) {
+    if (fracX < pad) shifts.push([-1, 0]);
+    if (fracX > 1 - pad) shifts.push([1, 0]);
+    if (fracY < pad) shifts.push([0, -1]);
+    if (fracY > 1 - pad) shifts.push([0, 1]);
+  }
   for (const [dx, dy] of shifts) {
     const y = y0 + dy;
     if (y < 0 || y >= span) continue;
@@ -249,12 +270,26 @@ function addCovered(found: Map<string, Picked>, latDeg: number, lonDeg: number, 
   }
 }
 
+/** Choose a zoom level appropriate for a ray hit at `distance` metres from the camera. */
+function distanceZoom(view: VectorView, hitLatDeg: number, distance: number, maxLevel: number, minLevel: number): number {
+  const half = Math.tan(Math.max(0.05, view.fovRad) * 0.5);
+  const mpp = (2 * Math.max(1, distance) * half) / Math.max(1, view.viewportHeightPx);
+  const cos = Math.cos(Math.min(Math.abs(hitLatDeg), 85) * Math.PI / 180);
+  const z = Math.round(Math.log2((WEB_MERCATOR_CIRCUMFERENCE * Math.max(0.02, cos)) / (mpp * 256)));
+  if (!Number.isFinite(z)) return minLevel;
+  return Math.max(minLevel, Math.min(maxLevel, z));
+}
+
 /**
- * Tiles the view can see, including the tile across an edge the camera is
- * sitting on. `retain` stays until its centre leaves the view, so a boundary
- * does not swap the set every time the pitch moves a degree. The tile under
- * the camera is first. Extra tiles are dropped from the far end, not by
- * lowering the zoom of the tiles in front of the camera.
+ * Multi-zoom oblique frustum vector tile selection.
+ *
+ * - Keeps the camera-center tile at `level` first (near camera stays crisp).
+ * - Under oblique flight-like pitch (`pitchDeg < 60`), distant rays toward the
+ *   horizon automatically step down to coarser zoom levels instead of dropping
+ *   everything past `tileMeters * 8`, giving regional cities and country/state
+ *   borders all the way to the horizon within the same bounded tile budget.
+ * - `retain` keeps recently displayed tiles until they leave the frustum to
+ *   prevent boundary thrash during small pitch/heading moves.
  */
 export function selectVectorTiles(view: VectorView, zoom: number, limits: TileSelectLimits, retain?: readonly TileCoord[]): TileCoord[] {
   let level = Math.round(zoom);
@@ -280,18 +315,26 @@ export function selectVectorTiles(view: VectorView, zoom: number, limits: TileSe
       step,
     );
   }
-  for (let row = 0; row < 5; row++) {
-    const ndcY = -0.9 + (1.8 * row) / 4;
+  const oblique = view.pitchDeg < 60 && level >= limits.minZoom + 2;
+  const farCutoff = oblique ? Math.max(tileMeters * 64, view.distanceMeters * 40) : tileMeters * 8;
+  const minFarZoom = Math.max(limits.minZoom, level - 5);
+  const ndcRows = oblique ? [-0.9, -0.55, -0.2, 0.1, 0.35, 0.55, 0.72, 0.88] : [-0.9, -0.45, 0, 0.45, 0.9];
+  for (let r = 0; r < ndcRows.length; r++) {
+    const ndcY = ndcRows[r];
     for (let col = 0; col < 7; col++) {
       const ndcX = -0.9 + (1.8 * col) / 6;
       const hit = rayGround(frame, ndcX, ndcY);
-      if (!hit || hit.distance > tileMeters * 8) continue;
-      addCovered(found, hit.latDeg, hit.lonDeg, level, hit.distance);
+      if (!hit || hit.distance > farCutoff) continue;
+      let sampleZoom = level;
+      if (oblique && hit.distance > view.distanceMeters * 1.8) {
+        sampleZoom = Math.min(level - 1, distanceZoom(view, hit.latDeg, hit.distance, level, minFarZoom));
+      }
+      addCovered(found, hit.latDeg, hit.lonDeg, sampleZoom, hit.distance, sampleZoom === level ? EDGE_PAD : 0);
     }
   }
   if (retain) {
     for (const tile of retain) {
-      if (tile.z !== level || found.has(tile.key ?? tileKey(tile))) continue;
+      if (tile.z < minFarZoom || tile.z > level || found.has(tile.key ?? tileKey(tile))) continue;
       const center = tilePointToLonLat(tile, 0.5, 0.5, 1);
       if (!sees(frame, center.latDeg, center.lonDeg, 1.35)) continue;
       const point = groundPoint(center.latDeg, center.lonDeg);
@@ -300,6 +343,7 @@ export function selectVectorTiles(view: VectorView, zoom: number, limits: TileSe
       found.set(key, { tile: { z: tile.z, x: tile.x, y: tile.y, key }, distance });
     }
   }
-  const ranked = [...found.values()].sort((a, b) => a.distance - b.distance || a.tile.x - b.tile.x || a.tile.y - b.tile.y);
+  // Keep near high-z tiles ahead of coarse horizon tiles when trimming to maxTiles.
+  const ranked = [...found.values()].sort((a, b) => a.distance - b.distance || b.tile.z - a.tile.z || a.tile.x - b.tile.x || a.tile.y - b.tile.y);
   return (ranked.length > limits.maxTiles ? ranked.slice(0, limits.maxTiles) : ranked).map(item => item.tile);
 }

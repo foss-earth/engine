@@ -1,11 +1,18 @@
 import { decodeMvtLayers, type MvtFeature, type MvtPath } from "./mvt.js";
-import { placePriority, roadKind, roadNamePriority, type RoadKind } from "./style.js";
+import { placePriority, roadKind, roadNamePriority, type AdminLevel, type RoadKind } from "./style.js";
 
 export interface RoadLine {
   kind: RoadKind;
   brunnel: "" | "bridge" | "tunnel";
   layer: number;
   narrow: boolean;
+  lines: Int16Array[];
+}
+
+export interface BoundaryLine {
+  adminLevel: AdminLevel;
+  maritime: boolean;
+  disputed: boolean;
   lines: Int16Array[];
 }
 
@@ -24,22 +31,37 @@ export interface MapPoint {
   rank: number;
   x: number;
   y: number;
+  /** Optional stable feature/entity identifier when present in the MVT tile. */
+  featureId?: string;
 }
 
 export interface OpenMapTile {
   extent: number;
   roads: RoadLine[];
+  boundaries: BoundaryLine[];
   buildings: BuildingFootprint[];
   places: MapPoint[];
   pois: MapPoint[];
   roadNames: MapPoint[];
 }
 
-const WANTED = new Set(["transportation", "transportation_name", "building", "place", "poi"]);
+const WANTED = new Set([
+  "transportation",
+  "transportation_name",
+  "boundary",
+  "building",
+  "place",
+  "poi",
+  "aerodrome_label",
+  "mountain_peak",
+  "water_name",
+]);
+
 const MAX_FOOTPRINTS = 1800;
-const MAX_PLACES = 120;
-const MAX_POIS = 180;
-const MAX_ROAD_NAMES = 100;
+const MAX_BOUNDARIES = 600;
+const MAX_PLACES = 64;
+const MAX_POIS = 96;
+const MAX_ROAD_NAMES = 48;
 const MIN_RING_AREA = 6;
 
 const DROP_POI = new Set([
@@ -51,18 +73,35 @@ const DROP_POI = new Set([
 const UNNAMED_POI = new Set(["bus", "railway", "station", "subway", "halt", "hospital", "school", "fuel", "police", "fire_station", "entrance"]);
 
 export function emptyOpenMapTile(): OpenMapTile {
-  return { extent: 4096, roads: [], buildings: [], places: [], pois: [], roadNames: [] };
+  return { extent: 4096, roads: [], boundaries: [], buildings: [], places: [], pois: [], roadNames: [] };
 }
 
 export function openMapTileBytes(tile: OpenMapTile): number {
   let bytes = 64;
   for (const road of tile.roads) for (const line of road.lines) bytes += line.byteLength + 24;
+  for (const border of tile.boundaries) for (const line of border.lines) bytes += line.byteLength + 24;
   for (const building of tile.buildings) {
     bytes += building.outer.byteLength + 24;
     for (const hole of building.holes) bytes += hole.byteLength;
   }
-  for (const point of [...tile.places, ...tile.pois, ...tile.roadNames]) bytes += 48 + point.name.length * 2;
+  for (const point of [...tile.places, ...tile.pois, ...tile.roadNames]) bytes += 56 + point.name.length * 2;
   return bytes;
+}
+
+/** Collect all ArrayBuffers inside an OpenMapTile for zero-copy Worker transfer. */
+export function collectOpenMapTileTransferables(tile: OpenMapTile): ArrayBuffer[] {
+  const seen = new Set<ArrayBuffer>();
+  const add = (view: Int16Array): void => {
+    const buf = view.buffer;
+    if (buf instanceof ArrayBuffer && !seen.has(buf)) seen.add(buf);
+  };
+  for (const road of tile.roads) for (const line of road.lines) add(line);
+  for (const border of tile.boundaries) for (const line of border.lines) add(line);
+  for (const building of tile.buildings) {
+    add(building.outer);
+    for (const hole of building.holes) add(hole);
+  }
+  return [...seen];
 }
 
 function text(value: string | number | boolean | undefined): string {
@@ -72,6 +111,17 @@ function text(value: string | number | boolean | undefined): string {
 function featureName(feature: MvtFeature, fallback = ""): string {
   const name = text(feature.properties["name:latin"]) || text(feature.properties["name:en"]) || text(feature.properties.name) || fallback;
   return name.length > 80 ? name.slice(0, 80) : name;
+}
+
+function stableFeatureId(feature: MvtFeature): string | undefined {
+  const wikidata = text(feature.properties.wikidata);
+  if (wikidata) return `wd:${wikidata}`;
+  const iso = text(feature.properties.iso_a2);
+  if (iso) return `iso:${iso}`;
+  const icao = text(feature.properties.icao) || text(feature.properties.iata);
+  if (icao) return `aero:${icao}`;
+  if (feature.id !== undefined) return `f:${feature.id}`;
+  return undefined;
 }
 
 function rankOf(feature: MvtFeature): number {
@@ -94,9 +144,16 @@ function numberProp(value: string | number | boolean | undefined, fallback: numb
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
-function hiddenBuilding(feature: MvtFeature): boolean {
-  const value = feature.properties.hide_3d;
-  return value === true || value === 1 || value === "true";
+function flagProp(value: string | number | boolean | undefined): boolean {
+  return value === true || value === 1 || value === "true" || value === "1";
+}
+
+function adminLevelOf(feature: MvtFeature): AdminLevel | null {
+  const level = numberProp(feature.properties.admin_level, -1);
+  if (level === 2) return 2;
+  if (level === 4) return 4;
+  if (level === 6) return 6;
+  return null;
 }
 
 function ringArea(ring: Int16Array): number {
@@ -142,7 +199,7 @@ function asRing(path: MvtPath): Int16Array | null {
 }
 
 function footprintsOf(feature: MvtFeature, footprints: BuildingFootprint[]): void {
-  if (hiddenBuilding(feature)) return;
+  if (flagProp(feature.properties.hide_3d)) return;
   const minHeight = Math.max(0, numberProp(feature.properties.render_min_height, 0));
   let height = numberProp(feature.properties.render_height, minHeight + 8);
   if (height < minHeight + 2) height = minHeight + 2;
@@ -176,20 +233,24 @@ function midpoint(feature: MvtFeature): { x: number; y: number } | null {
   let best: Int16Array | null = null;
   for (const path of feature.paths) if (!best || path.xy.length > best.length) best = path.xy;
   if (!best || best.length < 2) return null;
-  const index = (Math.floor(best.length / 4) * 2);
+  const index = Math.floor(best.length / 4) * 2;
   return { x: best[index], y: best[index + 1] };
 }
 
 function keepPoi(feature: MvtFeature): boolean {
-  const indoor = feature.properties.indoor;
-  if (indoor === true || indoor === 1) return false;
+  if (flagProp(feature.properties.indoor)) return false;
   const kind = text(feature.properties.class);
   if (DROP_POI.has(kind)) return false;
   const name = featureName(feature);
   return name.length > 0 || UNNAMED_POI.has(kind);
 }
 
-/** Decode the five overlay layers. Translated names and unused layers are dropped. */
+/**
+ * Decode OpenMapTiles overlay layers: roads, country/state/county boundaries,
+ * buildings, places, landmarks (aerodromes, peaks, water), POIs, and road names.
+ * Per-tile candidate lists are deterministically ranked and capped here so
+ * runtime placement stays strictly output-sensitive.
+ */
 export function decodeOpenMapTile(buf: Uint8Array): OpenMapTile {
   const tile = emptyOpenMapTile();
   if (buf.byteLength === 0) return tile;
@@ -208,7 +269,23 @@ export function decodeOpenMapTile(buf: Uint8Array): OpenMapTile {
           kind,
           brunnel: brunnelOf(feature),
           layer: layerOf(feature),
-          narrow: feature.properties.ramp === 1 || feature.properties.ramp === true,
+          narrow: flagProp(feature.properties.ramp),
+          lines,
+        });
+      }
+    } else if (layer.name === "boundary") {
+      for (const feature of layer.features) {
+        if (feature.type === 1) continue;
+        const adminLevel = adminLevelOf(feature);
+        if (adminLevel === null) continue;
+        const maritime = flagProp(feature.properties.maritime);
+        if (maritime) continue;
+        const lines = feature.paths.filter(path => path.xy.length >= 4).map(path => path.xy);
+        if (lines.length === 0) continue;
+        tile.boundaries.push({
+          adminLevel,
+          maritime,
+          disputed: flagProp(feature.properties.disputed),
           lines,
         });
       }
@@ -220,7 +297,73 @@ export function decodeOpenMapTile(buf: Uint8Array): OpenMapTile {
         const name = featureName(feature);
         const kind = text(feature.properties.class);
         if (!at || !name || !kind) continue;
-        tile.places.push({ group: "place", kind, subclass: text(feature.properties.subclass), name, rank: rankOf(feature), x: at.x, y: at.y });
+        const capital = numberProp(feature.properties.capital, 0);
+        const baseRank = rankOf(feature);
+        const rank = capital === 2 ? Math.min(baseRank, 1) : baseRank;
+        tile.places.push({
+          group: "place",
+          kind,
+          subclass: text(feature.properties.subclass),
+          name,
+          rank,
+          x: at.x,
+          y: at.y,
+          featureId: stableFeatureId(feature),
+        });
+      }
+    } else if (layer.name === "aerodrome_label") {
+      for (const feature of layer.features) {
+        const at = pointOf(feature);
+        const code = text(feature.properties.iata) || text(feature.properties.icao);
+        const baseName = featureName(feature, code);
+        if (!at || !baseName) continue;
+        const name = code && !baseName.includes(code) ? `${baseName} (${code})` : baseName;
+        const kind = text(feature.properties.class);
+        const rank = kind === "international" ? 1 : kind === "public" ? 4 : 8;
+        tile.places.push({
+          group: "place",
+          kind: "aerodrome",
+          subclass: kind,
+          name,
+          rank,
+          x: at.x,
+          y: at.y,
+          featureId: stableFeatureId(feature),
+        });
+      }
+    } else if (layer.name === "mountain_peak") {
+      for (const feature of layer.features) {
+        const at = pointOf(feature);
+        const name = featureName(feature);
+        if (!at || !name) continue;
+        tile.places.push({
+          group: "place",
+          kind: "peak",
+          subclass: text(feature.properties.class),
+          name,
+          rank: rankOf(feature),
+          x: at.x,
+          y: at.y,
+          featureId: stableFeatureId(feature),
+        });
+      }
+    } else if (layer.name === "water_name") {
+      for (const feature of layer.features) {
+        const at = pointOf(feature) ?? midpoint(feature);
+        const name = featureName(feature);
+        if (!at || !name) continue;
+        const cls = text(feature.properties.class);
+        const kind = cls === "ocean" ? "ocean" : cls === "sea" ? "sea" : "water";
+        tile.places.push({
+          group: "place",
+          kind,
+          subclass: cls,
+          name,
+          rank: rankOf(feature),
+          x: at.x,
+          y: at.y,
+          featureId: stableFeatureId(feature),
+        });
       }
     } else if (layer.name === "poi") {
       for (const feature of layer.features) {
@@ -236,6 +379,7 @@ export function decodeOpenMapTile(buf: Uint8Array): OpenMapTile {
           rank: rankOf(feature),
           x: at.x,
           y: at.y,
+          featureId: stableFeatureId(feature),
         });
       }
     } else if (layer.name === "transportation_name") {
@@ -244,7 +388,16 @@ export function decodeOpenMapTile(buf: Uint8Array): OpenMapTile {
         const name = featureName(feature, text(feature.properties.ref));
         const at = midpoint(feature);
         if (!kind || !name || !at) continue;
-        tile.roadNames.push({ group: "road", kind, subclass: text(feature.properties.subclass), name, rank: roadNamePriority(kind), x: at.x, y: at.y });
+        tile.roadNames.push({
+          group: "road",
+          kind,
+          subclass: text(feature.properties.subclass),
+          name,
+          rank: roadNamePriority(kind),
+          x: at.x,
+          y: at.y,
+          featureId: stableFeatureId(feature),
+        });
       }
     }
   }
@@ -253,16 +406,20 @@ export function decodeOpenMapTile(buf: Uint8Array): OpenMapTile {
     footprints.length = MAX_FOOTPRINTS;
   }
   tile.buildings = footprints;
+  if (tile.boundaries.length > MAX_BOUNDARIES) {
+    tile.boundaries.sort((a, b) => a.adminLevel - b.adminLevel);
+    tile.boundaries.length = MAX_BOUNDARIES;
+  }
   if (tile.places.length > MAX_PLACES) {
-    tile.places.sort((a, b) => placePriority(b.kind, b.rank) - placePriority(a.kind, a.rank));
+    tile.places.sort((a, b) => placePriority(b.kind, b.rank) - placePriority(a.kind, a.rank) || a.name.localeCompare(b.name));
     tile.places.length = MAX_PLACES;
   }
   if (tile.pois.length > MAX_POIS) {
-    tile.pois.sort((a, b) => a.rank - b.rank);
+    tile.pois.sort((a, b) => a.rank - b.rank || a.name.localeCompare(b.name));
     tile.pois.length = MAX_POIS;
   }
   if (tile.roadNames.length > MAX_ROAD_NAMES) {
-    tile.roadNames.sort((a, b) => b.rank - a.rank);
+    tile.roadNames.sort((a, b) => b.rank - a.rank || a.name.localeCompare(b.name));
     tile.roadNames.length = MAX_ROAD_NAMES;
   }
   return tile;

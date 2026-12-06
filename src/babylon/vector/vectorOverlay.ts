@@ -1,27 +1,38 @@
 import {
-  Color3, DynamicTexture, Mesh, PointerEventTypes, Sprite, StandardMaterial, TransformNode, Vector3, VertexBuffer, VertexData,
-  type Camera, type Matrix, type Scene, type SpriteManager,
+  Color3, Mesh, PointerEventTypes, StandardMaterial, TransformNode, Vector3, VertexData,
+  type Camera, type Matrix, type Scene,
 } from "@babylonjs/core";
 import { geodeticToEcef } from "../../camera/cameraMath.js";
-import type { PoiDescriptor } from "../../layers/types.js";
-import { createPointSprite, createPointSpriteManager, disposeSpriteManagers } from "../../sprites/spriteManager.js";
+import { worldViewportClientRect } from "../../browser/worldViewport.js";
 import { projectEcefToClient } from "../anchorPan.js";
-import { createVectorClient, type VectorClient, type VectorFetch } from "../../vector/client.js";
+import { coveredWorldClips } from "../uiOcclusion.js";
+import { DEFAULT_BOOTSTRAP_PLACES, type BootstrapPlace } from "../../vector/bootstrap.js";
+import { createVectorClient, type VectorClient, type VectorFetch, type VectorTileDecoder } from "../../vector/client.js";
 import { declutter, type ScreenLabel } from "../../vector/declutter.js";
 import { buildingsShown, vectorContentEnabled, type VectorFlags } from "../../vector/flags.js";
-import { buildBuildingMeshes, buildRoadMeshes, vertexCount, writeBillboardQuad } from "../../vector/geometry.js";
+import { buildBoundaryMeshes, buildBuildingMeshes, buildRoadMeshes, vertexCount } from "../../vector/geometry.js";
 import { createHeightField } from "../../vector/heightField.js";
 import type { MapPoint } from "../../vector/openMapTiles.js";
 import {
-  densityBudget, labelFontPx, placePriority, placeVisible, poiColor, poiPriority, poiVisible, roadNamePriority, roadNameVisible,
-  type RoadKind,
+  densityBudget, labelColorCss, labelFontPx, placePriority, placeTier, placeVisible,
+  poiColor, poiPriority, poiVisible, roadNamePriority, roadNameVisible, tierQuotas,
+  type LabelTier, type RoadKind,
 } from "../../vector/style.js";
-import { idealZoom, metersPerPixel, tileBounds, tilePointToLonLat, viewEye, type Ecef, type VectorView } from "../../vector/tileMath.js";
+import {
+  facesCamera, idealZoom, MAX_MERCATOR_LAT, metersPerPixel, tileBounds, tilePointToLonLat, viewEye,
+  type Ecef, type VectorView,
+} from "../../vector/tileMath.js";
+import {
+  createScreenSymbolRenderer,
+  type ScreenLabelDrawItem,
+  type ScreenPoiDrawItem,
+} from "./screenSymbolRenderer.js";
 
 const DEG = Math.PI / 180;
-const LABEL_CELL = 128;
-const LABEL_COLUMNS = 8;
-const LABEL_CAPACITY = LABEL_COLUMNS * LABEL_COLUMNS;
+const LAYOUT_THROTTLE_MS = 60;
+const FADE_IN_MS = 200;
+const FADE_OUT_MS = 160;
+const ICON_PX = 18;
 
 export interface VectorOverlayStats {
   revision: number;
@@ -30,9 +41,20 @@ export interface VectorOverlayStats {
   residentTiles: number;
   bytes: number;
   roadVertices: number;
+  borderVertices: number;
   buildingVertices: number;
   labels: number;
   pois: number;
+}
+
+export interface VectorPoiInfo {
+  id: string;
+  name: string;
+  class: string;
+  subclass: string;
+  rank: number;
+  latDeg: number;
+  lonDeg: number;
 }
 
 export interface VectorOverlay {
@@ -41,6 +63,8 @@ export interface VectorOverlay {
   invalidate(): void;
   revision(): number;
   stats(): VectorOverlayStats;
+  /** Returns POI metadata under `(clientX, clientY)` if a rendered POI badge is hit. */
+  hitPoiAt?(clientX: number, clientY: number): VectorPoiInfo | null;
   dispose(): void;
 }
 
@@ -62,6 +86,14 @@ export interface VectorOverlayOptions {
   nowMs: () => number;
   after: (callback: () => void, delayMs: number) => () => void;
   fetch?: VectorFetch;
+  /** Optional off-main-thread MVT decoder (e.g. Worker pool). */
+  decodeTile?: VectorTileDecoder;
+  /** Optional provider ID from `VECTOR_PROVIDERS` (defaults to `openfreemap`). */
+  providerId?: string;
+  /** Optional override for global coarse + polar bootstrap places. */
+  bootstrapPlaces?: readonly BootstrapPlace[];
+  /** Optional override for viewport-local UI exclusion rects (defaults to `coveredWorldClips`). */
+  getUiExclusions?: (viewportWidthCss: number, viewportHeightCss: number) => readonly ScreenLabel[];
 }
 
 interface TileVisual {
@@ -69,51 +101,53 @@ interface TileVisual {
   node: TransformNode;
   meshes: Mesh[];
   roads: boolean;
+  borders: boolean;
   buildings: boolean;
   surface: number;
   zoomBucket: number;
   mppBucket: number;
   roadVertices: number;
+  borderVertices: number;
   buildingVertices: number;
   lift: number;
   /** lat, lon, height at the corners and the centre, from the mesh that is on screen. */
   probe: Float64Array;
 }
 
-/** Above the globe. The depth buffer cannot separate a label a few metres up from the ground under it. */
-const SYMBOL_GROUP = 3;
-
 interface PlacedLabel {
   id: string;
   name: string;
   fontPx: number;
-  widthPx: number;
-  heightPx: number;
+  colorCss: string;
+  widthCss: number;
+  heightCss: number;
   anchor: Ecef;
-  halfW: number;
-  halfH: number;
-  shiftUp: number;
-  u0: number;
-  v0: number;
-  u1: number;
-  v1: number;
+  offsetYCss: number;
+  opacity: number;
+  targetOpacity: number;
+  lastUpdatedMs: number;
 }
 
-interface PoiSlot {
+interface PoiEntry {
   id: string;
-  mesh: Mesh;
-  descriptor: PoiDescriptor;
-  info: { name: string; class: string; subclass: string; rank: number };
-  screen: { x: number; y: number; width: number; height: number };
-  positions: Float32Array;
-  half: number;
+  info: VectorPoiInfo;
+  color: readonly [number, number, number, number];
+  anchor: Ecef;
+  screenX: number;
+  screenY: number;
+  opacity: number;
+  targetOpacity: number;
+  lastUpdatedMs: number;
 }
 
 interface Candidate {
   id: string;
+  normName: string;
   name: string;
   priority: number;
+  tier: LabelTier;
   fontPx: number;
+  colorCss: string;
   group: "place" | "road" | "poi";
   kind: string;
   subclass: string;
@@ -126,61 +160,85 @@ interface Candidate {
   height: number;
 }
 
+interface ViewportBox {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+function normalizeName(name: string): string {
+  return name.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function semanticPointId(group: "place" | "road" | "poi", point: MapPoint, lat: number, lon: number, normName: string): string {
+  if (point.featureId) return `${group}:${point.featureId}`;
+  const scale = group === "place" ? 10 : 50;
+  return `${group}:${point.kind}:${Math.round(lat * scale)},${Math.round(lon * scale)}:${normName}`;
+}
+
 export function createVectorOverlay(options: VectorOverlayOptions): VectorOverlay {
   const { scene } = options;
+  const bootstrapPlaces = options.bootstrapPlaces ?? DEFAULT_BOOTSTRAP_PLACES;
   const root = new TransformNode("vector-overlay", scene);
   root.parent = options.parent;
   root.setEnabled(false);
+
   const client: VectorClient = createVectorClient({
     fetch: options.fetch,
+    decodeTile: options.decodeTile,
+    providerId: options.providerId,
     nowMs: options.nowMs,
     after: options.after,
     onDownloadBytes: options.onDownloadBytes,
     onChange: () => { if (!disposed) options.requestRender(); },
   });
+
+  const symbolRenderer = createScreenSymbolRenderer(scene, options.getCamera);
+
   const flags: VectorFlags = {
-    roads: false, buildings: false, labels: false, pois: false, buildingsOverPhotorealistic: false, photorealistic: false, density: "balanced", roadLift: 2,
+    roads: false, borders: false, buildings: false, labels: false, pois: false,
+    buildingsOverPhotorealistic: false, photorealistic: false, density: "balanced", roadLift: 2,
   };
   const view: VectorView = {
     latDeg: 0, lonDeg: 0, headingDeg: 0, pitchDeg: 90, distanceMeters: 1, fovRad: 1, viewportWidthPx: 1, viewportHeightPx: 1,
   };
+
   const visuals = new Map<string, TileVisual>();
-  const poiSlots = new Map<string, PoiSlot>();
+  const placedMap = new Map<string, PlacedLabel>();
+  const poiMap = new Map<string, PoiEntry>();
   const materials = new Map<string, StandardMaterial>();
   const dropKeys: string[] = [];
-  const tmp = new Vector3();
   const projectTmp = new Vector3();
   const eye = { x: 0, y: 0, z: 0 };
   const up = { x: 0, y: 0, z: 0 };
-  const lastEye = { x: Number.NaN, y: Number.NaN, z: Number.NaN };
   const lastLayout = {
     lat: Number.NaN, lon: Number.NaN, heading: Number.NaN, pitch: Number.NaN, zoom: Number.NaN,
     revision: -1, surface: Number.NaN, labels: false, pois: false, density: "", width: 0, height: 0,
+    atMs: Number.NEGATIVE_INFINITY,
   };
   const sticky = new Set<string>();
-  let placed: PlacedLabel[] = [];
-  let labelMesh: Mesh | null = null;
-  let labelPositions = new Float32Array(0);
-  let labelTexture: DynamicTexture | null = null;
-  let labelSprites: SpriteManager | null = null;
-  const labelPool: Sprite[] = [];
-  let canDraw: boolean | null = null;
+  const drawLabelsScratch: ScreenLabelDrawItem[] = [];
+  const drawPoisScratch: ScreenPoiDrawItem[] = [];
+  const probeScratch = new Float64Array(5);
+
   let hovered: string | null = null;
   let disposed = false;
   let visualRevision = 0;
   let builtAt = Number.NEGATIVE_INFINITY;
   let roadVertices = 0;
+  let borderVertices = 0;
   let buildingVertices = 0;
-  let symbolsGrouped = false;
-  const probeScratch = new Float64Array(5);
+  let lastViewport: ViewportBox = { left: 0, top: 0, width: 1, height: 1 };
 
   const pointer = scene.onPointerObservable.add(info => {
-    if (disposed || info.type !== PointerEventTypes.POINTERMOVE || poiSlots.size === 0) return;
+    if (disposed || info.type !== PointerEventTypes.POINTERMOVE || poiMap.size === 0) return;
     const event = info.event as { clientX?: number; clientY?: number };
     if (typeof event.clientX !== "number" || typeof event.clientY !== "number") return;
-    const hit = hitPoi(event.clientX, event.clientY);
+    const hit = hitPoiId(event.clientX, event.clientY);
     if (hit === hovered) return;
-    setHover(hit);
+    hovered = hit;
+    options.requestRender();
   });
 
   function note(): void {
@@ -189,7 +247,7 @@ export function createVectorOverlay(options: VectorOverlayOptions): VectorOverla
   }
 
   function solid(name: string, color: readonly [number, number, number, number], zOffset: number): StandardMaterial {
-    const key = `${name}:${color[0].toFixed(3)}:${color[1].toFixed(3)}:${color[2].toFixed(3)}:${zOffset}`;
+    const key = `${name}:${color[0].toFixed(3)}:${color[1].toFixed(3)}:${color[2].toFixed(3)}:${color[3].toFixed(2)}:${zOffset}`;
     const existing = materials.get(key);
     if (existing) return existing;
     const material = new StandardMaterial(key, scene);
@@ -197,6 +255,7 @@ export function createVectorOverlay(options: VectorOverlayOptions): VectorOverla
     material.emissiveColor = new Color3(color[0], color[1], color[2]);
     material.diffuseColor = Color3.Black();
     material.specularColor = Color3.Black();
+    material.alpha = color[3];
     material.backFaceCulling = false;
     material.zOffset = zOffset;
     material.fogEnabled = false;
@@ -204,29 +263,69 @@ export function createVectorOverlay(options: VectorOverlayOptions): VectorOverla
     return material;
   }
 
-  function textAvailable(): boolean {
-    if (canDraw !== null) return canDraw;
-    try {
-      canDraw = typeof document !== "undefined" && typeof document.createElement("canvas").getContext("2d")?.fillText === "function";
-    } catch {
-      canDraw = false;
-    }
-    return canDraw;
-  }
-
   function readEye(): boolean {
     viewEye(view, eye, up);
     return Number.isFinite(eye.x + eye.y + eye.z + up.x + up.y + up.z);
   }
 
-  function project(point: Ecef): { x: number; y: number } | null {
+  function readViewport(): ViewportBox {
+    const canvas = options.canvas;
+    if (canvas) {
+      const box = worldViewportClientRect(canvas);
+      if (box.width > 0 && box.height > 0) {
+        lastViewport = { left: box.left, top: box.top, width: box.width, height: box.height };
+        return lastViewport;
+      }
+    }
+    lastViewport = {
+      left: 0,
+      top: 0,
+      width: Math.max(1, view.viewportWidthPx),
+      height: Math.max(1, view.viewportHeightPx),
+    };
+    return lastViewport;
+  }
+
+  function projectToLocal(point: Ecef, viewport: ViewportBox): { x: number; y: number } | null {
     const camera = options.getCamera();
     const canvas = options.canvas;
     if (!camera || !canvas) return null;
     projectTmp.set(point.x, point.y, point.z);
     const parent = options.getWorldMatrix();
     if (parent) Vector3.TransformCoordinatesToRef(projectTmp, parent, projectTmp);
-    return projectEcefToClient(projectTmp, scene, camera, canvas);
+    const clientPt = projectEcefToClient(projectTmp, scene, camera, canvas);
+    if (!clientPt) return null;
+    return { x: clientPt.x - viewport.left, y: clientPt.y - viewport.top };
+  }
+
+  function readUiBlocked(viewport: ViewportBox): ScreenLabel[] {
+    if (options.getUiExclusions) {
+      return [...options.getUiExclusions(viewport.width, viewport.height)];
+    }
+    const canvas = options.canvas;
+    if (!canvas) return [];
+    const clips = coveredWorldClips(canvas);
+    const out: ScreenLabel[] = [];
+    for (let i = 0; i < clips.length; i++) {
+      const c = clips[i];
+      // Clip space x in [-1, 1] left..right, y in [-1, 1] bottom..top; CSS y is top..bottom.
+      const x0 = ((c.x + 1) * 0.5) * viewport.width;
+      const x1 = ((c.x + c.w + 1) * 0.5) * viewport.width;
+      const yTop = (1 - (c.y + c.h + 1) * 0.5) * viewport.height;
+      const yBot = (1 - (c.y + 1) * 0.5) * viewport.height;
+      const width = Math.abs(x1 - x0);
+      const height = Math.abs(yBot - yTop);
+      if (width < 2 || height < 2) continue;
+      out.push({
+        id: `ui:${i}`,
+        x: (x0 + x1) * 0.5,
+        y: (yTop + yBot) * 0.5,
+        width,
+        height,
+        priority: 1_000_000,
+      });
+    }
+    return out;
   }
 
   function inFrame(samples: () => void): void {
@@ -247,47 +346,57 @@ export function createVectorOverlay(options: VectorOverlayOptions): VectorOverla
     }
     visuals.clear();
     roadVertices = 0;
+    borderVertices = 0;
     buildingVertices = 0;
     note();
   }
 
   function clearSymbols(): void {
-    const had = placed.length > 0 || poiSlots.size > 0;
-    placed = [];
+    const had = placedMap.size > 0 || poiMap.size > 0;
+    placedMap.clear();
+    poiMap.clear();
     sticky.clear();
-    labelMesh?.dispose(false, false);
-    labelMesh = null;
-    for (const sprite of labelPool) sprite.isVisible = false;
-    setHover(null);
-    for (const slot of poiSlots.values()) slot.mesh.dispose(false, false);
-    poiSlots.clear();
+    hovered = null;
+    symbolRenderer.clear();
     if (had) note();
   }
 
   function recount(): void {
     roadVertices = 0;
+    borderVertices = 0;
     buildingVertices = 0;
     for (const visual of visuals.values()) {
       roadVertices += visual.roadVertices;
+      borderVertices += visual.borderVertices;
       buildingVertices += visual.buildingVertices;
     }
   }
 
   function syncRoot(): void {
-    const show = visuals.size > 0 || placed.length > 0 || poiSlots.size > 0;
+    const show = visuals.size > 0;
     if (root.isEnabled() === show) return;
     root.setEnabled(show);
     if (show) options.requestRender();
   }
 
-  function buildTile(visual: TileVisual | null, key: string, tile: { z: number; x: number; y: number; key?: string }, zoom: number, mpp: number, surface: number): TileVisual | null {
+  function buildTile(
+    visual: TileVisual | null,
+    key: string,
+    tile: { z: number; x: number; y: number; key?: string },
+    zoom: number,
+    mpp: number,
+    surface: number,
+  ): TileVisual | null {
     const decoded = client.peek(tile);
     if (!decoded) return visual;
+    const showBorders = Boolean(flags.borders);
     const showBuildings = buildingsShown(flags);
     const node = visual?.node ?? new TransformNode(`vector-tile-${key}`, scene);
     node.parent = root;
     const next: TileVisual = visual ?? {
-      key, node, meshes: [], roads: false, buildings: false, surface: Number.NaN, zoomBucket: Number.NaN, mppBucket: Number.NaN, roadVertices: 0, buildingVertices: 0,
+      key, node, meshes: [], roads: false, borders: false, buildings: false,
+      surface: Number.NaN, zoomBucket: Number.NaN, mppBucket: Number.NaN,
+      roadVertices: 0, borderVertices: 0, buildingVertices: 0,
       lift: flags.roadLift, probe: new Float64Array(15),
     };
     disposeMeshes(next.meshes);
@@ -301,7 +410,8 @@ export function createVectorOverlay(options: VectorOverlayOptions): VectorOverla
     const midLat = (bounds.north + bounds.south) * 0.5;
     const midLon = (bounds.west + bounds.east) * 0.5;
     const probes: Array<[number, number]> = [
-      [bounds.north, bounds.west], [bounds.north, bounds.east], [bounds.south, bounds.west], [bounds.south, bounds.east], [midLat, midLon],
+      [bounds.north, bounds.west], [bounds.north, bounds.east],
+      [bounds.south, bounds.west], [bounds.south, bounds.east], [midLat, midLon],
     ];
     for (let i = 0; i < probes.length; i++) {
       next.probe[i * 3] = probes[i][0];
@@ -313,12 +423,21 @@ export function createVectorOverlay(options: VectorOverlayOptions): VectorOverla
       next.roadVertices = vertexCount(meshes);
       for (const data of meshes) addMesh(next, `vector-roads-${key}`, data, -8);
     } else next.roadVertices = 0;
+
+    if (showBorders) {
+      const meshes = buildBoundaryMeshes(tile, decoded.boundaries, decoded.extent, zoom, mpp, field, flags.roadLift);
+      next.borderVertices = vertexCount(meshes);
+      for (const data of meshes) addMesh(next, `vector-borders-${key}`, data, -6);
+    } else next.borderVertices = 0;
+
     if (showBuildings) {
       const meshes = buildBuildingMeshes(tile, decoded.buildings, decoded.extent, field);
       next.buildingVertices = vertexCount(meshes);
       for (const data of meshes) addMesh(next, `vector-buildings-${key}`, data, -1);
     } else next.buildingVertices = 0;
+
     next.roads = flags.roads;
+    next.borders = showBorders;
     next.buildings = showBuildings;
     next.surface = surface;
     next.zoomBucket = Math.floor(zoom * 2);
@@ -327,7 +446,12 @@ export function createVectorOverlay(options: VectorOverlayOptions): VectorOverla
     return next;
   }
 
-  function addMesh(visual: TileVisual, name: string, data: { origin: Ecef; positions: Float32Array; indices: Uint32Array; color: [number, number, number, number] }, zOffset: number): void {
+  function addMesh(
+    visual: TileVisual,
+    name: string,
+    data: { origin: Ecef; positions: Float32Array; indices: Uint32Array; color: [number, number, number, number] },
+    zOffset: number,
+  ): void {
     const mesh = new Mesh(name, scene);
     mesh.parent = visual.node;
     mesh.material = solid(name, data.color, zOffset);
@@ -341,8 +465,9 @@ export function createVectorOverlay(options: VectorOverlayOptions): VectorOverla
   }
 
   function syncTiles(now: number, zoom: number, mpp: number): void {
+    const showBorders = Boolean(flags.borders);
     const showBuildings = buildingsShown(flags);
-    if (!flags.roads && !showBuildings) {
+    if (!flags.roads && !showBorders && !showBuildings) {
       clearTiles();
       return;
     }
@@ -356,7 +481,15 @@ export function createVectorOverlay(options: VectorOverlayOptions): VectorOverla
       const tile = tiles[i];
       const key = tile.key ?? `${tile.z}/${tile.x}/${tile.y}`;
       const visual = visuals.get(key);
-      if (!visual || visual.roads !== flags.roads || visual.buildings !== showBuildings || visual.zoomBucket !== zoomBucket || visual.mppBucket !== mppBucket || visual.lift !== flags.roadLift) continue;
+      if (
+        !visual
+        || visual.roads !== flags.roads
+        || visual.borders !== showBorders
+        || visual.buildings !== showBuildings
+        || visual.zoomBucket !== zoomBucket
+        || visual.mppBucket !== mppBucket
+        || visual.lift !== flags.roadLift
+      ) continue;
       if (visual.surface !== surface) recheck.push(visual);
     }
     if (recheck.length > 0) {
@@ -376,17 +509,17 @@ export function createVectorOverlay(options: VectorOverlayOptions): VectorOverla
         }
       });
     }
-    const seenBuild = seen;
     let builtNow = 0;
     const already = builtAt === now;
     let dirty = false;
     for (let i = 0; i < tiles.length; i++) {
       const tile = tiles[i];
       const key = tile.key ?? `${tile.z}/${tile.x}/${tile.y}`;
-      seenBuild.add(key);
+      seen.add(key);
       const visual = visuals.get(key);
       const fresh = visual
         && visual.roads === flags.roads
+        && visual.borders === showBorders
         && visual.buildings === showBuildings
         && visual.surface === surface
         && visual.zoomBucket === zoomBucket
@@ -420,6 +553,7 @@ export function createVectorOverlay(options: VectorOverlayOptions): VectorOverla
       const visual = visuals.get(key);
       const fresh = visual
         && visual.roads === flags.roads
+        && visual.borders === showBorders
         && visual.buildings === showBuildings
         && visual.surface === surface
         && visual.zoomBucket === zoomBucket
@@ -432,7 +566,7 @@ export function createVectorOverlay(options: VectorOverlayOptions): VectorOverla
     }
   }
 
-  function rememberLayout(zoom: number, surface: number): void {
+  function rememberLayout(now: number, zoom: number, surface: number, viewport: ViewportBox): void {
     lastLayout.lat = view.latDeg;
     lastLayout.lon = view.lonDeg;
     lastLayout.heading = view.headingDeg;
@@ -443,387 +577,418 @@ export function createVectorOverlay(options: VectorOverlayOptions): VectorOverla
     lastLayout.labels = flags.labels;
     lastLayout.pois = flags.pois;
     lastLayout.density = flags.density;
-    lastLayout.width = view.viewportWidthPx;
-    lastLayout.height = view.viewportHeightPx;
+    lastLayout.width = viewport.width;
+    lastLayout.height = viewport.height;
+    lastLayout.atMs = now;
   }
 
-  function needsLayout(zoom: number, surface: number): boolean {
-    const moved = groundDistance(lastLayout.lat, lastLayout.lon, view.latDeg, view.lonDeg) > Math.max(40, view.distanceMeters * 0.08);
-    return moved
-      || Math.abs(view.headingDeg - lastLayout.heading) > 3
-      || Math.abs(view.pitchDeg - lastLayout.pitch) > 3
-      || Math.abs(zoom - lastLayout.zoom) > 0.35
-      || client.revision() !== lastLayout.revision
+  function needsLayout(now: number, zoom: number, surface: number, viewport: ViewportBox): boolean {
+    const immediate = client.revision() !== lastLayout.revision
       || surface !== lastLayout.surface
       || flags.labels !== lastLayout.labels
       || flags.pois !== lastLayout.pois
       || flags.density !== lastLayout.density
-      || view.viewportWidthPx !== lastLayout.width
-      || view.viewportHeightPx !== lastLayout.height;
+      || Math.abs(viewport.width - lastLayout.width) > 1
+      || Math.abs(viewport.height - lastLayout.height) > 1;
+    if (immediate) return true;
+    if (now - lastLayout.atMs < LAYOUT_THROTTLE_MS) return false;
+    const moved = groundDistance(lastLayout.lat, lastLayout.lon, view.latDeg, view.lonDeg) > Math.max(40, view.distanceMeters * 0.08);
+    return moved
+      || Math.abs(view.headingDeg - lastLayout.heading) > 3
+      || Math.abs(view.pitchDeg - lastLayout.pitch) > 3
+      || Math.abs(zoom - lastLayout.zoom) > 0.3;
   }
 
-  function useSymbolGroup(mesh: Mesh): void {
-    mesh.renderingGroupId = SYMBOL_GROUP;
-    if (symbolsGrouped) return;
-    symbolsGrouped = true;
-    try { scene.setRenderingAutoClearDepthStencil(SYMBOL_GROUP, true, true, false); }
-    catch { /* The scene can already be gone. */ }
-  }
-
-  function layout(zoom: number, mpp: number): void {
+  function layout(now: number, zoom: number, viewport: ViewportBox): void {
     if (!readEye()) return;
     const surface = options.surfaceRevision();
-    rememberLayout(zoom, surface);
-    const rect = options.canvas?.getBoundingClientRect() ?? { left: 0, top: 0, right: 0, bottom: 0 };
+    rememberLayout(now, zoom, surface, viewport);
+
     const candidates: Candidate[] = [];
+    const seenIds = new Set<string>();
+    const seenPlaceNames = new Set<string>();
+
     const tiles = client.tiles();
     for (let t = 0; t < tiles.length; t++) {
       const tile = tiles[t];
       const decoded = client.peek(tile);
       if (!decoded) continue;
       if (flags.labels) {
-        pushPoints(candidates, tile, decoded.extent, decoded.places, "place", zoom);
-        pushPoints(candidates, tile, decoded.extent, decoded.roadNames, "road", zoom);
+        pushMvtPoints(candidates, seenIds, seenPlaceNames, tile, decoded.extent, decoded.places, "place", zoom);
+        pushMvtPoints(candidates, seenIds, seenPlaceNames, tile, decoded.extent, decoded.roadNames, "road", zoom);
       }
-      if (flags.pois && poiVisible(zoom)) pushPoints(candidates, tile, decoded.extent, decoded.pois, "poi", zoom);
+      if (flags.pois && poiVisible(zoom)) {
+        pushMvtPoints(candidates, seenIds, seenPlaceNames, tile, decoded.extent, decoded.pois, "poi", zoom);
+      }
     }
-    candidates.sort((a, b) => b.priority - a.priority);
-    if (candidates.length > 360) candidates.length = 360;
+
+    // Static public-domain coarse + polar bootstrap (instant z0–z6.5 & permanent |lat| > 85.05° coverage).
+    if (flags.labels) {
+      for (let i = 0; i < bootstrapPlaces.length; i++) {
+        const place = bootstrapPlaces[i];
+        const isPolar = Math.abs(place.latDeg) > MAX_MERCATOR_LAT;
+        if (!isPolar && zoom >= 6.5) continue;
+        if (!placeVisible(place.kind, place.rank, zoom)) continue;
+        const normName = normalizeName(place.name);
+        if (!normName || seenPlaceNames.has(normName)) continue;
+        const id = `boot:${place.kind}:${normName}`;
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
+        const fontPx = labelFontPx("place", place.kind);
+        const metrics = symbolRenderer.measureLabel(place.name, fontPx);
+        candidates.push({
+          id,
+          normName,
+          name: place.name,
+          priority: placePriority(place.kind, place.rank),
+          tier: placeTier("place", place.kind),
+          fontPx,
+          colorCss: labelColorCss("place", place.kind),
+          group: "place",
+          kind: place.kind,
+          subclass: "",
+          rank: place.rank,
+          lat: place.latDeg,
+          lon: place.lonDeg,
+          x: 0,
+          y: 0,
+          width: metrics.widthCss,
+          height: metrics.heightCss,
+        });
+      }
+    }
+
+    // Horizon-cull on WGS84 ellipsoid BEFORE projection, then clip strictly to the world viewport.
+    const margin = 8;
     const visible: Candidate[] = [];
-    for (const candidate of candidates) {
+    for (let i = 0; i < candidates.length; i++) {
+      const candidate = candidates[i];
       const rough = geodeticToEcef(candidate.lat * DEG, candidate.lon * DEG, 0);
-      const screen = project(rough);
+      if (!facesCamera(rough, eye)) continue;
+      const screen = projectToLocal(rough, viewport);
       if (!screen) continue;
-      if (screen.x < rect.left - 80 || screen.x > rect.right + 80 || screen.y < rect.top - 80 || screen.y > rect.bottom + 80) continue;
+      if (
+        screen.x < margin || screen.x > viewport.width - margin
+        || screen.y < margin || screen.y > viewport.height - margin
+      ) continue;
       candidate.x = screen.x;
       candidate.y = screen.y;
       visible.push(candidate);
     }
-    // A broken projection used to throw every name away. Keep the strongest ones in the loaded tiles.
-    if (visible.length === 0) {
-      const allowance = densityBudget(flags.density);
-      let labelsLeft = flags.labels ? allowance.labels : 0;
-      let poisLeft = flags.pois ? allowance.pois : 0;
-      for (let i = 0; i < candidates.length && (labelsLeft > 0 || poisLeft > 0); i++) {
-        const poi = candidates[i].group === "poi";
-        if (poi ? poisLeft <= 0 : labelsLeft <= 0) continue;
-        if (poi) poisLeft -= 1;
-        else labelsLeft -= 1;
-        candidates[i].x = 0;
-        candidates[i].y = visible.length * 48;
-        visible.push(candidates[i]);
-      }
-    }
-    const budget = densityBudget(flags.density);
-    const iconPx = 18;
-    const pois = visible.filter(candidate => candidate.group === "poi");
-    const poiLabels: ScreenLabel[] = pois.map(candidate => ({
-      id: candidate.id, x: candidate.x, y: candidate.y, width: iconPx, height: iconPx, priority: candidate.priority,
+
+    const budget = densityBudget(flags.density, viewport.width * viewport.height);
+    const uiBlocked = readUiBlocked(viewport);
+
+    const poiCandidates = visible.filter(candidate => candidate.group === "poi");
+    const poiLabels: ScreenLabel[] = poiCandidates.map(candidate => ({
+      id: candidate.id,
+      x: candidate.x,
+      y: candidate.y,
+      width: ICON_PX,
+      height: ICON_PX,
+      priority: candidate.priority,
+      tier: "detail",
     }));
-    const keptPois = new Set(declutter(poiLabels, flags.pois ? budget.pois : 0, 4, sticky));
-    const blocked: ScreenLabel[] = [];
+    const keptPois = new Set(declutter(poiLabels, flags.pois ? budget.pois : 0, 4, sticky, uiBlocked));
+
+    const blocked: ScreenLabel[] = [...uiBlocked];
     const texts: ScreenLabel[] = [];
-    for (const candidate of visible) {
+    for (let i = 0; i < visible.length; i++) {
+      const candidate = visible[i];
       if (candidate.group === "poi") {
         if (!keptPois.has(candidate.id)) continue;
-        blocked.push({ id: candidate.id, x: candidate.x, y: candidate.y, width: iconPx, height: iconPx, priority: candidate.priority });
+        blocked.push({
+          id: candidate.id,
+          x: candidate.x,
+          y: candidate.y,
+          width: ICON_PX,
+          height: ICON_PX,
+          priority: candidate.priority,
+        });
         texts.push({
           id: `${candidate.id}:name`,
           x: candidate.x,
-          y: candidate.y - iconPx,
+          y: candidate.y - ICON_PX * 0.5 - candidate.height * 0.5 - 2,
           width: candidate.width,
           height: candidate.height,
           priority: candidate.priority - 1,
+          tier: "detail",
         });
       } else {
-        texts.push({ id: candidate.id, x: candidate.x, y: candidate.y, width: candidate.width, height: candidate.height, priority: candidate.priority });
+        texts.push({
+          id: candidate.id,
+          x: candidate.x,
+          y: candidate.y,
+          width: candidate.width,
+          height: candidate.height,
+          priority: candidate.priority,
+          tier: candidate.tier,
+        });
       }
     }
+
     const textLimit = (flags.labels ? budget.labels : 0) + (flags.pois ? budget.pois : 0);
-    const keptText = new Set(declutter(texts, textLimit, 4, sticky, blocked));
-    const nextSticky = new Set<string>();
-    for (const id of keptPois) nextSticky.add(id);
-    for (const id of keptText) nextSticky.add(id);
+    const quotas = tierQuotas(zoom, textLimit);
+    const keptText = new Set(declutter(texts, textLimit, 5, sticky, blocked, { quotas }));
+
     sticky.clear();
-    for (const id of nextSticky) sticky.add(id);
-    const iconHalf = Math.min(40, Math.max(3.5, iconPx * 0.5 * mpp));
-    const lift = Math.max(3, mpp * 1.5);
-    const nextPlaced: PlacedLabel[] = [];
-    const nextPois: Candidate[] = [];
+    for (const id of keptPois) sticky.add(id);
+    for (const id of keptText) sticky.add(id);
+
     const heights = new Map<string, number>();
     inFrame(() => {
-      for (const candidate of visible) {
+      for (let i = 0; i < visible.length; i++) {
+        const candidate = visible[i];
         const named = candidate.group === "poi" ? keptText.has(`${candidate.id}:name`) : keptText.has(candidate.id);
         const icon = candidate.group === "poi" && keptPois.has(candidate.id);
         if (!named && !icon) continue;
         const sampled = options.sampleHeight(candidate.lat, candidate.lon);
         heights.set(candidate.id, sampled ?? 0);
-        if (icon) nextPois.push(candidate);
       }
     });
-    for (const candidate of visible) {
-      const height = heights.get(candidate.id);
-      if (height === undefined) continue;
-      const named = candidate.group === "poi" ? keptText.has(`${candidate.id}:name`) : keptText.has(candidate.id);
-      if (!named) continue;
-      const anchor = geodeticToEcef(candidate.lat * DEG, candidate.lon * DEG, height + 2);
-      const halfW = candidate.width * mpp * 0.5;
-      const halfH = candidate.height * mpp * 0.5;
-      nextPlaced.push({
-        id: candidate.id,
-        name: candidate.name,
-        fontPx: candidate.fontPx,
-        widthPx: candidate.width,
-        heightPx: candidate.height,
-        anchor,
-        halfW,
-        halfH,
-        shiftUp: candidate.group === "poi" ? halfH + iconHalf : 0,
-        u0: 0, v0: 0, u1: 0, v1: 0,
-      });
-    }
-    rebuildLabels(nextPlaced, lift);
-    rebuildPois(nextPois, heights, iconHalf, lift);
-    billboard(true);
-  }
 
-  function rebuildLabels(next: PlacedLabel[], lift: number): void {
-    placed = next.slice(0, LABEL_CAPACITY);
-    if (labelMesh) {
-      labelMesh.dispose(false, false);
-      labelMesh = null;
-    }
-    if (placed.length === 0) {
-      for (const sprite of labelPool) sprite.isVisible = false;
-      note();
-      return;
-    }
-    if (showLabelSprites(placed, lift)) {
-      note();
-      return;
-    }
-    const origin = geodeticToEcef(view.latDeg * DEG, view.lonDeg * DEG, 0);
-    const count = placed.length;
-    labelPositions = new Float32Array(count * 12);
-    const indices = new Uint32Array(count * 6);
-    for (let i = 0; i < count; i++) {
-      const label = placed[i];
-      writeBillboardQuad(label.anchor, origin, eye, up, label.halfW, label.halfH, lift, label.shiftUp, labelPositions, i * 12);
-      const base = i * 4;
-      const index = i * 6;
-      indices[index] = base;
-      indices[index + 1] = base + 1;
-      indices[index + 2] = base + 2;
-      indices[index + 3] = base;
-      indices[index + 4] = base + 2;
-      indices[index + 5] = base + 3;
-    }
-    labelMesh = new Mesh("vector-labels", scene);
-    labelMesh.parent = root;
-    labelMesh.isPickable = false;
-    labelMesh.alwaysSelectAsActiveMesh = true;
-    labelMesh.material = solid("vector-label-plain", [0.96, 0.97, 0.98, 1], -8);
-    useSymbolGroup(labelMesh);
-    labelMesh.position.set(origin.x, origin.y, origin.z);
-    const vertex = new VertexData();
-    vertex.positions = labelPositions;
-    vertex.indices = indices;
-    vertex.applyToMesh(labelMesh, true);
-    note();
-  }
-
-  function showLabelSprites(labels: PlacedLabel[], lift: number): boolean {
-    const manager = ensureLabelSprites();
-    if (!manager || !labelTexture) return false;
-    const context = labelTexture.getContext();
-    const size = LABEL_CELL * LABEL_COLUMNS;
-    context.clearRect(0, 0, size, size);
-    for (let i = 0; i < labels.length; i++) {
-      const label = labels[i];
-      const col = i % LABEL_COLUMNS;
-      const row = Math.floor(i / LABEL_COLUMNS);
-      const x = col * LABEL_CELL;
-      const y = row * LABEL_CELL;
-      const paint = context as typeof context & { textAlign: string; textBaseline: string };
-      const cx = x + LABEL_CELL / 2;
-      const cy = y + LABEL_CELL / 2;
-      paint.textAlign = "center";
-      paint.textBaseline = "middle";
-      paint.font = "bold 64px sans-serif";
-      paint.lineJoin = "round";
-      paint.miterLimit = 2;
-      paint.lineWidth = 14;
-      paint.strokeStyle = "#0c1218";
-      paint.strokeText(label.name, cx, cy, LABEL_CELL - 28);
-      paint.fillStyle = "#f7f4ea";
-      paint.fillText(label.name, cx, cy, LABEL_CELL - 28);
-      let sprite = labelPool[i];
-      if (!sprite) {
-        sprite = createPointSprite({
-          manager, name: "vector-label", position: Vector3.Zero(), size: 1, cellIndex: i, isPickable: false,
-        });
-        labelPool[i] = sprite;
-      }
-      sprite.cellIndex = i;
-      sprite.isVisible = true;
-      // A right-handed scene mirrors sprite U. Cancel that so the word reads left to right.
-      sprite.invertU = scene.useRightHandedSystem;
-      // The glyph fills about half the cell. The rest of the cell stays clear.
-      sprite.height = Math.max(8, label.halfH * 4);
-      sprite.width = Math.max(sprite.height * 0.8, label.halfW * 2.2);
-      placeSymbol(label.anchor, lift + label.shiftUp, sprite.position);
-    }
-    for (let i = labels.length; i < labelPool.length; i++) labelPool[i].isVisible = false;
-    // Sprite cell 0 starts at V = 0, and the top of the quad samples that edge.
-    // Uploading with the Y flip puts the first row at the far end of the atlas:
-    // every word turns over, and a name lands on another place's sprite.
-    labelTexture.update(false);
-    return true;
-  }
-
-  function ensureLabelSprites(): SpriteManager | null {
-    if (labelSprites) return labelSprites;
-    if (!textAvailable()) return null;
-    try {
-      const size = LABEL_CELL * LABEL_COLUMNS;
-      labelTexture = new DynamicTexture("vector-label-atlas", { width: size, height: size }, scene, false);
-      labelTexture.hasAlpha = true;
-      labelSprites = createPointSpriteManager({
-        scene, name: "vector-labels", capacity: LABEL_CAPACITY, minCapacity: LABEL_CAPACITY,
-        texture: labelTexture, cellSize: LABEL_CELL, renderingGroupId: SYMBOL_GROUP, isPickable: false,
-      });
-      labelSprites.disableDepthWrite = true;
-      labelSprites.fogEnabled = false;
-      try { scene.setRenderingAutoClearDepthStencil(SYMBOL_GROUP, true, true, false); }
-      catch { /* The scene can already be gone. */ }
-      symbolsGrouped = true;
-      return labelSprites;
-    } catch {
-      canDraw = false;
-      labelTexture?.dispose();
-      labelTexture = null;
-      return null;
-    }
-  }
-
-  function disposeLabelSprites(): void {
-    if (labelSprites) disposeSpriteManagers([labelSprites]);
-    labelSprites = null;
-    labelTexture = null;
-    labelPool.length = 0;
-  }
-
-  function placeSymbol(anchor: Ecef, lift: number, out: Vector3): void {
-    const dx = eye.x - anchor.x;
-    const dy = eye.y - anchor.y;
-    const dz = eye.z - anchor.z;
-    const length = Math.hypot(dx, dy, dz) || 1;
-    tmp.set(anchor.x + dx / length * lift, anchor.y + dy / length * lift, anchor.z + dz / length * lift);
-    const parent = options.getWorldMatrix();
-    if (parent) Vector3.TransformCoordinatesToRef(tmp, parent, tmp);
-    out.copyFrom(tmp);
-  }
-
-  function rebuildPois(next: Candidate[], heights: ReadonlyMap<string, number>, half: number, lift: number): void {
-    const keep = new Set(next.map(candidate => candidate.id));
-    for (const [id, slot] of poiSlots) {
-      if (keep.has(id)) continue;
-      if (hovered === id) setHover(null);
-      slot.mesh.dispose(false, false);
-      poiSlots.delete(id);
-    }
-    for (const candidate of next) {
+    // Reconcile placed labels with smooth enter/exit fade transitions.
+    const nextLabelIds = new Set<string>();
+    for (let i = 0; i < visible.length; i++) {
+      const candidate = visible[i];
+      const labelKey = candidate.group === "poi" ? `${candidate.id}:name` : candidate.id;
+      if (!keptText.has(labelKey)) continue;
       const height = heights.get(candidate.id) ?? 0;
       const anchor = geodeticToEcef(candidate.lat * DEG, candidate.lon * DEG, height + 2);
-      let slot = poiSlots.get(candidate.id);
-      if (!slot) {
-        const mesh = new Mesh(`vector-poi-${poiSlots.size}`, scene);
-        mesh.parent = root;
-        mesh.isPickable = true;
-        mesh.alwaysSelectAsActiveMesh = true;
-        useSymbolGroup(mesh);
-        const positions = new Float32Array(12);
-        const descriptor: PoiDescriptor = { mesh, getPosition: () => mesh.position };
-        const info = { name: candidate.name, class: candidate.kind, subclass: candidate.subclass, rank: candidate.rank };
-        mesh.metadata = { poi: descriptor, vectorPoi: info };
-        slot = {
-          id: candidate.id, mesh, descriptor, info, positions, half,
-          screen: { x: candidate.x, y: candidate.y, width: 18, height: 18 },
-        };
-        poiSlots.set(candidate.id, slot);
-        writeBillboardQuad(anchor, anchor, eye, up, half, half, lift, 0, positions, 0);
-        const vertex = new VertexData();
-        vertex.positions = positions;
-        vertex.indices = [0, 1, 2, 0, 2, 3];
-        vertex.applyToMesh(mesh, true);
+      const offsetYCss = candidate.group === "poi" ? -(ICON_PX * 0.5 + candidate.height * 0.5 + 2) : 0;
+      nextLabelIds.add(labelKey);
+      const existing = placedMap.get(labelKey);
+      if (existing) {
+        existing.name = candidate.name;
+        existing.fontPx = candidate.fontPx;
+        existing.colorCss = candidate.colorCss;
+        existing.widthCss = candidate.width;
+        existing.heightCss = candidate.height;
+        existing.anchor = anchor;
+        existing.offsetYCss = offsetYCss;
+        existing.targetOpacity = 1;
+      } else {
+        placedMap.set(labelKey, {
+          id: labelKey,
+          name: candidate.name,
+          fontPx: candidate.fontPx,
+          colorCss: candidate.colorCss,
+          widthCss: candidate.width,
+          heightCss: candidate.height,
+          anchor,
+          offsetYCss,
+          opacity: 0.05,
+          targetOpacity: 1,
+          lastUpdatedMs: now,
+        });
       }
-      slot.half = half;
-      slot.info.name = candidate.name;
-      slot.info.class = candidate.kind;
-      slot.info.subclass = candidate.subclass;
-      slot.info.rank = candidate.rank;
-      slot.screen.x = candidate.x;
-      slot.screen.y = candidate.y;
-      slot.mesh.position.set(anchor.x, anchor.y, anchor.z);
-      slot.mesh.material = solid("vector-poi", poiColor(candidate.kind), -5);
+    }
+    for (const [id, entry] of placedMap) {
+      if (!nextLabelIds.has(id)) entry.targetOpacity = 0;
+    }
+
+    // Reconcile POIs with smooth enter/exit fade transitions.
+    const nextPoiIds = new Set<string>();
+    for (let i = 0; i < visible.length; i++) {
+      const candidate = visible[i];
+      if (candidate.group !== "poi" || !keptPois.has(candidate.id)) continue;
+      const height = heights.get(candidate.id) ?? 0;
+      const anchor = geodeticToEcef(candidate.lat * DEG, candidate.lon * DEG, height + 2);
+      nextPoiIds.add(candidate.id);
+      const existing = poiMap.get(candidate.id);
+      if (existing) {
+        existing.anchor = anchor;
+        existing.info.name = candidate.name;
+        existing.info.class = candidate.kind;
+        existing.info.subclass = candidate.subclass;
+        existing.info.rank = candidate.rank;
+        existing.info.latDeg = candidate.lat;
+        existing.info.lonDeg = candidate.lon;
+        existing.color = poiColor(candidate.kind);
+        existing.targetOpacity = 1;
+      } else {
+        poiMap.set(candidate.id, {
+          id: candidate.id,
+          info: {
+            id: candidate.id,
+            name: candidate.name,
+            class: candidate.kind,
+            subclass: candidate.subclass,
+            rank: candidate.rank,
+            latDeg: candidate.lat,
+            lonDeg: candidate.lon,
+          },
+          color: poiColor(candidate.kind),
+          anchor,
+          screenX: candidate.x,
+          screenY: candidate.y,
+          opacity: 0.05,
+          targetOpacity: 1,
+          lastUpdatedMs: now,
+        });
+      }
+    }
+    for (const [id, entry] of poiMap) {
+      if (!nextPoiIds.has(id)) {
+        entry.targetOpacity = 0;
+        if (hovered === id) hovered = null;
+      }
     }
     note();
   }
 
-  function billboard(force: boolean): void {
-    if (placed.length === 0 && poiSlots.size === 0) return;
-    if (!readEye()) return;
-    const moved = Math.hypot(eye.x - lastEye.x, eye.y - lastEye.y, eye.z - lastEye.z);
-    if (!force && moved < Math.max(0.25, view.distanceMeters * 0.002)) return;
-    lastEye.x = eye.x;
-    lastEye.y = eye.y;
-    lastEye.z = eye.z;
-    const lift = Math.max(3, metersPerPixel(view) * 1.5);
-    if (labelSprites) {
-      for (let i = 0; i < placed.length; i++) {
-        const label = placed[i];
-        const sprite = labelPool[i];
-        if (!sprite) continue;
-        placeSymbol(label.anchor, lift + label.shiftUp, sprite.position);
-      }
-    } else if (labelMesh && placed.length > 0 && labelPositions.length === placed.length * 12) {
-      const origin = { x: labelMesh.position.x, y: labelMesh.position.y, z: labelMesh.position.z };
-      for (let i = 0; i < placed.length; i++) {
-        const label = placed[i];
-        writeBillboardQuad(label.anchor, origin, eye, up, label.halfW, label.halfH, lift, label.shiftUp, labelPositions, i * 12);
-      }
-      labelMesh.updateVerticesData(VertexBuffer.PositionKind, labelPositions, false);
-    }
-    for (const slot of poiSlots.values()) {
-      const anchor = { x: slot.mesh.position.x, y: slot.mesh.position.y, z: slot.mesh.position.z };
-      writeBillboardQuad(anchor, anchor, eye, up, slot.half, slot.half, lift, 0, slot.positions, 0);
-      slot.mesh.updateVerticesData(VertexBuffer.PositionKind, slot.positions, false);
+  function pushMvtPoints(
+    out: Candidate[],
+    seenIds: Set<string>,
+    seenPlaceNames: Set<string>,
+    tile: { z: number; x: number; y: number; key?: string },
+    extent: number,
+    points: readonly MapPoint[],
+    group: "place" | "road" | "poi",
+    zoom: number,
+  ): void {
+    for (let i = 0; i < points.length; i++) {
+      const point = points[i];
+      if (group === "place" && !placeVisible(point.kind, point.rank, zoom)) continue;
+      if (group === "road" && !roadNameVisible(point.kind as RoadKind, zoom)) continue;
+      if (!point.name) continue;
+      const ll = tilePointToLonLat(tile, point.x, point.y, extent);
+      const normName = normalizeName(point.name);
+      if (!normName) continue;
+      const id = semanticPointId(group, point, ll.latDeg, ll.lonDeg, normName);
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+      if (group === "place") seenPlaceNames.add(normName);
+      const fontPx = labelFontPx(group, point.kind);
+      const metrics = symbolRenderer.measureLabel(point.name, fontPx);
+      const priority = group === "place"
+        ? placePriority(point.kind, point.rank)
+        : group === "road"
+          ? roadNamePriority(point.kind as RoadKind)
+          : poiPriority(point.rank);
+      out.push({
+        id,
+        normName,
+        name: point.name,
+        priority,
+        tier: placeTier(group, point.kind),
+        fontPx,
+        colorCss: labelColorCss(group, point.kind),
+        group,
+        kind: point.kind,
+        subclass: point.subclass,
+        rank: point.rank,
+        lat: ll.latDeg,
+        lon: ll.lonDeg,
+        x: 0,
+        y: 0,
+        width: metrics.widthCss,
+        height: metrics.heightCss,
+      });
     }
   }
 
-  function hitPoi(x: number, y: number): string | null {
-    for (const slot of poiSlots.values()) {
-      if (Math.abs(x - slot.screen.x) <= slot.screen.width / 2 && Math.abs(y - slot.screen.y) <= slot.screen.height / 2) return slot.id;
+  /** Per-frame O(L) reprojection and smooth opacity animation for active labels & POIs. */
+  function renderSymbols(now: number, viewport: ViewportBox): void {
+    if (placedMap.size === 0 && poiMap.size === 0) {
+      symbolRenderer.clear();
+      return;
+    }
+    if (!readEye()) return;
+    drawLabelsScratch.length = 0;
+    drawPoisScratch.length = 0;
+    let animating = false;
+
+    for (const [id, entry] of placedMap) {
+      const dt = Math.max(0, Math.min(100, now - entry.lastUpdatedMs));
+      entry.lastUpdatedMs = now;
+      if (entry.opacity < entry.targetOpacity) {
+        entry.opacity = Math.min(entry.targetOpacity, entry.opacity + dt / FADE_IN_MS);
+        if (entry.opacity < entry.targetOpacity) animating = true;
+      } else if (entry.opacity > entry.targetOpacity) {
+        entry.opacity = Math.max(entry.targetOpacity, entry.opacity - dt / FADE_OUT_MS);
+        if (entry.opacity > entry.targetOpacity) animating = true;
+      }
+      if (entry.targetOpacity === 0 && entry.opacity <= 0.01) {
+        placedMap.delete(id);
+        continue;
+      }
+      if (!facesCamera(entry.anchor, eye)) continue;
+      const screen = projectToLocal(entry.anchor, viewport);
+      if (!screen) continue;
+      const yCss = screen.y + entry.offsetYCss;
+      if (
+        screen.x < -entry.widthCss || screen.x > viewport.width + entry.widthCss
+        || yCss < -entry.heightCss || yCss > viewport.height + entry.heightCss
+      ) continue;
+      drawLabelsScratch.push({
+        text: entry.name,
+        fontPx: entry.fontPx,
+        colorCss: entry.colorCss,
+        xCss: screen.x,
+        yCss,
+        widthCss: entry.widthCss,
+        heightCss: entry.heightCss,
+        opacity: entry.opacity,
+      });
+    }
+
+    for (const [id, entry] of poiMap) {
+      const dt = Math.max(0, Math.min(100, now - entry.lastUpdatedMs));
+      entry.lastUpdatedMs = now;
+      if (entry.opacity < entry.targetOpacity) {
+        entry.opacity = Math.min(entry.targetOpacity, entry.opacity + dt / FADE_IN_MS);
+        if (entry.opacity < entry.targetOpacity) animating = true;
+      } else if (entry.opacity > entry.targetOpacity) {
+        entry.opacity = Math.max(entry.targetOpacity, entry.opacity - dt / FADE_OUT_MS);
+        if (entry.opacity > entry.targetOpacity) animating = true;
+      }
+      if (entry.targetOpacity === 0 && entry.opacity <= 0.01) {
+        poiMap.delete(id);
+        continue;
+      }
+      if (!facesCamera(entry.anchor, eye)) continue;
+      const screen = projectToLocal(entry.anchor, viewport);
+      if (!screen) continue;
+      entry.screenX = screen.x;
+      entry.screenY = screen.y;
+      if (screen.x < -ICON_PX || screen.x > viewport.width + ICON_PX || screen.y < -ICON_PX || screen.y > viewport.height + ICON_PX) continue;
+      drawPoisScratch.push({
+        xCss: screen.x,
+        yCss: screen.y,
+        sizeCss: hovered === id ? ICON_PX * 1.28 : ICON_PX,
+        color: entry.color,
+        opacity: entry.opacity,
+      });
+    }
+
+    symbolRenderer.updateFrame(viewport.width, viewport.height, drawLabelsScratch, drawPoisScratch);
+    if (animating && !disposed) options.requestRender();
+  }
+
+  function hitPoiId(clientX: number, clientY: number): string | null {
+    const localX = clientX - lastViewport.left;
+    const localY = clientY - lastViewport.top;
+    const radius = ICON_PX * 0.6;
+    for (const [id, entry] of poiMap) {
+      if (entry.targetOpacity === 0) continue;
+      if (Math.abs(localX - entry.screenX) <= radius && Math.abs(localY - entry.screenY) <= radius) {
+        return id;
+      }
     }
     return null;
   }
 
-  function setHover(id: string | null): void {
-    if (id === hovered) return;
-    const previous = hovered ? poiSlots.get(hovered) : undefined;
-    previous?.mesh.scaling.setAll(1);
-    hovered = id;
-    poiSlots.get(id ?? "")?.mesh.scaling.setAll(1.25);
-    options.requestRender();
-  }
-
-  function syncSymbols(zoom: number, mpp: number): void {
+  function syncSymbols(now: number, zoom: number): void {
     if (!flags.labels && !flags.pois) {
       clearSymbols();
       return;
     }
-    if (needsLayout(zoom, options.surfaceRevision())) layout(zoom, mpp);
-    else billboard(false);
+    const viewport = readViewport();
+    if (needsLayout(now, zoom, options.surfaceRevision(), viewport)) {
+      layout(now, zoom, viewport);
+    }
+    renderSymbols(now, viewport);
   }
 
   function update(now: number): void {
@@ -834,7 +999,7 @@ export function createVectorOverlay(options: VectorOverlayOptions): VectorOverla
     client.setSuspended(suspended);
     if (!vectorContentEnabled(flags)) {
       if (visuals.size > 0) clearTiles();
-      if (placed.length > 0 || poiSlots.size > 0) clearSymbols();
+      if (placedMap.size > 0 || poiMap.size > 0) clearSymbols();
       syncRoot();
       return;
     }
@@ -847,7 +1012,7 @@ export function createVectorOverlay(options: VectorOverlayOptions): VectorOverla
     const zoom = idealZoom(view);
     const mpp = metersPerPixel(view);
     syncTiles(now, zoom, mpp);
-    syncSymbols(zoom, mpp);
+    syncSymbols(now, zoom);
     syncRoot();
   }
 
@@ -857,15 +1022,25 @@ export function createVectorOverlay(options: VectorOverlayOptions): VectorOverla
       client.setSuspended(suspended);
     },
     invalidate() {
-      canDraw = null;
-      disposeLabelSprites();
+      symbolRenderer.invalidate();
+      clearTiles();
+      for (const material of materials.values()) material.dispose();
+      materials.clear();
       lastLayout.surface = Number.NaN;
       lastLayout.revision = -1;
-      for (const visual of visuals.values()) visual.surface = Number.NaN;
+      lastLayout.atMs = Number.NEGATIVE_INFINITY;
     },
     revision: () => visualRevision + client.revision(),
+    hitPoiAt(clientX, clientY) {
+      const id = hitPoiId(clientX, clientY);
+      return id ? (poiMap.get(id)?.info ?? null) : null;
+    },
     stats: () => {
       const clientStats = client.stats();
+      let activeLabels = 0;
+      for (const entry of placedMap.values()) if (entry.targetOpacity > 0) activeLabels += 1;
+      let activePois = 0;
+      for (const entry of poiMap.values()) if (entry.targetOpacity > 0) activePois += 1;
       return {
         revision: visualRevision + clientStats.revision,
         fetchesStarted: clientStats.fetchesStarted,
@@ -873,9 +1048,10 @@ export function createVectorOverlay(options: VectorOverlayOptions): VectorOverla
         residentTiles: clientStats.resident,
         bytes: clientStats.bytes,
         roadVertices,
+        borderVertices,
         buildingVertices,
-        labels: placed.length,
-        pois: poiSlots.size,
+        labels: activeLabels,
+        pois: activePois,
       };
     },
     dispose() {
@@ -885,7 +1061,7 @@ export function createVectorOverlay(options: VectorOverlayOptions): VectorOverla
       client.dispose();
       clearTiles();
       clearSymbols();
-      disposeLabelSprites();
+      symbolRenderer.dispose();
       for (const material of materials.values()) material.dispose();
       materials.clear();
       root.dispose(false, false);
@@ -899,39 +1075,3 @@ function groundDistance(lat0: number, lon0: number, lat1: number, lon1: number):
   const dy = (lat1 - lat0) * 111_320;
   return Math.hypot(dx, dy);
 }
-
-function pushPoints(
-  out: Candidate[],
-  tile: { z: number; x: number; y: number; key?: string },
-  extent: number,
-  points: readonly MapPoint[],
-  group: "place" | "road" | "poi",
-  zoom: number,
-): void {
-  for (let i = 0; i < points.length; i++) {
-    const point = points[i];
-    if (group === "place" && !placeVisible(point.kind, point.rank, zoom)) continue;
-    if (group === "road" && !roadNameVisible(point.kind as RoadKind, zoom)) continue;
-    if (!point.name) continue;
-    const ll = tilePointToLonLat(tile, point.x, point.y, extent);
-    const fontPx = labelFontPx(group, point.kind);
-    const priority = group === "place" ? placePriority(point.kind, point.rank) : group === "road" ? roadNamePriority(point.kind as RoadKind) : poiPriority(point.rank);
-    out.push({
-      id: `${group}:${tile.key ?? `${tile.z}/${tile.x}/${tile.y}`}:${i}:${point.name}`,
-      name: point.name,
-      priority,
-      fontPx,
-      group,
-      kind: point.kind,
-      subclass: point.subclass,
-      rank: point.rank,
-      lat: ll.latDeg,
-      lon: ll.lonDeg,
-      x: 0,
-      y: 0,
-      width: Math.max(12, point.name.length * fontPx * 0.56 + 8),
-      height: fontPx + 8,
-    });
-  }
-}
-

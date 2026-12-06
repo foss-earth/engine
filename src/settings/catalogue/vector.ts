@@ -1,5 +1,6 @@
 import type { ParameterSpec } from "@g-ai/3d-ui/settings";
 import {
+  VECTOR_BORDERS_ID,
   VECTOR_BUILDINGS_ID,
   VECTOR_BUILDINGS_OVER_PHOTO_ID,
   VECTOR_DENSITY_ID,
@@ -13,6 +14,18 @@ import { BASEMAP_TAB } from "./map.js";
 const ATTRIBUTION = "Streamed from OpenFreeMap (OpenMapTiles, © OpenStreetMap contributors).";
 
 export const VECTOR_OVERLAY_PARAMETERS: readonly ParameterSpec[] = [
+  {
+    id: VECTOR_BORDERS_ID,
+    label: "Borders",
+    description: `Draw country, state/province, and county borders across altitude scales. ${ATTRIBUTION}`,
+    unit: "none",
+    kind: "boolean",
+    default: false,
+    defaultReason: "Administrative borders stay off until turned on, keeping the bare basemap clean.",
+    home: { tab: BASEMAP_TAB, section: "vector", level: "main" },
+    appliesLive: true,
+    source: "src/babylon/vector/vectorOverlay.ts",
+  },
   {
     id: VECTOR_ROADS_ID,
     label: "Roads",
@@ -56,7 +69,7 @@ export const VECTOR_OVERLAY_PARAMETERS: readonly ParameterSpec[] = [
   {
     id: VECTOR_LABELS_ID,
     label: "Labels",
-    description: `Place names and road names, from countries at altitude down to streets up close. Overlapping names are dropped. ${ATTRIBUTION}`,
+    description: `Place names, landmarks, and road names, from countries and polar stations at altitude down to neighbourhoods and streets up close. Overlapping names and HUD regions are excluded. ${ATTRIBUTION}`,
     unit: "none",
     kind: "boolean",
     default: false,
