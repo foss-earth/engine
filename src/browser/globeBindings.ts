@@ -168,6 +168,7 @@ export function createBrowserGlobeBindings(options: BrowserGlobeBindingOptions) 
     const caps = renderer.engine.getCaps();
     const mapPorts: GlobeMapPorts = {
       setCacheLimits: limits => cache.setLimits(limits),
+      fetchSentinel: (url, init) => realm.window.fetch(url, init as RequestInit | undefined),
       raster: {
         attachTerrainLighting: material => lighting.createMaterialPlugin(material),
         asyncMapTextures: {
@@ -188,11 +189,11 @@ export function createBrowserGlobeBindings(options: BrowserGlobeBindingOptions) 
             explicitGradients: renderer.mode !== "webgl" || Boolean(caps.textureLOD && caps.standardDerivatives) },
           loader, createAbortController: () => new realm.AbortController(),
         },
-        createTerrainLoader(source, onBytes, trackMemory, onPreparationMs) {
+        createTerrainLoader(source, onBytes, trackMemory, onPreparationMs, onHttpError) {
           if (disposed) throw new Error("Browser globe bindings have retired.");
           const onPage = createTerrainImageDecoder({ createImageBitmap: (body, decodeOptions) => realm.window.createImageBitmap(body, decodeOptions),
             createCanvas: options.createCanvas, nowMs: () => options.clock.nowMs(), limits: createTerrainImageDecodeLimits(settings), onDecodeCpu: onPreparationMs });
-          const actual = createTerrainTileLoader<Blob, AbortSignal>({ source, onBytes, trackMemory, limits: options.terrainLoaderLimits,
+          const actual = createTerrainTileLoader<Blob, AbortSignal>({ source, onBytes, onHttpError, trackMemory, limits: options.terrainLoaderLimits,
             // Downloads go on while workers decode; tiles decoded on the page keep their download slot.
             decodeSlots: () => terrainWorkers?.capacity() ?? 0,
             // Worker decodes take no page time, so only page decodes count as preparation.

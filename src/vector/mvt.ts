@@ -32,7 +32,10 @@ const KEEP_KEYS = new Set([
   "render_height", "render_min_height", "hide_3d",
   // Boundary (country/state/county), airport, peak, and semantic-ID attributes.
   "admin_level", "adm0_l", "adm0_r", "maritime", "disputed",
-  "iata", "icao", "ele", "wikidata", "iso_a2", "population",
+  "iata", "icao", "ele", "wikidata", "iso_a2", "population", "intermittent",
+  // Shortbread 1.1 (VersaTiles) equivalents.
+  "kind", "name_en", "bridge", "tunnel", "link", "service",
+  "height", "min_height", "amenity", "tourism", "shop", "leisure", "highway",
 ]);
 
 function clampInt16(value: number): number {

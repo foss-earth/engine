@@ -83,6 +83,7 @@ export interface TerrainTileLoaderOptions<TBlob, TSignal extends NavigationAbort
    */
   decodeSlots?(): number;
   onBytes?: (bytes: number) => void;
+  onHttpError?: (info: { status: number; url: string; tile: TerrainTile }) => void;
   trackMemory?: boolean;
 }
 
@@ -219,6 +220,7 @@ export function createTerrainTileLoader<TBlob, TSignal extends NavigationAbortSi
         const url = source.urlTemplate.replace("{z}", String(tile.z)).replace("{x}", String(tile.x)).replace("{y}", String(tile.y));
         const response = await ports.fetchTile(url, ports.requestSignal(controller.signal, options.limits().timeoutMs));
         if (!response.ok) {
+          options.onHttpError?.({ status: response.status, url, tile });
           if (response.status === 404 && tile.z > 0) { missing.add(tileIndex(tile)); return awaitFallback(tile); }
           throw new Error(`Terrain request failed (${response.status}): ${url}`);
         }

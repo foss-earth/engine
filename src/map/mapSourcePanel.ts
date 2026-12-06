@@ -1,4 +1,4 @@
-import type { RasterBaseMapSource } from "./rasterBaseMaps.js";
+import type { RasterBaseMapCategory, RasterBaseMapSource } from "./rasterBaseMaps.js";
 import type { TerrainSource } from "../terrain/terrainGrid.js";
 import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
 import type { checkChoice, createChoiceGroup, createChoiceNote, createHelpTooltip, createIconButton, Choice, appendHostSections, createParameterSection, createSectionsElement, ParameterSectionOptions } from "@g-ai/3d-ui/browser";
@@ -26,7 +26,7 @@ export interface MapSourcePanelOptions {
   cache: Omit<MapCacheSectionPorts, "document" | "refresh" | "createHelpTooltip" | "createIconButton">;
   detailPanel: Omit<Parameters<typeof createMapDetailPanel>[1], "document" | "heading" | "createChoiceGroup" | "createHelpTooltip" | "createIconButton">;
   /** The 2D basemaps, each with its attribution page. */
-  rasterSources: readonly (Choice & { attributionUrl?: string })[];
+  rasterSources: readonly (Choice & { attributionUrl?: string; category?: RasterBaseMapCategory })[];
   /** Elevation providers for the 2D basemaps, each with its attribution page. Leave out to offer none. */
   terrainSources?: readonly (Choice & { attribution?: string })[];
   /** "google" for Google 3D Tiles, or a raster source id. */
@@ -83,19 +83,41 @@ export function createMapSourcePanel(options: MapSourcePanelOptions): MapSourceP
   const sourceChoices = document.createElement("div");
   sourceChoices.className = "foss-earth-choice-panel";
 
-  // One decision, one track: the 3D basemap, then the 2D ones. The source in
-  // use, basemap and elevation provider alike, ends its segment with a link to
-  // its attribution page.
+  // Global basemaps stay immediately visible; national & regional government
+  // portals live in a collapsible disclosure below using the same radio group
+  // name so keyboard navigation, selection, and checkChoice stay unified.
+  const primarySources = options.rasterSources.filter(source => source.category !== "regional");
+  const regionalSources = options.rasterSources.filter(source => source.category === "regional");
+  const regionalIds = new Set(regionalSources.map(source => source.id));
+
   const terrainIncluded = document.createElement("span");
   terrainIncluded.textContent = "Terrain included";
   const basemap = createChoiceGroup(MAP_SOURCE_CHOICE_NAME, "Basemap", [
     { id: "google", label: GOOGLE_3D_TILES.name, creditUrl: GOOGLE_3D_TILES.attributionUrl },
-    ...options.rasterSources.map(({ id, label, attributionUrl }) => ({ id, label, creditUrl: attributionUrl })),
+    ...primarySources.map(({ id, label, attributionUrl }) => ({ id, label, creditUrl: attributionUrl })),
   ], document, {
     status: terrainIncluded,
     help: `${GOOGLE_3D_TILES.name} is a 3D basemap: it brings its own terrain, so no elevation provider is used. The others are 2D basemaps, draped over the elevation provider. The link at the end of the chosen basemap opens its attribution page.`,
   });
   sourceChoices.append(basemap);
+
+  let regionalDisclosure: HTMLDetailsElement | null = null;
+  if (regionalSources.length > 0) {
+    regionalDisclosure = document.createElement("details");
+    regionalDisclosure.className = "foss-earth-regional-basemaps";
+    const summary = document.createElement("summary");
+    summary.className = "foss-earth-regional-basemaps__summary";
+    summary.textContent = `National & regional basemaps (${regionalSources.length})`;
+    const regionalGroup = createChoiceGroup(
+      MAP_SOURCE_CHOICE_NAME,
+      "Regional",
+      regionalSources.map(({ id, label, attributionUrl }) => ({ id, label, creditUrl: attributionUrl })),
+      document,
+    );
+    regionalDisclosure.append(summary, regionalGroup);
+    sourceChoices.append(regionalDisclosure);
+  }
+
   const terrainSources = options.onTerrainSourceChange ? options.terrainSources ?? [] : [];
   const elevation = terrainSources.length > 0
     ? createChoiceGroup(ELEVATION_CHOICE_NAME, "Elevation", terrainSources.map(({ id, label, attribution }) => ({ id, label, creditUrl: attribution })), document, {
@@ -148,6 +170,9 @@ export function createMapSourcePanel(options: MapSourcePanelOptions): MapSourceP
     shown = key;
     checkChoice(element, MAP_SOURCE_CHOICE_NAME, source);
     checkChoice(element, ELEVATION_CHOICE_NAME, terrain);
+    if (regionalDisclosure && source && regionalIds.has(source)) {
+      regionalDisclosure.open = true;
+    }
     terrainIncluded.hidden = status.mode !== "google-tiles";
     if (elevation) elevation.hidden = status.mode !== "raster-basemap";
     const warningMessage = formatBasemapWarning(status);

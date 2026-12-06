@@ -33,6 +33,14 @@ export type VectorFetch = (url: string, init: { signal: AbortSignal; credentials
 /** Optional off-main-thread MVT decoder (e.g. Worker pool). */
 export type VectorTileDecoder = (bytes: Uint8Array, request: { priority: number; signal: AbortSignal }) => Promise<OpenMapTile>;
 
+export interface VectorLoadError {
+  readonly kind: "tilejson" | "tile";
+  readonly url: string;
+  readonly status: number | null;
+  readonly error: unknown;
+  readonly tile?: TileCoord;
+}
+
 export interface VectorClientOptions {
   fetch?: VectorFetch;
   /** Off-thread decoder; falls back to synchronous `decodeOpenMapTile` when omitted. */
@@ -40,6 +48,7 @@ export interface VectorClientOptions {
   nowMs: () => number;
   after: (callback: () => void, delayMs: number) => () => void;
   onDownloadBytes?: (bytes: number) => void;
+  onLoadError?: (info: VectorLoadError) => void;
   onChange?: () => void;
   /** Provider ID from `VECTOR_PROVIDERS` (defaults to `openfreemap`). */
   providerId?: string;
@@ -59,6 +68,7 @@ export interface VectorClientStats {
 export interface VectorClient {
   setEnabled(enabled: boolean): void;
   setSuspended(suspended: boolean): void;
+  setProvider?(providerId: string): void;
   setView(view: VectorView): void;
   update(): void;
   tiles(): readonly TileCoord[];
@@ -77,7 +87,8 @@ interface Cached {
 export function createVectorClient(options: VectorClientOptions): VectorClient {
   const limits: VectorLimits = { ...VECTOR_LIMITS, ...options.limits };
   const fetchImpl: VectorFetch = options.fetch ?? ((url, init) => globalThis.fetch(url, init));
-  const provider = resolveVectorProvider(options.providerId);
+  let provider = resolveVectorProvider(options.providerId);
+  let customTileJsonUrl = options.tileJsonUrl;
   const cache = createLru<Cached>(limits.maxResidentTiles);
   const inflight = new Map<string, AbortController>();
   const attempts = new Map<string, number>();
@@ -192,11 +203,18 @@ export function createVectorClient(options: VectorClientOptions): VectorClient {
     fetchesStarted += 1;
     const url = tileUrl(source, tile);
     const priority = Math.max(0, 64 - orderIndex);
+    let reportedHttp = false;
     void Promise.resolve()
       .then(() => fetchImpl(url, { signal: controller.signal, credentials: "omit" }))
       .then(async response => {
         if (controller.signal.aborted || disposed) return;
-        if (!response.ok) throw new Error(String(response.status ?? 0));
+        if (!response.ok) {
+          reportedHttp = true;
+          const status = typeof response.status === "number" && response.status > 0 ? response.status : null;
+          const err = new Error(status ? `HTTP ${status}` : "HTTP 0");
+          options.onLoadError?.({ kind: "tile", url, status, error: err, tile });
+          throw err;
+        }
         const bytes = new Uint8Array(await response.arrayBuffer());
         if (controller.signal.aborted || disposed) return;
         if (bytes.byteLength > MAX_TILE_BYTES) throw new Error("tile too large");
@@ -211,8 +229,11 @@ export function createVectorClient(options: VectorClientOptions): VectorClient {
         cache.evict(wanted);
         changed();
       })
-      .catch(() => {
-        if (!controller.signal.aborted && !disposed) fail(key);
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted && !disposed) {
+          if (!reportedHttp) options.onLoadError?.({ kind: "tile", url, status: null, error, tile });
+          fail(key);
+        }
       })
       .finally(() => {
         inflight.delete(key);
@@ -226,20 +247,28 @@ export function createVectorClient(options: VectorClientOptions): VectorClient {
     const controller = new AbortController();
     sourceAbort = controller;
     fetchesStarted += 1;
-    const url = options.tileJsonUrl ?? provider.tileJsonUrl ?? OPENFREEMAP_TILEJSON_URL;
+    const url = customTileJsonUrl ?? provider.tileJsonUrl ?? OPENFREEMAP_TILEJSON_URL;
+    let reportedHttp = false;
     void Promise.resolve()
       .then(() => fetchImpl(url, { signal: controller.signal, credentials: "omit" }))
       .then(async response => {
-        if (!response.ok) throw new Error(String(response.status ?? 0));
+        if (!response.ok) {
+          reportedHttp = true;
+          const status = typeof response.status === "number" && response.status > 0 ? response.status : null;
+          const err = new Error(status ? `HTTP ${status}` : "HTTP 0");
+          options.onLoadError?.({ kind: "tilejson", url, status, error: err });
+          throw err;
+        }
         const text = await response.text();
         if (controller.signal.aborted || disposed) return;
         options.onDownloadBytes?.(text.length);
-        const parsed = parseTileJson(JSON.parse(text));
+        const parsed = parseTileJson(JSON.parse(text), url);
         if (!parsed) throw new Error("tilejson");
         source = parsed;
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (!controller.signal.aborted) {
+          if (!reportedHttp) options.onLoadError?.({ kind: "tilejson", url, status: null, error });
           source = provider.template
             ? { template: provider.template, minZoom: provider.minZoom, maxZoom: provider.maxZoom, attribution: provider.attribution }
             : FALLBACK_SOURCE;
@@ -311,6 +340,29 @@ export function createVectorClient(options: VectorClientOptions): VectorClient {
     setSuspended(next) {
       suspended = next;
       setActive();
+    },
+    setProvider(providerId) {
+      if (disposed) return;
+      const next = resolveVectorProvider(providerId);
+      if (next.id === provider.id && customTileJsonUrl === undefined) return;
+      provider = next;
+      customTileJsonUrl = undefined;
+      sourceAbort?.abort();
+      sourceAbort = null;
+      sourceState = "idle";
+      source = provider.template
+        ? { template: provider.template, minZoom: provider.minZoom, maxZoom: provider.maxZoom, attribution: provider.attribution }
+        : FALLBACK_SOURCE;
+      for (const controller of inflight.values()) controller.abort();
+      inflight.clear();
+      for (const stop of timers.values()) stop();
+      timers.clear();
+      attempts.clear();
+      retryAt.clear();
+      cache.clear();
+      latched = -1;
+      changed();
+      pump();
     },
     setView(next) {
       hasView = true;

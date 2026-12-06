@@ -23,7 +23,7 @@ import {
   type BaseTexture,
 } from "@babylonjs/core";
 
-import { resolveTerrainSource, sampleTerrainGrid, type TerrainGrid, type TerrainSource } from "../terrain/terrainGrid.js";
+import { resolveTerrainSource, sampleTerrainGrid, type TerrainGrid, type TerrainSource, type TerrainTile } from "../terrain/terrainGrid.js";
 import { DEFAULT_OCEAN_COLOR, oceanPatch, regionLevel } from "../terrain/ocean.js";
 import { GLOBAL_TERRAIN } from "../terrain/globalTerrain.js";
 import { createRasterSurfaceSampler } from "./rasterSurfaceSampler.js";
@@ -48,6 +48,21 @@ import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
 import { IMAGERY_LIMIT_IDS, IMAGERY_TUNING_IDS, imageryLimitsFrom, imageryTuningFrom } from "../settings/imageryParameters.js";
 import { attachTerrainRegionHighlight } from "./terrainRegionHighlight.js";
 import { OceanSurfaceMaterialPlugin, type OceanSurfaceMode } from "./imagery/oceanSurfacePlugin.js";
+import {
+  attachHydroOverlayPlugin,
+  createRasterOverlayCache,
+  type HydroOverlayMaterialPlugin,
+} from "./imagery/hydroOverlayPlugin.js";
+import {
+  RASTER_OVERLAY_SETTING_IDS,
+  RASTER_OVERLAY_SOURCES,
+  type RasterOverlaySource,
+} from "../map/rasterOverlays.js";
+import {
+  attachTerrainHillshade,
+  setTerrainHillshadeEnabled,
+  TERRAIN_HILLSHADE_ID,
+} from "./imagery/terrainHillshadePlugin.js";
 import type { CoastlineRuntime } from "./imagery/coastlineTexture.js";
 import { readImageryView, imageryViewChanged } from "./imagery/imageryView.js";
 import type { ImageryView } from "../terrain/imagery/imageryGeometry.js";
@@ -133,7 +148,8 @@ export interface RasterTilesRuntimeOptions {
   asyncMapTextures?: AsyncRasterMapTextures;
   attachTerrainLighting(material: Material): MaterialPluginBase;
   createTerrainLoader(source: TerrainSource | undefined, onBytes: ((bytes: number) => void) | undefined,
-    trackMemory: boolean, onPreparationMs?: (milliseconds: number) => void): TerrainLoaderPort;
+    trackMemory: boolean, onPreparationMs?: (milliseconds: number) => void,
+    onHttpError?: (info: { status: number; url: string; tile: TerrainTile }) => void): TerrainLoaderPort;
   /** Actual renderer atlas, shared acquisition loader and cancellation ports. */
   imageryPorts: Pick<ImageryRuntimeOptions, "device" | "managedAtlas" | "restoreManagedDevice" | "capabilities" | "loader" | "releaseOwnedLoader" | "createAbortController">;
   /** Existing source CPU yield budget was 2 ms; host maps its named setting here. */
@@ -166,6 +182,7 @@ export interface RasterTilesRuntimeOptions {
   onDownloadBytes?: (bytes: number) => void;
   onLoadEnd?: (visibleTiles: number, activeTiles: number) => void;
   onLoadError?: (error: Error, url: string) => void;
+  onTerrainHttpError?: (info: { status: number; url: string; tile: TerrainTile }) => void;
   /** Called after displayed/query commits and asynchronous or suspended status changes. */
   onSurfaceChange?: (change: SurfaceOwnerChange) => void;
   onDebugEvent?: (event: string, detail?: Record<string, unknown>) => void;
@@ -272,6 +289,7 @@ interface RasterTileRecord {
   /** Original decoded grid before procedural ocean flattening. */
   rawDecodedGrid?: TerrainGrid;
   oceanPlugin: OceanSurfaceMaterialPlugin;
+  hydroPlugin: HydroOverlayMaterialPlugin | null;
   sea: boolean;
   classifiedMode: OceanSurfaceMode;
   textureLoaded: boolean;
@@ -480,6 +498,10 @@ function createTileRecord(
   material.blockDirtyMechanism = true;
   // Shades whole-tile ocean patches with a uniform sea colour before terrain lighting.
   const oceanPlugin = new OceanSurfaceMaterialPlugin(material);
+  // Opt-in cached USGSHydroCached transparent PNG overlay (priority 250; off by default).
+  const hydroPlugin = attachHydroOverlayPlugin(material);
+  // Opt-in cartographic NW terrain hillshade (priority 275; off by default).
+  attachTerrainHillshade(material);
   // Shows the tile's imagery under the scene's terrain light, when a sky model sets one.
   options.attachTerrainLighting(material);
   // Its surface inside a shown aircraft region is tinted red.
@@ -505,6 +527,7 @@ function createTileRecord(
     terrainPending: true,
     grid: options.getSurfaceHeightMeters ? undefined : GLOBAL_TERRAIN,
     oceanPlugin,
+    hydroPlugin,
     sea: false,
     classifiedMode: "land",
     textureLoaded: false,
@@ -1022,7 +1045,18 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
     const value = settings.get("map.ocean.minFetchDepthMeters");
     return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
   };
+  const rasterOverlaySettingSet = new Set<string>(RASTER_OVERLAY_SETTING_IDS);
+  const activeRasterOverlays = (): RasterOverlaySource[] => RASTER_OVERLAY_SOURCES.filter(
+    overlay => settings.has(overlay.settingId) && settings.get(overlay.settingId) === true,
+  );
+  const rasterOverlaySignature = (overlays: readonly RasterOverlaySource[]): string => overlays.map(o => o.id).join(",");
+  const hillshadeEnabled = (): boolean => settings.has(TERRAIN_HILLSHADE_ID) && settings.get(TERRAIN_HILLSHADE_ID) === true;
   let appliedOcean = oceanEnabled();
+  let appliedRasterOverlays = activeRasterOverlays();
+  let appliedRasterOverlaySig = rasterOverlaySignature(appliedRasterOverlays);
+  let overlaysDirty = appliedRasterOverlays.length > 0;
+  let appliedHillshade = hillshadeEnabled();
+  setTerrainHillshadeEnabled(options.scene, appliedHillshade);
   let appliedCoastBuffer = coastBufferMeters();
   let appliedMinFetchDepth = minFetchDepthMeters();
   // Tile-record callbacks retain this object, so a new segment count also
@@ -1086,7 +1120,8 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
   let suspended = false;
   const createTerrainLoader = () => {
     const loader = options.createTerrainLoader(terrainSource, options.onDownloadBytes, Boolean(capture),
-      capture ? milliseconds => { capture.counters.preparationCpuMs += milliseconds; } : undefined);
+      capture ? milliseconds => { capture.counters.preparationCpuMs += milliseconds; } : undefined,
+      options.onTerrainHttpError);
     loader.setPaused(suspended);
     return loader;
   };
@@ -1336,6 +1371,7 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
     const modeChanged = record.classifiedMode !== mode;
     record.sea = sea;
     record.classifiedMode = mode;
+    if (changed && appliedRasterOverlays.length > 0) overlaysDirty = true;
     // While procedural ocean is enabled, hold the shader on uniform "ocean"
     // during an ocean -> coastal/land transition until imagery arrives (atlas
     // coverage in atlas mode, or a loaded per-tile texture in legacy mode) so
@@ -1572,6 +1608,31 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
   let appliedTuning = JSON.stringify(imageryTuningFrom(settings));
   const limitIds = new Set<string>(IMAGERY_LIMIT_IDS);
   const tuningIds = new Set<string>(IMAGERY_TUNING_IDS);
+  const hydroCache = createRasterOverlayCache(options.scene, () => {
+    if (disposed) return;
+    overlaysDirty = true;
+    drawChanges += 1;
+    options.requestRender?.();
+  });
+  function syncHydroOverlays(): void {
+    if (appliedRasterOverlays.length === 0) {
+      overlaysDirty = false;
+      return;
+    }
+    const moreWork = hydroCache.syncVisible(
+      visibleRecords.map(record => ({
+        tile: record.tile,
+        plugin: record.hydroPlugin,
+        isSea: record.sea,
+      })),
+      appliedRasterOverlays,
+    );
+    overlaysDirty = moreWork;
+    if (moreWork) {
+      drawChanges += 1;
+      options.requestRender?.();
+    }
+  }
   const unsubscribeSettings = settings.subscribe(changed => {
     if (disposed) return;
     const ids = [...changed];
@@ -1594,6 +1655,28 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
         meshOptions.segments = segments;
         for (const key of cache.keys()) meshRebuildQueue.add(key);
         selectionDirty = true;
+      }
+    }
+    if (changed.has(TERRAIN_HILLSHADE_ID) && hillshadeEnabled() !== appliedHillshade) {
+      appliedHillshade = hillshadeEnabled();
+      setTerrainHillshadeEnabled(options.scene, appliedHillshade);
+      drawChanges += 1;
+      options.requestRender?.();
+    }
+    if (ids.some(id => rasterOverlaySettingSet.has(id))) {
+      const nextOverlays = activeRasterOverlays();
+      const nextSig = rasterOverlaySignature(nextOverlays);
+      if (nextSig !== appliedRasterOverlaySig) {
+        appliedRasterOverlays = nextOverlays;
+        appliedRasterOverlaySig = nextSig;
+        if (appliedRasterOverlays.length > 0) {
+          overlaysDirty = true;
+        } else {
+          overlaysDirty = false;
+          hydroCache.clear([...cache.values()].map(record => record.hydroPlugin));
+        }
+        drawChanges += 1;
+        options.requestRender?.();
       }
     }
     if (changed.has("map.ocean") && oceanEnabled() !== appliedOcean) {
@@ -1951,6 +2034,7 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
       }
       visibleLevels = [...levels].sort((a, b) => b - a);
       evictionDirty = true;
+      if (appliedRasterOverlays.length > 0) overlaysDirty = true;
     }
     for (const [key, record] of cache) {
       const visible = representatives.has(key) && record.loaded && !record.failed && !record.elevationOnly;
@@ -2441,6 +2525,7 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
       // New imagery can unlock usable startup coverage. Commit it before any
       // final owner notification publishes displayed geometry evidence.
       if (visibilityDirty) { recomputeVisibility(); commitTerrain(); }
+      if (appliedRasterOverlays.length > 0 && overlaysDirty) syncHydroOverlays();
       if (selectedSinceDrop) { selectedSinceDrop = false; dropUnneeded(); }
       evictIfNeeded();
       emitLoadEndIfIdle();
@@ -2593,7 +2678,7 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
       loadingCount = 0;
       loadCycleActive = false;
       try { finishOwnedCleanup([
-        unsubscribeSettings, unsubscribeCoastline, () => terrain.dispose(), () => ownedImagery?.dispose(), () => meshWorkers?.dispose(), () => heightBatches?.dispose(),
+        unsubscribeSettings, unsubscribeCoastline, () => hydroCache.dispose(), () => setTerrainHillshadeEnabled(options.scene, false), () => terrain.dispose(), () => ownedImagery?.dispose(), () => meshWorkers?.dispose(), () => heightBatches?.dispose(),
         ...records.map(record => () => disposeTile(record)),
         ...retired.map(mesh => () => mesh.dispose()),
         () => surfaceSampler.setCoverage([]), () => surfaceSampler.clearDecodedGrids(), () => stopRetry?.(),

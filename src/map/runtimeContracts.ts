@@ -2,6 +2,7 @@ import type { DetailDistribution, DetailLimit } from "../terrain/mapDetailPolicy
 import type { ImageryConstraint } from "../terrain/imagery/imageryConstraints.js";
 import type { AutoDetailState } from "../terrain/autoDetail.js";
 import type { RasterBaseMapSource } from "./rasterBaseMaps.js";
+import type { RetiredMapSource } from "./sourceRetirement.js";
 import type { TerrainSource } from "../terrain/terrainGrid.js";
 
 export interface MapRuntimeStatus {
@@ -10,6 +11,8 @@ export interface MapRuntimeStatus {
   terrainSource?: TerrainSource | null;
   displayedRasterBaseMap?: RasterBaseMapSource | null;
   lastError?: string | null;
+  /** Set when the active basemap, elevation, or vector source has been confirmed retired/removed via its sentinel. */
+  retiredSource?: RetiredMapSource | null;
 }
 
 /** How the runtime is delivering the requested raster detail. */
@@ -56,4 +59,3 @@ export interface RasterTileMetrics {
   visibleTiles: number;
   activeTiles: number;
 }
-

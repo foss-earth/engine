@@ -579,3 +579,565 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
   background: transparent;
   box-shadow: inset 0 0 0 1px var(--marker-colour, #ef4444);
 }
+/* ─── Retired map source modal dialog ─────────────────────────────────────── */
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: rgba(0, 0, 0, 0.6);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.modal-overlay[hidden] {
+  display: none;
+}
+
+.modal-card {
+  background: #1a2035;
+  color: rgba(239, 246, 255, 0.95);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 14px;
+  padding: 24px 28px;
+  max-width: 480px;
+  width: 100%;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.5);
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  display: grid;
+  gap: 14px;
+}
+
+:root[data-theme="light"] .modal-card {
+  background: #ffffff;
+  color: #0f172a;
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: 0 16px 48px rgba(15, 23, 42, 0.24);
+}
+
+.modal-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  color: inherit;
+}
+
+.modal-dismiss {
+  justify-self: start;
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 999px;
+  padding: 7px 18px;
+  background: rgba(59, 130, 246, 0.15);
+  color: inherit;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.modal-dismiss:hover {
+  background: rgba(59, 130, 246, 0.28);
+  border-color: rgba(255, 255, 255, 0.4);
+}
+
+.modal-dismiss:focus-visible {
+  outline: 2px solid var(--globe-accent-bright, #38bdf8);
+  outline-offset: 2px;
+}
+
+:root[data-theme="light"] .modal-dismiss {
+  border-color: rgba(15, 23, 42, 0.24);
+  background: rgba(2, 132, 199, 0.1);
+}
+
+:root[data-theme="light"] .modal-dismiss:hover {
+  background: rgba(2, 132, 199, 0.2);
+  border-color: rgba(15, 23, 42, 0.4);
+}
+
+.retired-source-modal__summary {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.retired-source-modal__details {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 12px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+:root[data-theme="light"] .retired-source-modal__details {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+.retired-source-modal__details dt {
+  margin: 0;
+  font-weight: 600;
+  opacity: 0.78;
+}
+
+.retired-source-modal__details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.retired-source-modal__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+.retired-source-modal__switch {
+  background: var(--globe-accent, #0284c7);
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.retired-source-modal__switch:hover {
+  background: var(--globe-accent-hover, #0369a1);
+  border-color: transparent;
+}
+
+:root[data-theme="light"] .retired-source-modal__switch {
+  background: var(--globe-accent, #0284c7);
+  border-color: transparent;
+  color: #ffffff;
+}
+
+:root[data-theme="light"] .retired-source-modal__switch:hover {
+  background: var(--globe-accent-hover, #0369a1);
+}
+
+.retired-source-modal__switch[hidden] {
+  display: none;
+}
+
+/* ─── Layers tab: collapsible provider-and-layer tree ─────────────────────── */
+.foss-earth-layers-panel {
+  display: grid;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+.foss-earth-layers-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.foss-earth-layers-presets__label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.65;
+  margin-right: 2px;
+}
+
+.foss-earth-layers-preset {
+  appearance: none;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  border-radius: 999px;
+  padding: 4px 10px;
+  background: rgba(148, 163, 184, 0.08);
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.foss-earth-layers-preset:hover {
+  background: rgba(148, 163, 184, 0.18);
+  border-color: rgba(148, 163, 184, 0.5);
+}
+
+.foss-earth-layers-preset.is-active {
+  background: var(--globe-accent, #0284c7);
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.foss-earth-layers-preset:focus-visible,
+.foss-earth-layer-chevron:focus-visible,
+.foss-earth-layer-provider__title:focus-visible,
+.foss-earth-layer-group__title:focus-visible,
+.foss-earth-layer-options__toggle:focus-visible,
+.foss-earth-layers-segmented__btn:focus-visible {
+  outline: 2px solid var(--globe-accent-bright, #38bdf8);
+  outline-offset: 1px;
+}
+
+.foss-earth-layer-tree {
+  display: grid;
+  gap: 8px;
+}
+
+.foss-earth-layer-provider {
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.22);
+  overflow: hidden;
+}
+
+:root[data-theme="light"] .foss-earth-layer-provider {
+  border-color: rgba(15, 23, 42, 0.14);
+  background: rgba(255, 255, 255, 0.72);
+}
+
+.foss-earth-layer-provider__header,
+.foss-earth-layer-group__header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+}
+
+.foss-earth-layer-provider__header {
+  background: rgba(148, 163, 184, 0.08);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+:root[data-theme="light"] .foss-earth-layer-provider__header {
+  background: rgba(15, 23, 42, 0.04);
+  border-bottom-color: rgba(15, 23, 42, 0.09);
+}
+
+.foss-earth-layer-provider__body {
+  display: grid;
+  gap: 2px;
+  padding: 4px 6px 6px 10px;
+}
+
+.foss-earth-layer-provider__body[hidden],
+.foss-earth-layer-group__body[hidden],
+.foss-earth-layer-options__body[hidden],
+.foss-earth-layer-row[hidden],
+.foss-earth-layers-segmented[hidden] {
+  display: none;
+}
+
+.foss-earth-layer-group__header {
+  padding: 4px 4px;
+}
+
+.foss-earth-layer-group__body {
+  display: grid;
+  gap: 1px;
+  padding-left: 18px;
+  border-left: 1px solid rgba(148, 163, 184, 0.18);
+  margin-left: 9px;
+}
+
+:root[data-theme="light"] .foss-earth-layer-group__body {
+  border-left-color: rgba(15, 23, 42, 0.12);
+}
+
+.foss-earth-layer-chevron {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  opacity: 0.72;
+  cursor: pointer;
+  flex: none;
+}
+
+.foss-earth-layer-chevron:hover {
+  opacity: 1;
+  background: rgba(148, 163, 184, 0.16);
+}
+
+.foss-earth-layer-checkbox {
+  margin: 0;
+  width: 14px;
+  height: 14px;
+  accent-color: var(--globe-accent, #0284c7);
+  cursor: pointer;
+  flex: none;
+}
+
+.foss-earth-layer-provider__title,
+.foss-earth-layer-group__title {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.foss-earth-layer-provider__title {
+  font-weight: 600;
+}
+
+.foss-earth-layer-group__title {
+  font-weight: 500;
+  opacity: 0.9;
+}
+
+.foss-earth-layer-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.14);
+  opacity: 0.72;
+  flex: none;
+}
+
+.foss-earth-layer-count.is-active {
+  background: rgba(2, 132, 199, 0.24);
+  color: #bae6fd;
+  opacity: 1;
+}
+
+:root[data-theme="light"] .foss-earth-layer-count.is-active {
+  background: rgba(2, 132, 199, 0.14);
+  color: #0369a1;
+}
+
+.foss-earth-layer-credit {
+  font-size: 11px;
+  color: rgba(147, 197, 253, 0.9);
+  text-decoration: none;
+  flex: none;
+}
+
+.foss-earth-layer-credit:hover {
+  text-decoration: underline;
+}
+
+:root[data-theme="light"] .foss-earth-layer-credit {
+  color: #1d4ed8;
+}
+
+.foss-earth-layer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 4px;
+  border-radius: 6px;
+}
+
+.foss-earth-layer-row:hover {
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.foss-earth-layer-row.is-indented {
+  padding-left: 22px;
+  font-size: 12px;
+  opacity: 0.92;
+}
+
+.foss-earth-layer-row__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1 1 auto;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.foss-earth-layer-row__text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.foss-earth-layer-badge {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.18);
+  opacity: 0.8;
+  flex: none;
+}
+
+.foss-earth-layers-segmented {
+  display: inline-flex;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 6px;
+  overflow: hidden;
+  flex: none;
+}
+
+.foss-earth-layers-segmented__btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+  padding: 2px 7px;
+  cursor: pointer;
+}
+
+.foss-earth-layers-segmented.is-compact .foss-earth-layers-segmented__btn {
+  padding: 1px 6px;
+}
+
+.foss-earth-layers-segmented__btn + .foss-earth-layers-segmented__btn {
+  border-left: 1px solid rgba(148, 163, 184, 0.24);
+}
+
+.foss-earth-layers-segmented__btn:hover {
+  background: rgba(148, 163, 184, 0.14);
+}
+
+.foss-earth-layers-segmented__btn.is-active {
+  background: var(--globe-accent, #0284c7);
+  color: #ffffff;
+}
+
+.foss-earth-layer-options {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.foss-earth-layer-options__toggle {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  opacity: 0.78;
+  padding: 3px 4px;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.foss-earth-layer-options__toggle:hover {
+  opacity: 1;
+  background: rgba(148, 163, 184, 0.12);
+}
+
+.foss-earth-layer-options__body {
+  display: grid;
+  gap: 6px;
+  padding: 6px 4px 2px 14px;
+}
+
+.foss-earth-layer-option-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.foss-earth-layer-option-row__label {
+  opacity: 0.8;
+  flex: none;
+}
+
+.foss-earth-layer-slider {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.foss-earth-layer-slider input[type="range"] {
+  width: 92px;
+  accent-color: var(--globe-accent, #0284c7);
+}
+
+.foss-earth-layer-slider__value {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  min-width: 34px;
+  text-align: right;
+  opacity: 0.85;
+}
+
+/* ─── Collapsible National & Regional Basemaps disclosure ─────────────────── */
+.foss-earth-regional-basemaps {
+  flex-basis: 100%;
+  width: 100%;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.16);
+  padding: 4px 6px;
+  box-sizing: border-box;
+}
+
+:root[data-theme="light"] .foss-earth-regional-basemaps {
+  border-color: rgba(71, 85, 105, 0.24);
+  background: rgba(255, 255, 255, 0.6);
+}
+
+.foss-earth-regional-basemaps__summary {
+  cursor: pointer;
+  user-select: none;
+  font-size: 12px;
+  font-weight: 600;
+  opacity: 0.86;
+  padding: 2px 4px;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.foss-earth-regional-basemaps__summary::-webkit-details-marker {
+  display: none;
+}
+
+.foss-earth-regional-basemaps__summary::before {
+  content: "▸";
+  color: var(--globe-accent, #60a5fa);
+  transition: transform 120ms ease;
+}
+
+.foss-earth-regional-basemaps[open] > .foss-earth-regional-basemaps__summary::before {
+  transform: rotate(90deg);
+}
+
+.foss-earth-regional-basemaps > .foss-earth-choice-group {
+  margin-top: 6px;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 0;
+}
+
+.foss-earth-regional-basemaps > .foss-earth-choice-group > .foss-earth-choices__heading {
+  display: none;
+}

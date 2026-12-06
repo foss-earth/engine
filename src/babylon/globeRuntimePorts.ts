@@ -4,6 +4,7 @@ import type { RendererSelection, BabylonRendererLifecycle, FrameProfileSession }
 import type { SkyRuntime } from "@foss-earth/sky/babylon";
 import type { NavigationHost } from "../navigation/navigationLease.js";
 import type { RasterBaseMapSource } from "../map/rasterBaseMaps.js";
+import type { SentinelFetch } from "../map/sourceRetirement.js";
 import type { TerrainSource } from "../terrain/terrainGrid.js";
 import type { TerrainPreparationPolicy } from "../surface/terrainPreparation.js";
 import type { TerrainPerformanceCapture } from "../terrain/terrainPerformanceCapture.js";
@@ -51,7 +52,7 @@ export interface GlobeVectorPorts {
   /** Optional off-main-thread OpenMapTiles MVT decoder (e.g. Web Worker pool). */
   decodeTile?: VectorTileDecoder;
 }
-export interface GlobeMapPorts { raster: GlobeRasterPorts; google: GlobeGooglePorts; vector?: GlobeVectorPorts; setCacheLimits(limits: MapCacheLimits): void }
+export interface GlobeMapPorts { raster: GlobeRasterPorts; google: GlobeGooglePorts; vector?: GlobeVectorPorts; fetchSentinel?: SentinelFetch; setCacheLimits(limits: MapCacheLimits): void }
 export interface GlobeExternalCamera {
   /** Borrowed host root, e.g. moved by a generic floating-origin adapter. */
   worldRoot: TransformNode | null;

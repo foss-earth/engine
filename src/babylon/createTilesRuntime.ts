@@ -28,6 +28,8 @@ import {
   type GoogleOceanMask,
 } from "../terrain/googleOcean.js";
 import type { CoastlineRuntime } from "./imagery/coastlineTexture.js";
+import { attachTerrainHillshade } from "./imagery/terrainHillshadePlugin.js";
+import { attachWorldRasterOverlayPlugin } from "./imagery/worldRasterOverlayPlugin.js";
 import {
   attachOceanSurfacePlugin,
   getOceanSurfacePlugin,
@@ -1512,6 +1514,10 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
         const oceanPlugin = attachOceanSurfacePlugin(mesh.material);
         if (mode !== "land") oceanPlugin?.setOceanMode(mode, GOOGLE_OCEAN_COLOR);
       }
+      // Attach WorldRasterOverlay (260) and TerrainHillshade (275) unconditionally in fixed order
+      // (250 OceanSurface < 260 WorldRasterOverlay < 275 TerrainHillshade < 300 TerrainLight < 400 TerrainRegionHighlight).
+      if (mesh.material) attachWorldRasterOverlayPlugin(mesh.material);
+      if (mesh.material) attachTerrainHillshade(mesh.material);
       // A tile whose material comes unlit is shown under the sky's light on the ground, as 2D imagery is.
       if (mesh.material) options.lighting.followTerrainLight(mesh.material);
       // Its surface inside a shown aircraft region is tinted red.

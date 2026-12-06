@@ -1,8 +1,17 @@
 import { geodeticToEcef } from "../camera/cameraMath.js";
-import type { BoundaryLine, BuildingFootprint, RoadLine } from "./openMapTiles.js";
+import type { ContourLine } from "./contours.js";
+import type {
+  AerowayLine, BoundaryLine, BuildingFootprint, ParkArea, RoadLine, WaterPolygon, WaterwayLine,
+} from "./openMapTiles.js";
 import {
-  boundaryColor, boundaryVisible, boundaryWidthMeters, ROAD_KINDS, roadColor, roadVisible, strokeMeters,
-  type RoadKind,
+  aerowayColor, aerowayWidthMeters,
+  boundaryColor, boundaryVisible, boundaryWidthMeters,
+  contourColor, contourWidthMeters,
+  parkBoundaryColor, parkBoundaryVisible, parkBoundaryWidthMeters,
+  plssColor, plssWidthMeters,
+  ROAD_KINDS, roadColor, roadDashed, roadVisible, strokeMeters,
+  waterOutlineColor, waterwayColor, waterwayVisible, waterwayWidthMeters,
+  type RoadKind, type VectorStyleTheme,
 } from "./style.js";
 import { tilePointToLonLat, type Ecef, type TileCoord } from "./tileMath.js";
 import { triangulateFootprint } from "./triangulate.js";
@@ -26,7 +35,7 @@ interface Group {
 }
 
 function colorKey(color: readonly [number, number, number, number]): string {
-  return `${Math.round(color[0] * 255)},${Math.round(color[1] * 255)},${Math.round(color[2] * 255)}`;
+  return `${Math.round(color[0] * 255)},${Math.round(color[1] * 255)},${Math.round(color[2] * 255)},${Math.round(color[3] * 255)}`;
 }
 
 function finish(origin: Ecef, groups: ReadonlyMap<string, Group>): MeshData[] {
@@ -177,7 +186,47 @@ function addRibbon(group: Group, origin: Ecef, points: readonly Ecef[], halfWidt
   }
 }
 
-/** Classed road ribbons in local ECEF, widest highways first when a tile is over budget. */
+/**
+ * Split a clipped MVT polygon ring into open polyline runs, discarding artificial
+ * edges lying along the tile clip box (`<= 0` or `>= extent`) so outlines never
+ * draw tile grid artifacts across lakes or parks.
+ */
+function unclippedRingRuns(ring: Int16Array, extent: number): Int16Array[] {
+  const n = ring.length / 2;
+  if (n < 3) return [];
+  const margin = Math.max(2, Math.round(extent * 0.002));
+  const onClipEdge = (x0: number, y0: number, x1: number, y1: number): boolean => (
+    (x0 <= margin && x1 <= margin)
+    || (x0 >= extent - margin && x1 >= extent - margin)
+    || (y0 <= margin && y1 <= margin)
+    || (y0 >= extent - margin && y1 >= extent - margin)
+  );
+
+  const runs: Int16Array[] = [];
+  let current: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    const x0 = ring[i * 2];
+    const y0 = ring[i * 2 + 1];
+    const x1 = ring[j * 2];
+    const y1 = ring[j * 2 + 1];
+    if (x0 === x1 && y0 === y1) continue;
+    if (onClipEdge(x0, y0, x1, y1)) {
+      if (current.length >= 4) runs.push(Int16Array.from(current));
+      current = [];
+      continue;
+    }
+    if (current.length === 0) {
+      current.push(x0, y0, x1, y1);
+    } else {
+      current.push(x1, y1);
+    }
+  }
+  if (current.length >= 4) runs.push(Int16Array.from(current));
+  return runs;
+}
+
+/** Classed road, rail, track, and trail ribbons in local ECEF. */
 export function buildRoadMeshes(
   tile: TileCoord,
   roads: readonly RoadLine[],
@@ -186,20 +235,27 @@ export function buildRoadMeshes(
   metersPerPixelValue: number,
   heightAt: (latDeg: number, lonDeg: number) => number,
   roadLiftMeters = 0,
+  theme: VectorStyleTheme = "default",
+  kindFilter?: (kind: RoadKind) => boolean,
 ): MeshData[] {
   const origin = tileOrigin(tile);
   const groups = new Map<string, Group>();
   let estimate = 0;
-  for (const road of roads) for (const line of road.lines) estimate += line.length / 2;
+  for (const road of roads) {
+    if (kindFilter && !kindFilter(road.kind)) continue;
+    for (const line of road.lines) estimate += line.length / 2;
+  }
   const ordered = estimate > 4000
     ? roads.slice().sort((a, b) => ROAD_KINDS.indexOf(a.kind) - ROAD_KINDS.indexOf(b.kind))
     : roads;
   let vertices = 0;
   const center: Ecef[] = [];
   for (const road of ordered) {
+    if (kindFilter && !kindFilter(road.kind)) continue;
     if (!roadVisible(road.kind, zoom) || vertices >= VERTEX_BUDGET) continue;
-    const color = roadColor(road.kind, road.brunnel);
-    const key = colorKey(color);
+    const color = roadColor(road.kind, road.brunnel, theme);
+    const dashed = roadDashed(road.kind, theme);
+    const key = `${dashed ? 1 : 0}:${colorKey(color)}`;
     let group = groups.get(key);
     if (!group) {
       group = { color, positions: [], indices: [] };
@@ -220,7 +276,7 @@ export function buildRoadMeshes(
       if (road.brunnel !== "bridge") hugGround(center);
       raise(center, lift);
       if (center.length < 2 || vertices + center.length * 2 > VERTEX_BUDGET) continue;
-      addRibbon(group, origin, center, width * 0.5);
+      addRibbon(group, origin, center, width * 0.5, dashed);
       vertices += center.length * 2;
     }
   }
@@ -239,6 +295,7 @@ export function buildBoundaryMeshes(
   metersPerPixelValue: number,
   heightAt: (latDeg: number, lonDeg: number) => number,
   liftBaseMeters = 4,
+  theme: VectorStyleTheme = "default",
 ): MeshData[] {
   if (boundaries.length === 0) return [];
   const origin = tileOrigin(tile);
@@ -251,7 +308,7 @@ export function buildBoundaryMeshes(
   const altitudeLift = Math.max(liftBaseMeters, Math.min(2500, metersPerPixelValue * 1.4));
   for (const border of ordered) {
     if (border.maritime || !boundaryVisible(border.adminLevel, zoom) || vertices >= VERTEX_BUDGET) continue;
-    const color = boundaryColor(border.adminLevel, border.disputed);
+    const color = boundaryColor(border.adminLevel, border.disputed, theme);
     const key = `${border.adminLevel}:${border.disputed ? 1 : 0}:${colorKey(color)}`;
     let group = groups.get(key);
     if (!group) {
@@ -275,6 +332,275 @@ export function buildBoundaryMeshes(
       addRibbon(group, origin, center, width * 0.5, border.disputed);
       vertices += center.length * 2;
     }
+  }
+  return finish(origin, groups);
+}
+
+/** Hydrographic waterway ribbons (rivers, streams, canals, drains) in local ECEF. */
+export function buildWaterwayMeshes(
+  tile: TileCoord,
+  waterways: readonly WaterwayLine[],
+  extent: number,
+  zoom: number,
+  metersPerPixelValue: number,
+  heightAt: (latDeg: number, lonDeg: number) => number,
+  liftBaseMeters = 1.5,
+  theme: VectorStyleTheme = "default",
+): MeshData[] {
+  if (waterways.length === 0) return [];
+  const origin = tileOrigin(tile);
+  const groups = new Map<string, Group>();
+  let vertices = 0;
+  const center: Ecef[] = [];
+  const lift = Math.max(liftBaseMeters, Math.min(120, metersPerPixelValue * 0.45));
+  for (const waterway of waterways) {
+    if (!waterwayVisible(waterway.kind, zoom) || vertices >= VERTEX_BUDGET) continue;
+    const color = waterwayColor(waterway.kind, waterway.intermittent, theme);
+    const key = `${waterway.intermittent ? 1 : 0}:${colorKey(color)}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { color, positions: [], indices: [] };
+      groups.set(key, group);
+    }
+    const width = waterwayWidthMeters(waterway.kind, metersPerPixelValue);
+    for (const source of waterway.lines) {
+      const line = decimate(source, 64);
+      center.length = 0;
+      for (let i = 0; i < line.length; i += 2) {
+        const ll = tilePointToLonLat(tile, line[i], line[i + 1], extent);
+        const point = at(tile, extent, line[i], line[i + 1], heightAt(ll.latDeg, ll.lonDeg), { x: 0, y: 0, z: 0 });
+        const previous = center[center.length - 1];
+        if (previous && Math.hypot(point.x - previous.x, point.y - previous.y, point.z - previous.z) < 0.5) continue;
+        center.push(point);
+      }
+      raise(center, lift);
+      if (center.length < 2 || vertices + center.length * 2 > VERTEX_BUDGET) continue;
+      addRibbon(group, origin, center, width * 0.5, waterway.intermittent);
+      vertices += center.length * 2;
+    }
+  }
+  return finish(origin, groups);
+}
+
+/** Inland lake/pond/riverbank shoreline outlines (clipped tile edges excluded). */
+export function buildWaterOutlineMeshes(
+  tile: TileCoord,
+  waterPolygons: readonly WaterPolygon[],
+  extent: number,
+  zoom: number,
+  metersPerPixelValue: number,
+  heightAt: (latDeg: number, lonDeg: number) => number,
+  liftBaseMeters = 1.2,
+  theme: VectorStyleTheme = "default",
+): MeshData[] {
+  if (waterPolygons.length === 0 || zoom < 8) return [];
+  const origin = tileOrigin(tile);
+  const groups = new Map<string, Group>();
+  let vertices = 0;
+  const center: Ecef[] = [];
+  const width = Math.max(3, 1.2 * Math.max(metersPerPixelValue, 0));
+  const lift = Math.max(liftBaseMeters, Math.min(90, metersPerPixelValue * 0.35));
+  for (const water of waterPolygons) {
+    if (vertices >= VERTEX_BUDGET) break;
+    const color = waterOutlineColor(water.intermittent, theme);
+    const key = `${water.intermittent ? 1 : 0}:${colorKey(color)}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { color, positions: [], indices: [] };
+      groups.set(key, group);
+    }
+    for (const ring of water.rings) {
+      for (const run of unclippedRingRuns(ring, extent)) {
+        const line = decimate(run, 64);
+        center.length = 0;
+        for (let i = 0; i < line.length; i += 2) {
+          const ll = tilePointToLonLat(tile, line[i], line[i + 1], extent);
+          const point = at(tile, extent, line[i], line[i + 1], heightAt(ll.latDeg, ll.lonDeg), { x: 0, y: 0, z: 0 });
+          const previous = center[center.length - 1];
+          if (previous && Math.hypot(point.x - previous.x, point.y - previous.y, point.z - previous.z) < 0.8) continue;
+          center.push(point);
+        }
+        raise(center, lift);
+        if (center.length < 2 || vertices + center.length * 2 > VERTEX_BUDGET) continue;
+        addRibbon(group, origin, center, width * 0.5, water.intermittent);
+        vertices += center.length * 2;
+      }
+    }
+  }
+  return finish(origin, groups);
+}
+
+/** National park, protected area, and public-land perimeter outlines. */
+export function buildParkMeshes(
+  tile: TileCoord,
+  parks: readonly ParkArea[],
+  extent: number,
+  zoom: number,
+  metersPerPixelValue: number,
+  heightAt: (latDeg: number, lonDeg: number) => number,
+  liftBaseMeters = 2.4,
+  theme: VectorStyleTheme = "default",
+): MeshData[] {
+  if (parks.length === 0) return [];
+  const origin = tileOrigin(tile);
+  const groups = new Map<string, Group>();
+  let vertices = 0;
+  const center: Ecef[] = [];
+  const lift = Math.max(liftBaseMeters, Math.min(260, metersPerPixelValue * 0.7));
+  for (const park of parks) {
+    if (!parkBoundaryVisible(park.kind, zoom) || vertices >= VERTEX_BUDGET) continue;
+    const color = parkBoundaryColor(park.kind, theme);
+    const dashed = park.kind !== "national_park";
+    const key = `${park.kind}:${colorKey(color)}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { color, positions: [], indices: [] };
+      groups.set(key, group);
+    }
+    const width = parkBoundaryWidthMeters(park.kind, metersPerPixelValue);
+    for (const ring of park.rings) {
+      for (const run of unclippedRingRuns(ring, extent)) {
+        const line = decimate(run, 72);
+        center.length = 0;
+        for (let i = 0; i < line.length; i += 2) {
+          const ll = tilePointToLonLat(tile, line[i], line[i + 1], extent);
+          const point = at(tile, extent, line[i], line[i + 1], heightAt(ll.latDeg, ll.lonDeg), { x: 0, y: 0, z: 0 });
+          const previous = center[center.length - 1];
+          if (previous && Math.hypot(point.x - previous.x, point.y - previous.y, point.z - previous.z) < 1.2) continue;
+          center.push(point);
+        }
+        raise(center, lift);
+        if (center.length < 2 || vertices + center.length * 2 > VERTEX_BUDGET) continue;
+        addRibbon(group, origin, center, width * 0.5, dashed);
+        vertices += center.length * 2;
+      }
+    }
+  }
+  return finish(origin, groups);
+}
+
+/** Airport runway and taxiway ribbons. */
+export function buildAerowayMeshes(
+  tile: TileCoord,
+  aeroways: readonly AerowayLine[],
+  extent: number,
+  zoom: number,
+  metersPerPixelValue: number,
+  heightAt: (latDeg: number, lonDeg: number) => number,
+  liftBaseMeters = 1.8,
+): MeshData[] {
+  if (aeroways.length === 0 || zoom < 11) return [];
+  const origin = tileOrigin(tile);
+  const groups = new Map<string, Group>();
+  let vertices = 0;
+  const center: Ecef[] = [];
+  for (const aero of aeroways) {
+    if (vertices >= VERTEX_BUDGET) break;
+    const color = aerowayColor(aero.kind);
+    const key = `${aero.kind}:${colorKey(color)}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { color, positions: [], indices: [] };
+      groups.set(key, group);
+    }
+    const width = aerowayWidthMeters(aero.kind, metersPerPixelValue);
+    for (const source of aero.lines) {
+      const line = decimate(source, 48);
+      center.length = 0;
+      for (let i = 0; i < line.length; i += 2) {
+        const ll = tilePointToLonLat(tile, line[i], line[i + 1], extent);
+        const point = at(tile, extent, line[i], line[i + 1], heightAt(ll.latDeg, ll.lonDeg), { x: 0, y: 0, z: 0 });
+        const previous = center[center.length - 1];
+        if (previous && Math.hypot(point.x - previous.x, point.y - previous.y, point.z - previous.z) < 0.5) continue;
+        center.push(point);
+      }
+      raise(center, liftBaseMeters);
+      if (center.length < 2 || vertices + center.length * 2 > VERTEX_BUDGET) continue;
+      addRibbon(group, origin, center, width * 0.5, false);
+      vertices += center.length * 2;
+    }
+  }
+  return finish(origin, groups);
+}
+
+/** Iso-elevation contour ribbons draped directly onto the tile's terrain height field. */
+export function buildContourMeshes(
+  tile: TileCoord,
+  contours: readonly ContourLine[],
+  extent: number,
+  metersPerPixelValue: number,
+  heightAt: (latDeg: number, lonDeg: number) => number,
+  liftBaseMeters = 1.6,
+  theme: VectorStyleTheme = "default",
+): MeshData[] {
+  if (contours.length === 0) return [];
+  const origin = tileOrigin(tile);
+  const groups = new Map<string, Group>();
+  let vertices = 0;
+  const center: Ecef[] = [];
+  const lift = Math.max(liftBaseMeters, Math.min(80, metersPerPixelValue * 0.35));
+  for (const contour of contours) {
+    if (vertices >= VERTEX_BUDGET) break;
+    const color = contourColor(contour.index, theme);
+    const key = `${contour.index ? 1 : 0}:${colorKey(color)}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { color, positions: [], indices: [] };
+      groups.set(key, group);
+    }
+    const width = contourWidthMeters(contour.index, metersPerPixelValue);
+    const line = decimate(contour.points, 96);
+    center.length = 0;
+    for (let i = 0; i < line.length; i += 2) {
+      const ll = tilePointToLonLat(tile, line[i], line[i + 1], extent);
+      const point = at(tile, extent, line[i], line[i + 1], heightAt(ll.latDeg, ll.lonDeg), { x: 0, y: 0, z: 0 });
+      const previous = center[center.length - 1];
+      if (previous && Math.hypot(point.x - previous.x, point.y - previous.y, point.z - previous.z) < 0.6) continue;
+      center.push(point);
+    }
+    raise(center, lift + (contour.index ? 0.5 : 0));
+    if (center.length < 2 || vertices + center.length * 2 > VERTEX_BUDGET) continue;
+    addRibbon(group, origin, center, width * 0.5, false);
+    vertices += center.length * 2;
+  }
+  return finish(origin, groups);
+}
+
+/** BLM Public Land Survey System (PLSS) Township/Range cadastral lines in local ECEF. */
+export function buildPlssMeshes(
+  tile: TileCoord,
+  lines: readonly Int16Array[],
+  extent: number,
+  metersPerPixelValue: number,
+  heightAt: (latDeg: number, lonDeg: number) => number,
+  liftBaseMeters = 2.8,
+  theme: VectorStyleTheme = "default",
+): MeshData[] {
+  if (lines.length === 0) return [];
+  const origin = tileOrigin(tile);
+  const groups = new Map<string, Group>();
+  const color = plssColor(theme);
+  const group: Group = { color, positions: [], indices: [] };
+  groups.set(colorKey(color), group);
+  const width = plssWidthMeters(metersPerPixelValue);
+  const lift = Math.max(liftBaseMeters, Math.min(200, metersPerPixelValue * 0.65));
+  let vertices = 0;
+  const center: Ecef[] = [];
+  for (const source of lines) {
+    if (vertices >= VERTEX_BUDGET) break;
+    const line = decimate(source, 64);
+    center.length = 0;
+    for (let i = 0; i < line.length; i += 2) {
+      const ll = tilePointToLonLat(tile, line[i], line[i + 1], extent);
+      const point = at(tile, extent, line[i], line[i + 1], heightAt(ll.latDeg, ll.lonDeg), { x: 0, y: 0, z: 0 });
+      const previous = center[center.length - 1];
+      if (previous && Math.hypot(point.x - previous.x, point.y - previous.y, point.z - previous.z) < 1) continue;
+      center.push(point);
+    }
+    raise(center, lift);
+    if (center.length < 2 || vertices + center.length * 2 > VERTEX_BUDGET) continue;
+    addRibbon(group, origin, center, width * 0.5, false);
+    vertices += center.length * 2;
   }
   return finish(origin, groups);
 }

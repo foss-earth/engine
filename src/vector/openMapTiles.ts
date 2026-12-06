@@ -1,5 +1,8 @@
 import { decodeMvtLayers, type MvtFeature, type MvtPath } from "./mvt.js";
-import { placePriority, roadKind, roadNamePriority, type AdminLevel, type RoadKind } from "./style.js";
+import {
+  placePriority, roadKind, roadNamePriority, waterwayKind,
+  type AdminLevel, type AerowayKind, type ParkKind, type RoadKind, type WaterwayKind,
+} from "./style.js";
 
 export interface RoadLine {
   kind: RoadKind;
@@ -13,6 +16,27 @@ export interface BoundaryLine {
   adminLevel: AdminLevel;
   maritime: boolean;
   disputed: boolean;
+  lines: Int16Array[];
+}
+
+export interface WaterwayLine {
+  kind: WaterwayKind;
+  intermittent: boolean;
+  lines: Int16Array[];
+}
+
+export interface WaterPolygon {
+  intermittent: boolean;
+  rings: Int16Array[];
+}
+
+export interface ParkArea {
+  kind: ParkKind;
+  rings: Int16Array[];
+}
+
+export interface AerowayLine {
+  kind: AerowayKind;
   lines: Int16Array[];
 }
 
@@ -39,6 +63,10 @@ export interface OpenMapTile {
   extent: number;
   roads: RoadLine[];
   boundaries: BoundaryLine[];
+  waterways: WaterwayLine[];
+  waterPolygons: WaterPolygon[];
+  parks: ParkArea[];
+  aeroways: AerowayLine[];
   buildings: BuildingFootprint[];
   places: MapPoint[];
   pois: MapPoint[];
@@ -46,20 +74,43 @@ export interface OpenMapTile {
 }
 
 const WANTED = new Set([
+  // OpenMapTiles schema
   "transportation",
   "transportation_name",
   "boundary",
+  "waterway",
+  "water",
+  "park",
+  "aeroway",
   "building",
   "place",
   "poi",
   "aerodrome_label",
   "mountain_peak",
   "water_name",
+  // Shortbread 1.1 schema (e.g. VersaTiles)
+  "streets",
+  "street_labels",
+  "street_labels_points",
+  "boundaries",
+  "water_lines",
+  "water_lines_labels",
+  "water_polygons",
+  "water_polygons_labels",
+  "buildings",
+  "place_labels",
+  "pois",
+  "mountain_peaks",
+  "public_transport",
 ]);
 
 const MAX_FOOTPRINTS = 1800;
 const MAX_BOUNDARIES = 600;
-const MAX_PLACES = 64;
+const MAX_WATERWAYS = 500;
+const MAX_WATER_POLYGONS = 250;
+const MAX_PARKS = 120;
+const MAX_AEROWAYS = 160;
+const MAX_PLACES = 80;
 const MAX_POIS = 96;
 const MAX_ROAD_NAMES = 48;
 const MIN_RING_AREA = 6;
@@ -73,13 +124,29 @@ const DROP_POI = new Set([
 const UNNAMED_POI = new Set(["bus", "railway", "station", "subway", "halt", "hospital", "school", "fuel", "police", "fire_station", "entrance"]);
 
 export function emptyOpenMapTile(): OpenMapTile {
-  return { extent: 4096, roads: [], boundaries: [], buildings: [], places: [], pois: [], roadNames: [] };
+  return {
+    extent: 4096,
+    roads: [],
+    boundaries: [],
+    waterways: [],
+    waterPolygons: [],
+    parks: [],
+    aeroways: [],
+    buildings: [],
+    places: [],
+    pois: [],
+    roadNames: [],
+  };
 }
 
 export function openMapTileBytes(tile: OpenMapTile): number {
   let bytes = 64;
   for (const road of tile.roads) for (const line of road.lines) bytes += line.byteLength + 24;
   for (const border of tile.boundaries) for (const line of border.lines) bytes += line.byteLength + 24;
+  for (const waterway of tile.waterways) for (const line of waterway.lines) bytes += line.byteLength + 24;
+  for (const water of tile.waterPolygons) for (const ring of water.rings) bytes += ring.byteLength + 24;
+  for (const park of tile.parks) for (const ring of park.rings) bytes += ring.byteLength + 24;
+  for (const aero of tile.aeroways) for (const line of aero.lines) bytes += line.byteLength + 24;
   for (const building of tile.buildings) {
     bytes += building.outer.byteLength + 24;
     for (const hole of building.holes) bytes += hole.byteLength;
@@ -97,6 +164,10 @@ export function collectOpenMapTileTransferables(tile: OpenMapTile): ArrayBuffer[
   };
   for (const road of tile.roads) for (const line of road.lines) add(line);
   for (const border of tile.boundaries) for (const line of border.lines) add(line);
+  for (const waterway of tile.waterways) for (const line of waterway.lines) add(line);
+  for (const water of tile.waterPolygons) for (const ring of water.rings) add(ring);
+  for (const park of tile.parks) for (const ring of park.rings) add(ring);
+  for (const aero of tile.aeroways) for (const line of aero.lines) add(line);
   for (const building of tile.buildings) {
     add(building.outer);
     for (const hole of building.holes) add(hole);
@@ -109,7 +180,7 @@ function text(value: string | number | boolean | undefined): string {
 }
 
 function featureName(feature: MvtFeature, fallback = ""): string {
-  const name = text(feature.properties["name:latin"]) || text(feature.properties["name:en"]) || text(feature.properties.name) || fallback;
+  const name = text(feature.properties["name:latin"]) || text(feature.properties["name:en"]) || text(feature.properties.name_en) || text(feature.properties.name) || fallback;
   return name.length > 80 ? name.slice(0, 80) : name;
 }
 
@@ -137,6 +208,8 @@ function layerOf(feature: MvtFeature): number {
 function brunnelOf(feature: MvtFeature): "" | "bridge" | "tunnel" {
   const value = feature.properties.brunnel;
   if (value === "bridge" || value === "tunnel") return value;
+  if (flagProp(feature.properties.bridge)) return "bridge";
+  if (flagProp(feature.properties.tunnel)) return "tunnel";
   return "";
 }
 
@@ -153,6 +226,23 @@ function adminLevelOf(feature: MvtFeature): AdminLevel | null {
   if (level === 2) return 2;
   if (level === 4) return 4;
   if (level === 6) return 6;
+  return null;
+}
+
+function parkKindOf(feature: MvtFeature, hasName: boolean): ParkKind | null {
+  const cls = text(feature.properties.class);
+  if (cls === "national_park") return "national_park";
+  if (cls === "protected_area" || cls === "nature_reserve" || cls === "state_park" || cls === "park") {
+    return "protected_area";
+  }
+  if (cls === "forest" || cls === "wood" || cls === "aboriginal_lands") return "forest";
+  return hasName ? "protected_area" : null;
+}
+
+function aerowayKindOf(feature: MvtFeature): AerowayKind | null {
+  const cls = text(feature.properties.class);
+  if (cls === "runway") return "runway";
+  if (cls === "taxiway") return "taxiway";
   return null;
 }
 
@@ -200,8 +290,8 @@ function asRing(path: MvtPath): Int16Array | null {
 
 function footprintsOf(feature: MvtFeature, footprints: BuildingFootprint[]): void {
   if (flagProp(feature.properties.hide_3d)) return;
-  const minHeight = Math.max(0, numberProp(feature.properties.render_min_height, 0));
-  let height = numberProp(feature.properties.render_height, minHeight + 8);
+  const minHeight = Math.max(0, numberProp(feature.properties.render_min_height ?? feature.properties.min_height, 0));
+  let height = numberProp(feature.properties.render_height ?? feature.properties.height, minHeight + 8);
   if (height < minHeight + 2) height = minHeight + 2;
   if (height > 700) height = 700;
   for (const path of feature.paths) {
@@ -237,17 +327,23 @@ function midpoint(feature: MvtFeature): { x: number; y: number } | null {
   return { x: best[index], y: best[index + 1] };
 }
 
+function poiKindOf(feature: MvtFeature): string {
+  const p = feature.properties;
+  return text(p.class) || text(p.amenity) || text(p.tourism) || text(p.shop) || text(p.leisure) || text(p.highway) || "";
+}
+
 function keepPoi(feature: MvtFeature): boolean {
   if (flagProp(feature.properties.indoor)) return false;
-  const kind = text(feature.properties.class);
+  const kind = poiKindOf(feature);
   if (DROP_POI.has(kind)) return false;
   const name = featureName(feature);
   return name.length > 0 || UNNAMED_POI.has(kind);
 }
 
 /**
- * Decode OpenMapTiles overlay layers: roads, country/state/county boundaries,
- * buildings, places, landmarks (aerodromes, peaks, water), POIs, and road names.
+ * Decode OpenMapTiles overlay layers: roads/rail/tracks, country/state/county
+ * boundaries, hydrography (waterways + inland water shorelines), protected parks,
+ * aeroways, buildings, places, landmarks (aerodromes, peaks, water), POIs, and road names.
  * Per-tile candidate lists are deterministically ranked and capped here so
  * runtime placement stays strictly output-sensitive.
  */
@@ -258,10 +354,12 @@ export function decodeOpenMapTile(buf: Uint8Array): OpenMapTile {
   const footprints: BuildingFootprint[] = [];
   for (const layer of layers) {
     if (layer.extent > tile.extent) tile.extent = layer.extent;
-    if (layer.name === "transportation") {
+    if (layer.name === "transportation" || layer.name === "streets") {
       for (const feature of layer.features) {
         if (feature.type === 3) continue;
-        const kind = roadKind(text(feature.properties.class), text(feature.properties.subclass));
+        const cls = text(feature.properties.class) || text(feature.properties.kind);
+        const sub = text(feature.properties.subclass) || text(feature.properties.kind);
+        const kind = roadKind(cls, sub);
         if (!kind) continue;
         const lines = feature.paths.filter(path => path.xy.length >= 4).map(path => path.xy);
         if (lines.length === 0) continue;
@@ -269,11 +367,11 @@ export function decodeOpenMapTile(buf: Uint8Array): OpenMapTile {
           kind,
           brunnel: brunnelOf(feature),
           layer: layerOf(feature),
-          narrow: flagProp(feature.properties.ramp),
+          narrow: flagProp(feature.properties.ramp) || flagProp(feature.properties.link),
           lines,
         });
       }
-    } else if (layer.name === "boundary") {
+    } else if (layer.name === "boundary" || layer.name === "boundaries") {
       for (const feature of layer.features) {
         if (feature.type === 1) continue;
         const adminLevel = adminLevelOf(feature);
@@ -289,13 +387,102 @@ export function decodeOpenMapTile(buf: Uint8Array): OpenMapTile {
           lines,
         });
       }
-    } else if (layer.name === "building") {
+    } else if (layer.name === "waterway" || layer.name === "water_lines") {
+      for (const feature of layer.features) {
+        if (feature.type === 1) continue;
+        const kind = waterwayKind(text(feature.properties.class) || text(feature.properties.kind));
+        if (!kind) continue;
+        const lines = feature.paths.filter(path => path.xy.length >= 4).map(path => path.xy);
+        if (lines.length === 0) continue;
+        tile.waterways.push({
+          kind,
+          intermittent: flagProp(feature.properties.intermittent),
+          lines,
+        });
+        const name = featureName(feature);
+        const at = name ? midpoint(feature) : null;
+        if (name && at) {
+          tile.places.push({
+            group: "place",
+            kind: "waterway",
+            subclass: kind,
+            name,
+            rank: kind === "river" ? 3 : kind === "canal" ? 6 : 9,
+            x: at.x,
+            y: at.y,
+            featureId: stableFeatureId(feature),
+          });
+        }
+      }
+    } else if (layer.name === "water" || layer.name === "water_polygons") {
+      for (const feature of layer.features) {
+        if (feature.type !== 3) continue;
+        const cls = text(feature.properties.class) || text(feature.properties.kind);
+        if (cls === "ocean" || cls === "sea") continue;
+        const rings: Int16Array[] = [];
+        for (const path of feature.paths) {
+          const ring = asRing(path);
+          if (!ring || ringArea(ring) < MIN_RING_AREA * 4) continue;
+          rings.push(ring);
+        }
+        if (rings.length === 0) continue;
+        tile.waterPolygons.push({
+          intermittent: flagProp(feature.properties.intermittent),
+          rings,
+        });
+      }
+    } else if (layer.name === "park") {
+      for (const feature of layer.features) {
+        const name = featureName(feature);
+        const kind = parkKindOf(feature, name.length > 0);
+        if (!kind) continue;
+        const rings: Int16Array[] = [];
+        let largestRing: Int16Array | null = null;
+        let largestArea = 0;
+        for (const path of feature.paths) {
+          const ring = asRing(path);
+          if (!ring) continue;
+          const area = ringArea(ring);
+          if (area < MIN_RING_AREA * 6) continue;
+          rings.push(ring);
+          if (area > largestArea) {
+            largestArea = area;
+            largestRing = ring;
+          }
+        }
+        if (rings.length > 0) {
+          tile.parks.push({ kind, rings });
+        }
+        if (name && largestRing) {
+          const center = centroid(largestRing);
+          tile.places.push({
+            group: "place",
+            kind: "park",
+            subclass: kind,
+            name,
+            rank: kind === "national_park" ? 2 : kind === "protected_area" ? 5 : 8,
+            x: center.x,
+            y: center.y,
+            featureId: stableFeatureId(feature),
+          });
+        }
+      }
+    } else if (layer.name === "aeroway") {
+      for (const feature of layer.features) {
+        if (feature.type === 1) continue;
+        const kind = aerowayKindOf(feature);
+        if (!kind) continue;
+        const lines = feature.paths.filter(path => path.xy.length >= 4).map(path => path.xy);
+        if (lines.length === 0) continue;
+        tile.aeroways.push({ kind, lines });
+      }
+    } else if (layer.name === "building" || layer.name === "buildings") {
       for (const feature of layer.features) footprintsOf(feature, footprints);
-    } else if (layer.name === "place") {
+    } else if (layer.name === "place" || layer.name === "place_labels") {
       for (const feature of layer.features) {
         const at = pointOf(feature);
         const name = featureName(feature);
-        const kind = text(feature.properties.class);
+        const kind = text(feature.properties.class) || text(feature.properties.kind);
         if (!at || !name || !kind) continue;
         const capital = numberProp(feature.properties.capital, 0);
         const baseRank = rankOf(feature);
@@ -311,14 +498,15 @@ export function decodeOpenMapTile(buf: Uint8Array): OpenMapTile {
           featureId: stableFeatureId(feature),
         });
       }
-    } else if (layer.name === "aerodrome_label") {
+    } else if (layer.name === "aerodrome_label" || layer.name === "public_transport") {
       for (const feature of layer.features) {
+        if (layer.name === "public_transport" && !feature.properties.iata && feature.properties.kind !== "aerodrome") continue;
         const at = pointOf(feature);
         const code = text(feature.properties.iata) || text(feature.properties.icao);
         const baseName = featureName(feature, code);
         if (!at || !baseName) continue;
         const name = code && !baseName.includes(code) ? `${baseName} (${code})` : baseName;
-        const kind = text(feature.properties.class);
+        const kind = text(feature.properties.class) || text(feature.properties.kind);
         const rank = kind === "international" ? 1 : kind === "public" ? 4 : 8;
         tile.places.push({
           group: "place",
@@ -331,7 +519,7 @@ export function decodeOpenMapTile(buf: Uint8Array): OpenMapTile {
           featureId: stableFeatureId(feature),
         });
       }
-    } else if (layer.name === "mountain_peak") {
+    } else if (layer.name === "mountain_peak" || layer.name === "mountain_peaks") {
       for (const feature of layer.features) {
         const at = pointOf(feature);
         const name = featureName(feature);
@@ -347,12 +535,12 @@ export function decodeOpenMapTile(buf: Uint8Array): OpenMapTile {
           featureId: stableFeatureId(feature),
         });
       }
-    } else if (layer.name === "water_name") {
+    } else if (layer.name === "water_name" || layer.name === "water_polygons_labels" || layer.name === "water_lines_labels") {
       for (const feature of layer.features) {
         const at = pointOf(feature) ?? midpoint(feature);
         const name = featureName(feature);
         if (!at || !name) continue;
-        const cls = text(feature.properties.class);
+        const cls = text(feature.properties.class) || text(feature.properties.kind);
         const kind = cls === "ocean" ? "ocean" : cls === "sea" ? "sea" : "water";
         tile.places.push({
           group: "place",
@@ -365,12 +553,12 @@ export function decodeOpenMapTile(buf: Uint8Array): OpenMapTile {
           featureId: stableFeatureId(feature),
         });
       }
-    } else if (layer.name === "poi") {
+    } else if (layer.name === "poi" || layer.name === "pois") {
       for (const feature of layer.features) {
         if (!keepPoi(feature)) continue;
         const at = pointOf(feature);
         if (!at) continue;
-        const kind = text(feature.properties.class) || "default";
+        const kind = poiKindOf(feature) || "default";
         tile.pois.push({
           group: "poi",
           kind,
@@ -382,11 +570,13 @@ export function decodeOpenMapTile(buf: Uint8Array): OpenMapTile {
           featureId: stableFeatureId(feature),
         });
       }
-    } else if (layer.name === "transportation_name") {
+    } else if (layer.name === "transportation_name" || layer.name === "street_labels" || layer.name === "street_labels_points") {
       for (const feature of layer.features) {
-        const kind = roadKind(text(feature.properties.class), text(feature.properties.subclass));
+        const cls = text(feature.properties.class) || text(feature.properties.kind);
+        const sub = text(feature.properties.subclass) || text(feature.properties.kind);
+        const kind = roadKind(cls, sub);
         const name = featureName(feature, text(feature.properties.ref));
-        const at = midpoint(feature);
+        const at = pointOf(feature) ?? midpoint(feature);
         if (!kind || !name || !at) continue;
         tile.roadNames.push({
           group: "road",
@@ -409,6 +599,18 @@ export function decodeOpenMapTile(buf: Uint8Array): OpenMapTile {
   if (tile.boundaries.length > MAX_BOUNDARIES) {
     tile.boundaries.sort((a, b) => a.adminLevel - b.adminLevel);
     tile.boundaries.length = MAX_BOUNDARIES;
+  }
+  if (tile.waterways.length > MAX_WATERWAYS) {
+    tile.waterways.length = MAX_WATERWAYS;
+  }
+  if (tile.waterPolygons.length > MAX_WATER_POLYGONS) {
+    tile.waterPolygons.length = MAX_WATER_POLYGONS;
+  }
+  if (tile.parks.length > MAX_PARKS) {
+    tile.parks.length = MAX_PARKS;
+  }
+  if (tile.aeroways.length > MAX_AEROWAYS) {
+    tile.aeroways.length = MAX_AEROWAYS;
   }
   if (tile.places.length > MAX_PLACES) {
     tile.places.sort((a, b) => placePriority(b.kind, b.rank) - placePriority(a.kind, a.rank) || a.name.localeCompare(b.name));

@@ -7,7 +7,7 @@ import { createMapDetailController } from "../fixtures/composition/mapPanelHost.
 
 afterEach(() => document.body.replaceChildren());
 
-const TOPO = RASTER_BASE_MAP_SOURCES.find(source => source.id === "usgs-imagery-topo")!;
+const TOPO = RASTER_BASE_MAP_SOURCES.find(source => source.id === "usgs-topo")!;
 
 function mount(extra: Partial<MapSourceHudOptions> = {}) {
   const slot = document.createElement("span");
@@ -37,11 +37,11 @@ describe("the map source HUD", () => {
     const status = (lastError: string | null): MapSourceHudStatus => ({ mode: "raster-basemap", rasterBaseMap: TOPO, lastError });
 
     hud.update(status(null));
-    expect(label.textContent).toBe("USGS Imagery Topo");
+    expect(label.textContent).toBe("USGS Topo");
     expect(warning.hidden).toBe(true);
 
     hud.update(status("Some tiles failed to load."));
-    expect(label.textContent).toBe("USGS Imagery Topo");
+    expect(label.textContent).toBe("USGS Topo");
     expect(warning.hidden).toBe(false);
     expect(warning.textContent).toBe("⚠️");
     // Outside the label, whose overflow is the part an ellipsis replaces.
@@ -49,12 +49,12 @@ describe("the map source HUD", () => {
     expect(label.nextElementSibling).toBe(warning);
     // The sign is not read out; the button's name says it in words.
     expect(warning.getAttribute("aria-hidden")).toBe("true");
-    expect(provider.getAttribute("aria-label")).toBe("Basemap: USGS Imagery Topo warning. Show or hide the Basemap tab");
+    expect(provider.getAttribute("aria-label")).toBe("Basemap: USGS Topo warning. Show or hide the Basemap tab");
 
     hud.update(status(null));
     expect(warning.hidden).toBe(true);
-    expect(provider.getAttribute("aria-label")).toBe("Basemap: USGS Imagery Topo. Show or hide the Basemap tab");
-    expect(provider.title).toBe("USGS Imagery Topo. Click to show or hide the Basemap tab.");
+    expect(provider.getAttribute("aria-label")).toBe("Basemap: USGS Topo. Show or hide the Basemap tab");
+    expect(provider.title).toBe("USGS Topo. Click to show or hide the Basemap tab.");
     hud.destroy();
   });
 

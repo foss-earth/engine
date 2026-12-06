@@ -14,7 +14,16 @@ export interface TerrainSource {
   label: string;
   provider: string;
   urlTemplate: string;
+  minZoom?: number;
   maxZoom: number;
+  version?: string;
+  tileJsonUrl?: string;
+  bounds?: {
+    west: number;
+    south: number;
+    east: number;
+    north: number;
+  };
   attribution: string;
 }
 export const MAPTERHORN: TerrainSource = {

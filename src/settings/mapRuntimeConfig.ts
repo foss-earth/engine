@@ -1,4 +1,5 @@
 import {
+  currentRasterBaseMapId,
   DEFAULT_RASTER_BASE_MAP_ID,
   isKnownRasterBaseMapId,
   resolveRasterBaseMapSource,
@@ -67,8 +68,8 @@ export function getMapSourcePreferenceFromSearchParams(searchParams: Pick<URLSea
   const value = (searchParams.get("mapSource") ?? searchParams.get("tiles") ?? "").trim().toLowerCase();
   if (value === "google" || value === "google-3d-tiles") return "google";
   if (value === "fallback" || value === "fallback-globe") return DEFAULT_RASTER_BASE_MAP_ID;
-  if (isKnownRasterBaseMapId(value)) return value;
-  return null;
+  const current = currentRasterBaseMapId(value);
+  return isKnownRasterBaseMapId(current) ? current : null;
 }
 
 /**

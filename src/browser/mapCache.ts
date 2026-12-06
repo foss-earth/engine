@@ -39,8 +39,26 @@ function providerForUrl(url: string): string | null {
     if (hostname === "s3.amazonaws.com" && pathname.startsWith("/elevation-tiles-prod/")) return "AWS Terrarium elevation";
     if (hostname === "basemap.nationalmap.gov") return "USGS imagery / maps";
     if (hostname === "tile.openstreetmap.org") return "OpenStreetMap";
+    if (hostname === "tile.openstreetmap.de" || hostname.endsWith(".tile.openstreetmap.fr") || hostname.endsWith(".tile-cyclosm.openstreetmap.fr")) return "OpenStreetMap community";
+    if (hostname === "tile.openmaps.fr") return "OpenMaps.fr";
     if (hostname === "basemaps.cartocdn.com") return "CARTO";
     if (hostname === "tile.opentopomap.org") return "OpenTopoMap";
+    if (hostname === "tiles.maps.eox.at") return "EOX Maps";
+    if (hostname === "tiles.openfreemap.org") return "OpenFreeMap";
+    if (hostname === "tiles.versatiles.org") return "VersaTiles";
+    if (hostname === "tiles.openstreetmap.us") return "OpenStreetMap US";
+    if (hostname === "wmts.geo.admin.ch") return "swisstopo";
+    if (hostname === "mapsneu.wien.gv.at") return "basemap.at";
+    if (hostname === "service.pdok.nl") return "PDOK Netherlands";
+    if (hostname === "cache.kartverket.no") return "Kartverket Norway";
+    if (hostname === "cyberjapandata.gsi.go.jp") return "GSI Japan";
+    if (hostname === "services.ga.gov.au") return "Geoscience Australia";
+    if (hostname === "tiles.arcgis.com") return "FAA Aeronautical Charts";
+    if (hostname === "tile.waymarkedtrails.org") return "Waymarked Trails";
+    if (hostname === "tiles.openrailwaymap.org") return "OpenRailwayMap";
+    if (hostname === "tiles.openseamap.org") return "OpenSeaMap";
+    if (hostname === "tiles.opensnowmap.org") return "OpenSnowMap";
+    if (hostname === "mesonet.agron.iastate.edu") return "NOAA NEXRAD Radar";
     if (hostname === "gibs.earthdata.nasa.gov") return "NASA GIBS night lights";
   } catch { /* Unsupported URLs use ordinary fetch. */ }
   return null;

@@ -27,9 +27,9 @@ function migrateMapDetail(raw: string): Record<string, ParameterValue> | null {
       values["map.detail.google.default"] = fallback.policy;
     }
   }
-  // The default basemap's policy if it was saved, otherwise the first 2D one.
+  // The policy of the default basemap when these were saved (USGS Imagery Topo), or of today's, otherwise the first 2D one.
   const rasterKeys = Object.keys(parsed.policies).filter(key => key.startsWith("raster:"));
-  const rasterKey = rasterKeys.includes(`raster:${DEFAULT_RASTER_BASE_MAP_ID}`) ? `raster:${DEFAULT_RASTER_BASE_MAP_ID}` : rasterKeys[0];
+  const rasterKey = ["raster:usgs-imagery-topo", `raster:${DEFAULT_RASTER_BASE_MAP_ID}`].find(key => rasterKeys.includes(key)) ?? rasterKeys[0];
   const raster = rasterKey ? parsed.policies[rasterKey] : null;
   if (isObject(raster) && finite(raster.coarseOffset) && finite(raster.fineOffset)) {
     values["map.detail.imagery.range"] = { min: raster.coarseOffset, max: raster.fineOffset };

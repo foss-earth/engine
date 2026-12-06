@@ -1,4 +1,4 @@
-import { DEFAULT_RASTER_BASE_MAP_ID, RASTER_BASE_MAP_SOURCES } from "../../map/rasterBaseMaps.js";
+import { DEFAULT_RASTER_BASE_MAP_ID, RASTER_BASE_MAP_SOURCES, RETIRED_RASTER_BASE_MAP_IDS } from "../../map/rasterBaseMaps.js";
 import { TERRAIN_SOURCES } from "../../terrain/terrainGrid.js";
 import {
   GOOGLE_DETAIL_STEP,
@@ -10,6 +10,8 @@ import type { ParameterSpec } from "@g-ai/3d-ui/settings";
 
 /** Tab id for the globe's Basemap tab (rendered in the UI as `"Basemap"`). */
 export const BASEMAP_TAB = "basemap";
+/** Tab id for the Ocean tab (rendered in the UI as `"Ocean"`). */
+export const OCEAN_TAB = "ocean";
 /** Tab id for the 2D/sphere overview Map tab (rendered in the UI as `"Map"`). */
 export const MAP_TAB = "map";
 
@@ -31,6 +33,71 @@ export const DEFAULT_OCEAN_WATER_CLARITY_METERS = 40;
 /** Bounds for `map.ocean.waterClarityMeters`. */
 export const OCEAN_WATER_CLARITY_BOUNDS = { min: 0, max: 200 } as const;
 
+export const OCEAN_PARAMETERS: readonly ParameterSpec[] = [
+  {
+    id: "map.ocean",
+    label: "Ocean surface",
+    description: "Render open-ocean areas beyond the vector coastline as a sea-level surface instead of downloading and subdividing ocean map tiles. Flat mode keeps the ocean flat at 0 m ASL and blends coastal imagery into ocean colour by depth without underwater haze or Fresnel shading to save GPU resources.",
+    unit: "none",
+    kind: "choice",
+    choices: [
+      { id: "surface", label: "Sea-level surface" },
+      { id: "flat", label: "Flat (low power)" },
+      { id: "off", label: "Map tiles" },
+    ],
+    default: "surface",
+    defaultReason: "Skips ocean map tile downloads and keeps ocean meshes flat at sea level along the vector coastline.",
+    home: { tab: OCEAN_TAB, section: "surface", level: "main" },
+    appliesLive: true,
+    source: "src/babylon/createRasterTilesRuntime.ts",
+  },
+  {
+    id: "map.ocean.coastBufferMeters",
+    label: "Coastline buffer",
+    description: "Extra distance past the vector coastline where map tiles are still fetched and blended before switching to the sea-level ocean surface.",
+    unit: "m",
+    kind: "number",
+    bounds: () => OCEAN_COAST_BUFFER_BOUNDS,
+    step: 1_000,
+    scale: "linear",
+    default: DEFAULT_OCEAN_COAST_BUFFER_METERS,
+    defaultReason: "10 km preserves coastal shallows and smooth shoreline transitions while skipping open-ocean tile downloads.",
+    home: { tab: OCEAN_TAB, section: "surface", level: "main" },
+    appliesLive: true,
+    source: "src/terrain/coastline/coastlineStore.ts",
+  },
+  {
+    id: "map.ocean.minFetchDepthMeters",
+    label: "Ocean fetch depth",
+    description: "Maximum seabed depth below sea level where coastal ocean map tiles are still fetched when bathymetry is available; deeper water is skipped because water haze hides the seabed.",
+    unit: "m",
+    kind: "number",
+    bounds: () => OCEAN_MIN_FETCH_DEPTH_BOUNDS,
+    step: 10,
+    scale: "linear",
+    default: DEFAULT_OCEAN_MIN_FETCH_DEPTH_METERS,
+    defaultReason: "By 100 m depth, Beer–Lambert water absorption makes the seabed opaque so deeper ocean tiles can be skipped without a visible seam.",
+    home: { tab: OCEAN_TAB, section: "surface", level: "main" },
+    appliesLive: true,
+    source: "src/terrain/coastline/coastlineStore.ts",
+  },
+  {
+    id: "map.ocean.waterClarityMeters",
+    label: "Water clarity",
+    description: "Optical attenuation length for Beer–Lambert underwater haze along coastlines and shallow shelves. 0 m disables water haze for a crisp shoreline cut.",
+    unit: "m",
+    kind: "number",
+    bounds: () => OCEAN_WATER_CLARITY_BOUNDS,
+    step: 5,
+    scale: "linear",
+    default: DEFAULT_OCEAN_WATER_CLARITY_METERS,
+    defaultReason: "40 m matches clear oceanic water: turquoise shallow shelves fade smoothly into opaque deep ocean before 100 m depth.",
+    home: { tab: OCEAN_TAB, section: "surface", level: "main" },
+    appliesLive: true,
+    source: "src/babylon/imagery/oceanSurfacePlugin.ts",
+  },
+];
+
 export const MAP_SOURCE_PARAMETERS: readonly ParameterSpec[] = [
   {
     id: "map.source.basemap",
@@ -43,7 +110,9 @@ export const MAP_SOURCE_PARAMETERS: readonly ParameterSpec[] = [
       ...RASTER_BASE_MAP_SOURCES.map(source => ({ id: source.id, label: source.label })),
     ],
     default: DEFAULT_RASTER_BASE_MAP_ID,
-    defaultReason: "USGS imagery with labels needs no key; an app with a Google key makes Google 3D Tiles the default.",
+    defaultReason: "USGS imagery needs no key; an app with a Google key makes Google 3D Tiles the default.",
+    // A basemap its provider retired opens as its replacement.
+    legacyValues: Object.entries(RETIRED_RASTER_BASE_MAP_IDS).map(([value, replacement]) => ({ value, replacement })),
     home: { tab: BASEMAP_TAB, section: "source", level: "main" },
     appliesLive: true,
     source: "src/settings/mapRuntimeConfig.ts",
@@ -61,68 +130,7 @@ export const MAP_SOURCE_PARAMETERS: readonly ParameterSpec[] = [
     appliesLive: true,
     source: "src/terrain/terrainTiles.ts",
   },
-  {
-    id: "map.ocean",
-    label: "Ocean surface",
-    description: "Render open-ocean areas beyond the vector coastline as a sea-level surface instead of downloading and subdividing ocean map tiles. Flat mode keeps the ocean flat at 0 m ASL and blends coastal imagery into ocean colour by depth without underwater haze or Fresnel shading to save GPU resources.",
-    unit: "none",
-    kind: "choice",
-    choices: [
-      { id: "surface", label: "Sea-level surface" },
-      { id: "flat", label: "Flat (low power)" },
-      { id: "off", label: "Map tiles" },
-    ],
-    default: "surface",
-    defaultReason: "Skips ocean map tile downloads and keeps ocean meshes flat at sea level along the vector coastline.",
-    home: { tab: BASEMAP_TAB, section: "source", level: "main" },
-    appliesLive: true,
-    source: "src/babylon/createRasterTilesRuntime.ts",
-  },
-  {
-    id: "map.ocean.coastBufferMeters",
-    label: "Coastline buffer",
-    description: "Extra distance past the vector coastline where map tiles are still fetched and blended before switching to the sea-level ocean surface.",
-    unit: "m",
-    kind: "number",
-    bounds: () => OCEAN_COAST_BUFFER_BOUNDS,
-    step: 1_000,
-    scale: "linear",
-    default: DEFAULT_OCEAN_COAST_BUFFER_METERS,
-    defaultReason: "10 km preserves coastal shallows and smooth shoreline transitions while skipping open-ocean tile downloads.",
-    home: { tab: BASEMAP_TAB, section: "source", level: "main" },
-    appliesLive: true,
-    source: "src/terrain/coastline/coastlineStore.ts",
-  },
-  {
-    id: "map.ocean.minFetchDepthMeters",
-    label: "Ocean fetch depth",
-    description: "Maximum seabed depth below sea level where coastal ocean map tiles are still fetched when bathymetry is available; deeper water is skipped because water haze hides the seabed.",
-    unit: "m",
-    kind: "number",
-    bounds: () => OCEAN_MIN_FETCH_DEPTH_BOUNDS,
-    step: 10,
-    scale: "linear",
-    default: DEFAULT_OCEAN_MIN_FETCH_DEPTH_METERS,
-    defaultReason: "By 100 m depth, Beer–Lambert water absorption makes the seabed opaque so deeper ocean tiles can be skipped without a visible seam.",
-    home: { tab: BASEMAP_TAB, section: "source", level: "main" },
-    appliesLive: true,
-    source: "src/terrain/coastline/coastlineStore.ts",
-  },
-  {
-    id: "map.ocean.waterClarityMeters",
-    label: "Water clarity",
-    description: "Optical attenuation length for Beer–Lambert underwater haze along coastlines and shallow shelves. 0 m disables water haze for a crisp shoreline cut.",
-    unit: "m",
-    kind: "number",
-    bounds: () => OCEAN_WATER_CLARITY_BOUNDS,
-    step: 5,
-    scale: "linear",
-    default: DEFAULT_OCEAN_WATER_CLARITY_METERS,
-    defaultReason: "40 m matches clear oceanic water: turquoise shallow shelves fade smoothly into opaque deep ocean before 100 m depth.",
-    home: { tab: BASEMAP_TAB, section: "source", level: "main" },
-    appliesLive: true,
-    source: "src/babylon/imagery/oceanSurfacePlugin.ts",
-  },
+  ...OCEAN_PARAMETERS,
   {
     id: "map.source.googleKey",
     label: "Google Maps API key",

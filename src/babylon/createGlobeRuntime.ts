@@ -18,12 +18,31 @@ import { NativeMapStartupError } from "./nativeMapSettlement.js";
 import { createRasterTilesRuntime, type RasterDetailFeedback } from "./createRasterTilesRuntime.js";
 import { createCoastlineRuntime, type CoastlineRuntime } from "./imagery/coastlineTexture.js";
 import { createVectorOverlay, type VectorOverlay } from "./vector/vectorOverlay.js";
-import { readVectorFlags, VECTOR_SETTING_IDS } from "../vector/flags.js";
+import { readVectorFlags, VECTOR_PROVIDER_ID, VECTOR_SETTING_IDS } from "../vector/flags.js";
 import { setOceanCoastlineState } from "./imagery/oceanSurfacePlugin.js";
+import { setTerrainHillshadeEnabled, TERRAIN_HILLSHADE_ID } from "./imagery/terrainHillshadePlugin.js";
+import {
+  createWorldRasterOverlayRuntime,
+  setWorldRasterOverlayState,
+  type WorldRasterOverlayRuntime,
+} from "./imagery/worldRasterOverlayPlugin.js";
+import {
+  RASTER_OVERLAY_SETTING_IDS,
+  RASTER_OVERLAY_SOURCES,
+  type RasterOverlaySource,
+} from "../map/rasterOverlays.js";
 import { finishOwnedCleanup } from "./ownedCleanup.js";
 import type { ImageryConstraint, ImageryConstraintCause } from "../terrain/imagery/imageryConstraints.js";
 import { DEFAULT_RASTER_IMAGERY } from "../settings/mapRuntimeConfig.js";
 import { isKnownRasterBaseMapId, resolveRasterBaseMapSource, withSourceKey, type RasterBaseMapSource } from "../map/rasterBaseMaps.js";
+import {
+  createSourceRetirementMonitor,
+  descriptorForRasterBaseMap,
+  descriptorForTerrainSource,
+  descriptorForVectorProvider,
+  type RetiredMapSource,
+} from "../map/sourceRetirement.js";
+import { resolveVectorProvider } from "../vector/tilejson.js";
 import type { AutoDetailDecision } from "../terrain/autoDetail.js";
 import { ecefToGeodetic, geodeticToEcef, normalizeHeadingDeg, DEG_TO_RAD, RAD_TO_DEG } from "../camera/cameraMath.js";
 import type { MapClickPicker } from "../input/mapClick.js";
@@ -87,6 +106,8 @@ export interface BabylonRuntimeStatus {
   displayedRasterBaseMap?: RasterBaseMapSource | null;
   terrainSource: TerrainSource | null;
   lastError: string | null;
+  /** Set when the active basemap, elevation, or vector source is confirmed retired/removed via its sentinel. */
+  retiredSource?: RetiredMapSource | null;
 }
 
 export interface BabylonTileMetrics {
@@ -244,6 +265,8 @@ export interface GlobeRuntime {
   setMapSource(source: "google" | RasterBaseMapSource): void;
   /** Switch the elevation stream used by raster basemaps. */
   setTerrainSource(source: TerrainSource): void;
+  /** Switch the vector overlay provider (e.g. openfreemap -> versatiles). */
+  setVectorProvider?(providerId: string): void;
   /**
    * Called when automatic adjustment moves 2D basemap detail (`map.auto.*`),
    * with the frame time that caused it, for a host's log. Returns a function
@@ -588,6 +611,27 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     setOceanCoastlineState(scene, null);
     coastlineRuntime.dispose();
   });
+  const activeRasterOverlays = (): RasterOverlaySource[] => RASTER_OVERLAY_SOURCES.filter(
+    source => settings.has(source.settingId) && settings.get(source.settingId) === true,
+  );
+  const hillshadeEnabled = (): boolean => settings.has(TERRAIN_HILLSHADE_ID) && settings.get(TERRAIN_HILLSHADE_ID) === true;
+  setTerrainHillshadeEnabled(scene, hillshadeEnabled());
+  const worldRasterOverlayRuntime: WorldRasterOverlayRuntime = createWorldRasterOverlayRuntime(scene, {
+    nowMs: clock.nowMs,
+    onChange: () => {
+      if (disposed) return;
+      if (status.mode === "google-tiles" && activeRasterOverlays().length > 0) {
+        setWorldRasterOverlayState(scene, worldRasterOverlayRuntime.getShaderState(worldMatrix()));
+      } else {
+        setWorldRasterOverlayState(scene, null);
+      }
+      scheduler.requestRender();
+    },
+  });
+  authority.own(() => {
+    setWorldRasterOverlayState(scene, null);
+    worldRasterOverlayRuntime.dispose();
+  });
   let tilesRuntime: ReturnType<typeof createGoogleTilesRuntime> | null = null;
   // Counts map selections, so that Google mode waiting for the host's 3D Tiles code yields to a later one.
   let mapSelection = 0;
@@ -785,6 +829,72 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
   const coastlineEyeEcef = Vector3.Zero();
   const syncCoastlinePaused = (): void => {
     coastlineRuntime.setPaused(requestedRenderPause || mapsSuspended || !oceanEnabled());
+    worldRasterOverlayRuntime.setPaused(requestedRenderPause || mapsSuspended || status.mode !== "google-tiles");
+  };
+  const syncWorldOverlayShaderOnly = (): void => {
+    if (disposed) return;
+    if (status.mode !== "google-tiles" || activeRasterOverlays().length === 0) {
+      setWorldRasterOverlayState(scene, null);
+      return;
+    }
+    setWorldRasterOverlayState(scene, worldRasterOverlayRuntime.getShaderState(worldMatrix()));
+  };
+  const syncWorldOverlayViewAndShader = (): void => {
+    if (disposed) return;
+    const overlays = status.mode === "google-tiles" ? activeRasterOverlays() : [];
+    if (overlays.length === 0) {
+      worldRasterOverlayRuntime.setPaused(true);
+      worldRasterOverlayRuntime.updateView(0, 0, 1e6, overlays);
+      setWorldRasterOverlayState(scene, null);
+      return;
+    }
+    worldRasterOverlayRuntime.setPaused(requestedRenderPause || mapsSuspended);
+    const world = worldMatrix();
+    const camera = scene.activeCamera;
+    let focusLat = NaN;
+    let focusLon = NaN;
+    let spanDist = NaN;
+    if (camera?.globalPosition) {
+      if (world) {
+        world.invertToRef(coastlineInvWorld);
+        Vector3.TransformCoordinatesToRef(camera.globalPosition, coastlineInvWorld, coastlineEyeEcef);
+      } else {
+        coastlineEyeEcef.copyFrom(camera.globalPosition);
+      }
+      if (
+        Number.isFinite(coastlineEyeEcef.x)
+        && Number.isFinite(coastlineEyeEcef.y)
+        && Number.isFinite(coastlineEyeEcef.z)
+        && coastlineEyeEcef.lengthSquared() > 1e6
+      ) {
+        const eyeGeo = ecefToGeodetic(coastlineEyeEcef.x, coastlineEyeEcef.y, coastlineEyeEcef.z);
+        const altMeters = Math.max(100, eyeGeo.altMeters);
+        focusLat = eyeGeo.latRad * RAD_TO_DEG;
+        focusLon = eyeGeo.lonRad * RAD_TO_DEG;
+        spanDist = altMeters;
+        const target = orbitTarget();
+        if (target && Number.isFinite(target.x) && Number.isFinite(target.y) && Number.isFinite(target.z) && target.x * target.x + target.y * target.y + target.z * target.z > 1e6) {
+          const dist = Math.hypot(target.x - coastlineEyeEcef.x, target.y - coastlineEyeEcef.y, target.z - coastlineEyeEcef.z);
+          if (dist > 50 && dist <= Math.max(100_000, altMeters * 6)) {
+            const targetGeo = ecefToGeodetic(target.x, target.y, target.z);
+            focusLat = targetGeo.latRad * RAD_TO_DEG;
+            focusLon = targetGeo.lonRad * RAD_TO_DEG;
+            spanDist = Math.max(altMeters, dist * 0.75);
+          }
+        }
+      }
+    } else {
+      const view = simViewState ?? cameraController?.getViewState() ?? null;
+      if (view && Number.isFinite(view.latDeg) && Number.isFinite(view.lonDeg)) {
+        focusLat = view.latDeg;
+        focusLon = view.lonDeg;
+        spanDist = Math.max(100, view.zoomMeters);
+      }
+    }
+    if (Number.isFinite(focusLat) && Number.isFinite(focusLon) && Number.isFinite(spanDist)) {
+      worldRasterOverlayRuntime.updateView(focusLat, focusLon, spanDist, overlays);
+    }
+    setWorldRasterOverlayState(scene, worldRasterOverlayRuntime.getShaderState(world));
   };
   const syncCoastlineShaderOnly = (): void => {
     if (disposed) return;
@@ -965,6 +1075,7 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     rasterBaseMap: activeRasterBaseMap,
     terrainSource: activeTerrainSource,
     lastError: null,
+    retiredSource: null,
   };
   /** Both maps' updates, once per host frame: in its work pass or in its drawn frame's preparation. */
   let pumpedAt = Number.NEGATIVE_INFINITY;
@@ -987,7 +1098,7 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
   let vectorOverlay: VectorOverlay | null = null;
   const vectorGeo = { latRad: 0, lonRad: 0, altMeters: 0 };
   const drawState = (): string => `${mapGeneration}:${fallbackExperience?.globeMesh.isEnabled() === true}:${surfaceRevision() ?? "-"}`
-    + `:${rasterTilesRuntime?.getDrawRevision() ?? "-"}:${tilesRuntime?.getRevision() ?? "-"}:${coastlineRuntime.getRevision()}:${vectorOverlay?.revision() ?? "-"}`;
+    + `:${rasterTilesRuntime?.getDrawRevision() ?? "-"}:${tilesRuntime?.getRevision() ?? "-"}:${coastlineRuntime.getRevision()}:${worldRasterOverlayRuntime.getRevision()}:${vectorOverlay?.revision() ?? "-"}`;
   const prepareWork = (workNow: number, frame?: { readonly presenting: boolean }): void => {
     if (disposed || inFrame || (mapWorkHolds === 0 && !mapWorkRequested)) return;
     // A held load keeps the host's work passes coming while nothing is drawn.
@@ -1007,6 +1118,7 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
       updateTerrainPreparationCamera();
       profiler.add("map/camera", started);
       syncCoastlineViewAndShader();
+      syncWorldOverlayViewAndShader();
       pumpMaps(workNow);
       adoptRasterCoverage();
       refreshCurrentSurface();
@@ -1038,6 +1150,7 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     updateTerrainPreparationCamera();
     profiler.add("map/camera", started);
     syncCoastlineViewAndShader();
+    syncWorldOverlayViewAndShader();
     // This host frame's work pass updated the maps already when it asked for this frame.
     if (pumpedAt !== frameNow) pumpMaps(frameNow);
     else adoptGoogleCoverage();
@@ -1059,7 +1172,10 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     options.framePreparation?.prepare({ nowMs: frameNow, deltaSeconds, scene });
     if (disposed) return;
     // Refresh coastline shader ECEF transform after any simulation floating-origin update.
-    if (worldRoot) syncCoastlineShaderOnly();
+    if (worldRoot) {
+      syncCoastlineShaderOnly();
+      syncWorldOverlayShaderOnly();
+    }
     // After the host has placed its camera and the world: the sky is seen from there.
     started = profiler.clock();
     sky.update();
@@ -1125,6 +1241,28 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     options.onStatusChange?.({ ...status });
     for (const listener of [...statusListeners]) listener({ ...status });
   };
+  let activeVectorProvider = resolveVectorProvider(settings.has(VECTOR_PROVIDER_ID) ? String(settings.get(VECTOR_PROVIDER_ID) ?? "") : undefined);
+  const sourceRetirement = createSourceRetirementMonitor({
+    fetch: options.mapPorts.fetchSentinel,
+    nowMs: () => clock.nowMs(),
+    onChange: retired => {
+      status.retiredSource = retired;
+      if (retired) {
+        recordMapDebugEvent("map-source-retired", {
+          kind: retired.kind,
+          sourceId: retired.sourceId,
+          host: retired.host,
+          status: retired.observedStatus,
+          reason: retired.observedReason,
+        });
+        options.log.warn("[runtime] Map source appears retired", retired);
+      }
+      emitStatus();
+    },
+  });
+  authority.own(() => sourceRetirement.dispose());
+  sourceRetirement.setActiveSource("elevation", descriptorForTerrainSource(activeTerrainSource));
+  sourceRetirement.setActiveSource("vector", descriptorForVectorProvider(activeVectorProvider));
   const knownRasterBaseMaps = new Map<string, RasterBaseMapSource>();
   /** The 2D map's latest tile failure while it is the status's error: it ends once nothing the view needs is failed or loading. */
   let rasterTileError: string | null = null;
@@ -1581,6 +1719,7 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
       googleLight = null;
     }
 
+    sourceRetirement.setActiveSource("basemap", null);
     status.mode = "fallback";
     status.lastError = reason;
     status.message = "Fallback mode active due to Google tiles load failure.";
@@ -1626,6 +1765,7 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
       enableFallbackMode(reason ?? "No raster basemap was configured.");
       return;
     }
+    sourceRetirement.setActiveSource("basemap", descriptorForRasterBaseMap(keyedSource(rasterBaseMap)));
 
     if (recreate || !rasterTilesRuntime) {
       if (rasterTilesRuntime) recordMapDebugEvent("raster-runtime-dispose");
@@ -1675,6 +1815,7 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
           recordMapDebugEvent("raster-load-end", { visibleTiles, activeTiles });
           status.message = `${activeRasterBaseMap?.label ?? "Raster"} active (visible: ${visibleTiles}, active: ${activeTiles}).`;
           if (visibleTiles > 0) {
+            sourceRetirement.recordTileSuccess("basemap");
             adoptRasterCoverage();
           }
           endStreaming();
@@ -1685,7 +1826,15 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
           recordMapDebugEvent("raster-load-error", { error: error.message, url });
           status.lastError = rasterTileError = `${error.message} (${url})`;
           status.message = `${activeRasterBaseMap?.label ?? "Raster"} reported tile load errors.`;
+          if (url.startsWith("terrain:")) {
+            void sourceRetirement.recordTileError("elevation", { error, url });
+          } else {
+            void sourceRetirement.recordTileError("basemap", { error, url });
+          }
           emitStatus();
+        },
+        onTerrainHttpError: ({ status: httpStatus, url, tile }) => {
+          void sourceRetirement.recordTileError("elevation", { status: httpStatus, url, tile });
         },
       }));
     } else if (rasterTilesRuntime.source.id !== rasterBaseMap.id || rasterTilesRuntime.source.version !== rasterBaseMap.version
@@ -1730,6 +1879,7 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
       });
       return;
     }
+    sourceRetirement.setActiveSource("basemap", null);
     recordMapDebugEvent("google-mode-select");
     releaseStartupHold();
     endStreaming();
@@ -1957,9 +2107,12 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     navigation.end("device-lost");
     setOceanCoastlineState(scene, null);
     coastlineRuntime.resetGpuResources();
+    setWorldRasterOverlayState(scene, null);
+    worldRasterOverlayRuntime.resetGpuResources();
   }));
   authority.own(options.lifecycle.onDeviceRestored(() => {
     syncCoastlineViewAndShader();
+    syncWorldOverlayViewAndShader();
     scheduler.requestRender();
   }));
   emitStatus();
@@ -2001,6 +2154,7 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     const nextSource = resolveTerrainSource(source);
     if (activeTerrainSource.id === nextSource.id) return;
     activeTerrainSource = nextSource;
+    sourceRetirement.setActiveSource("elevation", descriptorForTerrainSource(nextSource));
     status.terrainSource = nextSource;
     if (status.mode === "raster-basemap") {
       rasterTilesRuntime?.setTerrainSource(nextSource);
@@ -2416,19 +2570,42 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
         : 1;
       return true;
     },
-    getFlags: (out) => { readVectorFlags(settings, status.mode === "google-tiles", out); },
+    getFlags: (out) => {
+      readVectorFlags(settings, status.mode === "google-tiles", out);
+    },
     isSuspended: () => mapsSuspended || requestedRenderPause,
     getCamera: () => geospatialCamera,
     getWorldMatrix: worldMatrix,
     nowMs: () => clock.nowMs(),
     after: (callback, delayMs) => clock.after(callback, delayMs),
+    providerId: activeVectorProvider.id,
     decodeTile: options.mapPorts.vector?.decodeTile,
+    onLoadError: info => {
+      if (info.kind === "tilejson") void sourceRetirement.recordTileJsonError("vector", info);
+      else void sourceRetirement.recordTileError("vector", info);
+    },
   });
   authority.own(() => { vectorOverlay?.dispose(); vectorOverlay = null; });
   authority.own(options.lifecycle.onDeviceLost(() => { vectorOverlay?.invalidate(); }));
   authority.own(options.lifecycle.onDeviceRestored(() => { vectorOverlay?.invalidate(); scheduler.requestRender(); }));
   authority.own(settings.subscribe(changed => {
+    if (changed.has(VECTOR_PROVIDER_ID)) {
+      const next = resolveVectorProvider(String(settings.get(VECTOR_PROVIDER_ID) ?? ""));
+      if (next.id !== activeVectorProvider.id) {
+        activeVectorProvider = next;
+        sourceRetirement.setActiveSource("vector", descriptorForVectorProvider(next));
+        vectorOverlay?.setProvider?.(next.id);
+      }
+    }
     if (VECTOR_SETTING_IDS.some(id => changed.has(id))) scheduler.requestRender();
+    if (changed.has(TERRAIN_HILLSHADE_ID)) {
+      setTerrainHillshadeEnabled(scene, hillshadeEnabled());
+      scheduler.requestRender();
+    }
+    if (RASTER_OVERLAY_SETTING_IDS.some(id => changed.has(id))) {
+      syncWorldOverlayViewAndShader();
+      scheduler.requestRender();
+    }
   }));
 
   function prepareTerrain(request: TerrainPreparationOptions): Promise<TerrainPreparationResult> {
@@ -2760,6 +2937,14 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     },
     setMapSource: applyMapSource,
     setTerrainSource: applyTerrainSource,
+    setVectorProvider(providerId: string): void {
+      if (disposed) return;
+      const next = resolveVectorProvider(providerId);
+      activeVectorProvider = next;
+      sourceRetirement.setActiveSource("vector", descriptorForVectorProvider(next));
+      vectorOverlay?.setProvider?.(next.id);
+      scheduler.requestRender();
+    },
     onDetailAdjusted(listener): () => void {
       if (disposed) return () => undefined;
       detailAdjustedListeners.add(listener);

@@ -165,7 +165,7 @@ describe("Phase A: coastline buffer, SDF range, and orbital tiers", () => {
     expect(DEFAULT_OCEAN_MIN_FETCH_DEPTH_METERS).toBe(100);
     expect(DEFAULT_OCEAN_WATER_CLARITY_METERS).toBe(40);
     for (const p of MAP_SOURCE_PARAMETERS.filter(s => s.id.startsWith("map.ocean"))) {
-      expect(p.home?.tab).toBe("basemap");
+      expect(p.home?.tab).toBe("ocean");
     }
   });
 

@@ -138,6 +138,8 @@ export interface ScreenLabelDrawItem {
   text: string;
   fontPx: number;
   colorCss: string;
+  /** Render italic glyphs (USGS cartographic convention for hydrography, landforms, contours). */
+  italic?: boolean;
   /** Center X in viewport-local CSS pixels (`0..viewportWidthCss`). */
   xCss: number;
   /** Center Y in viewport-local CSS pixels (`0..viewportHeightCss`). */
@@ -167,7 +169,7 @@ export interface LabelMetrics {
 }
 
 export interface ScreenSymbolRenderer {
-  measureLabel(text: string, fontPx: number): LabelMetrics;
+  measureLabel(text: string, fontPx: number, italic?: boolean): LabelMetrics;
   updateFrame(
     viewportWidthCss: number,
     viewportHeightCss: number,
@@ -210,10 +212,11 @@ function buildQuadIndices(maxQuads: number): Uint32Array {
   return out;
 }
 
-function labelFontString(fontPx: number): string {
+function labelFontString(fontPx: number, italic = false): string {
   const rounded = Math.max(9, Math.round(fontPx));
   const weight = rounded >= 15 ? 700 : 600;
-  return `${weight} ${rounded}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans", sans-serif`;
+  const style = italic ? "italic " : "";
+  return `${style}${weight} ${rounded}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans", sans-serif`;
 }
 
 /**
@@ -281,16 +284,16 @@ export function createScreenSymbolRenderer(scene: Scene, getCamera: () => Camera
     return canvasAvailable;
   }
 
-  function measureLabel(text: string, fontPx: number): LabelMetrics {
+  function measureLabel(text: string, fontPx: number, italic = false): LabelMetrics {
     const rounded = Math.max(9, Math.round(fontPx));
-    const key = `${rounded}\0${text}`;
+    const key = `${rounded}\0${italic ? "i" : "n"}\0${text}`;
     const cached = measureCache.get(key);
     if (cached) return cached;
     let widthCss = Math.max(16, text.length * rounded * 0.58 + 10);
     if (hasCanvas2d() && measureCtx) {
-      measureCtx.font = labelFontString(rounded);
+      measureCtx.font = labelFontString(rounded, italic);
       const measured = measureCtx.measureText(text).width;
-      if (Number.isFinite(measured) && measured > 0) widthCss = Math.ceil(measured) + 10;
+      if (Number.isFinite(measured) && measured > 0) widthCss = Math.ceil(measured) + (italic ? 12 : 10);
     }
     const heightCss = Math.ceil(rounded * 1.35) + 6;
     const metrics = { widthCss: Math.min(340, widthCss), heightCss };
@@ -400,14 +403,19 @@ export function createScreenSymbolRenderer(scene: Scene, getCamera: () => Camera
     return { x: 0, y: shelf.y };
   }
 
-  function rasterizeLabel(text: string, fontPx: number, colorCss: string): { entry: AtlasEntry | null; uploaded: boolean } {
+  function rasterizeLabel(
+    text: string,
+    fontPx: number,
+    colorCss: string,
+    italic = false,
+  ): { entry: AtlasEntry | null; uploaded: boolean } {
     const rounded = Math.max(9, Math.round(fontPx));
-    const key = `${rounded}\0${colorCss}\0${text}`;
+    const key = `${rounded}\0${italic ? "i" : "n"}\0${colorCss}\0${text}`;
     const existing = atlasEntries.get(key);
     if (existing) return { entry: existing, uploaded: false };
     if (!atlasTexture) return { entry: null, uploaded: false };
 
-    const metrics = measureLabel(text, rounded);
+    const metrics = measureLabel(text, rounded, italic);
     const widthPx = Math.min(ATLAS_SIZE - PAD_PX * 2, Math.max(16, Math.ceil(metrics.widthCss * currentDpr)));
     const heightPx = Math.min(128, Math.max(16, Math.ceil(metrics.heightCss * currentDpr)));
     const slot = allocateShelf(widthPx, heightPx);
@@ -418,7 +426,8 @@ export function createScreenSymbolRenderer(scene: Scene, getCamera: () => Camera
     ctx.clearRect(slot.x, slot.y, widthPx, heightPx);
     const scaledPx = rounded * currentDpr;
     const weight = rounded >= 15 ? 700 : 600;
-    ctx.font = `${weight} ${scaledPx}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans", sans-serif`;
+    const style = italic ? "italic " : "";
+    ctx.font = `${style}${weight} ${scaledPx}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans", sans-serif`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.lineJoin = "round";
@@ -480,7 +489,7 @@ export function createScreenSymbolRenderer(scene: Scene, getCamera: () => Camera
     let overflowed = false;
     for (let i = 0; i < entries.length; i++) {
       const item = labels[i];
-      const res = rasterizeLabel(item.text, item.fontPx, item.colorCss);
+      const res = rasterizeLabel(item.text, item.fontPx, item.colorCss, Boolean(item.italic));
       if (!res.entry) {
         overflowed = true;
         break;
@@ -493,7 +502,7 @@ export function createScreenSymbolRenderer(scene: Scene, getCamera: () => Camera
       atlasDirty = true;
       for (let i = 0; i < entries.length; i++) {
         const item = labels[i];
-        entries[i] = rasterizeLabel(item.text, item.fontPx, item.colorCss).entry;
+        entries[i] = rasterizeLabel(item.text, item.fontPx, item.colorCss, Boolean(item.italic)).entry;
       }
     }
     if (atlasDirty && atlasTexture) {
