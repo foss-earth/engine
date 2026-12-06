@@ -1,5 +1,5 @@
 import type { MapCacheSnapshot } from "../browser/mapCache.js";
-import type { createHelpTooltip, createIconButton } from "@foss-earth/ui/browser";
+import type { createHelpTooltip, createIconButton } from "@g-ai/3d-ui/browser";
 import { mapCacheRowLimit } from "./mapCachePresentation.js";
 export interface MapCacheSectionPorts { document: Document; inspect(): Promise<MapCacheSnapshot>; clear(): Promise<void>;
   refreshIntervalMs(): number; nowMs(): number; rowLimit(): number;

@@ -15,20 +15,34 @@ See [compass-height-model.md](compass-height-model.md).
 `horizonCompassPlacements` in `src/visualization/horizonPlacement.ts` puts N, E, S and W just above
 the earth's limb, as seen from the camera.
 
-The horizon is the tangent to a sphere of the WGS84 equatorial radius (6,378,137 m) around the
-origin. Geographic north and east at the camera are projected onto the plane perpendicular to the
-geocentric up. At a pole that north collapses onto up, so the letters use a stable tangent instead
-of a true north. Each letter's baseline sits `HORIZON_COMPASS_LIFT` (1.4°) above that tangent, and
-the letter is `HORIZON_COMPASS_ANGULAR_SIZE` (2.6°) tall, so its world size grows with distance and
-it keeps the same size on screen.
+By default the horizon is the tangent to the WGS84 ellipsoid (`WGS84_A` equatorial, `WGS84_B`
+polar), solved by scaling `z` by `WGS84_A / WGS84_B` onto the equatorial sphere and mapping the
+tangent back; when a caller supplies `radiusMeters`, both axes use that sphere radius. Geographic
+north and east at the camera are projected onto the plane perpendicular to the geocentric up. Each
+horizon letter's baseline sits `HORIZON_COMPASS_LIFT` (1.4°) above that tangent, and the letter is
+`HORIZON_COMPASS_ANGULAR_SIZE` (2.6°) tall, so its world size grows with distance and it keeps the
+same size on screen.
 
-A camera inside the sphere, which happens if the eye is clipped into the ground, gets the same
+When a geographic pole is above the geometric horizon (the camera lies on the pole's side of its
+tangent plane `z = ±WGS84_B`, or `±radiusMeters` for a sphere), N or S locks onto that pole instead
+of continuing past it onto the far limb. Using the WGS84 polar radius (`WGS84_B`) for both the
+ellipsoid horizon and the pole prevents a 21.4 km polar offset, keeps low-altitude polar views
+outside the surface, and makes the horizon tangent meet the pole continuously at `z = ±WGS84_B`.
+As the pole rises from the limb to 12° viewing elevation, the limb lift eases to zero so the letter
+settles smoothly onto the pole ray. Once settling, the billboard is pulled slightly toward the
+camera along that ray (enough to clear the tangent plane against arbitrary billboard roll, with a
+5% depth bias once locked) while scaling `sizeMeters` with distance, so its apparent bearing and
+angular size stay unchanged without clipping into the surface or polar ice, and `maxDistanceMeters`
+still applies cleanly. E, W and the opposite pole stay on the horizon; directly over a pole they
+use a stable tangent frame.
+
+A camera inside the ellipsoid, which happens if the eye is clipped into the ground, gets the same
 letters on a short ring in the local sky rather than a tangent that does not exist.
 
 The letters are billboards in the same rendering group as the terrain, so the earth hides the ones
 behind it and a mountain can cover one. They are not a screen overlay: looking straight down from
 street level leaves the horizon outside the view, and the letters leave with it. They show when the
-limb is in frame, including a view of the whole earth.
+limb or a visible pole is in frame, including a view of the whole earth.
 
 N is red (`#ef4444`). E, S and W are white. Each texture is stroked and then filled. A stroke drawn
 after the fill covered the letter, and on the limb they read as faint gray. The dark stroke is the

@@ -3,6 +3,7 @@ import { NullEngine, Scene, Vector3, type Mesh } from "@babylonjs/core";
 import { createCanvasTextureDevicePorts } from "@foss-earth/renderer/babylon";
 import { makeCircularMarkerAtlas, createPointSpriteManager, createPointSprite, disposeSpriteManagers, hasPickablePointAt, pickPointMetadata } from "../src/sprites/index.js";
 import { createOrbitCompass } from "../src/visualization/orbitCompass.js";
+import { WGS84_B } from "../src/camera/cameraMath.js";
 import { canvasRealm } from "../fixtures/composition/canvasRealm.js";
 
 describe("supplied canvas and scene visualization",()=>{
@@ -34,6 +35,24 @@ describe("supplied canvas and scene visualization",()=>{
       expect(requestRender).toHaveBeenCalledTimes(horizonRenders);
       compass.destroy();compass.destroy();expect(scene.getMeshByName("orbit-compass-label-N")).toBeNull();atlas.dispose();
     } finally {scene.dispose();engine.dispose();}
+  });
+  it("locks the N or S billboard onto the visible pole in horizon mode", () => {
+    const engine = new NullEngine(), scene = new Scene(engine), requestRender = vi.fn();
+    const device = createCanvasTextureDevicePorts({ scene, createCanvas: canvasRealm, transfer: (_bytes, _label, submit) => submit() });
+    const compass = createOrbitCompass(scene, { device, requestRender });
+    try {
+      const north = scene.getMeshByName("orbit-compass-label-N")!;
+      const south = scene.getMeshByName("orbit-compass-label-S")!;
+      compass.update(null, 0, { x: 0, y: 0, z: WGS84_B + 500_000 });
+      expect(Math.hypot(north.position.x, north.position.y)).toBeCloseTo(0, 6);
+      expect(north.position.z).toBeGreaterThan(WGS84_B);
+      expect(Math.hypot(south.position.x, south.position.y)).toBeGreaterThan(100_000);
+
+      compass.update(null, 0, { x: 0, y: 0, z: -(WGS84_B + 500_000) });
+      expect(Math.hypot(south.position.x, south.position.y)).toBeCloseTo(0, 6);
+      expect(south.position.z).toBeLessThan(-WGS84_B);
+      expect(Math.hypot(north.position.x, north.position.y)).toBeGreaterThan(100_000);
+    } finally { compass.destroy(); scene.dispose(); engine.dispose(); }
   });
   it("draws a compass move within a metre in the frame being drawn, asking for another frame only past a metre",()=>{
     const engine=new NullEngine(),scene=new Scene(engine),requestRender=vi.fn();

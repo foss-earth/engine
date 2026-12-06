@@ -3,7 +3,7 @@
  * Clicking the map adds a corner while Add corner is pressed; a drag still
  * moves the camera. Typing a latitude and longitude adds one too.
  */
-import type { createHelpTooltip, createIconButton } from "@foss-earth/ui/browser";
+import type { createHelpTooltip, createIconButton } from "@g-ai/3d-ui/browser";
 import type { GlobeNavigationAnchors } from "../input/navigationAnchors.js";
 import { EARTH_AREA_MAX_HEIGHT_METERS, earthAreaHeight, earthAreaPoint, earthAreaStatusMessage, formatEarthAreaPoint } from "./earthArea.js";
 import type { EarthAreaStore } from "./earthAreaStore.js";

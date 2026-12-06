@@ -1,4 +1,4 @@
-import type { SettingsRegistry } from "@foss-earth/ui/settings";
+import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
 import { normalizeSensitivitySettings, type HudInputMode, type InputSensitivitySettings } from "../input/inputSettings.js";
 
 const MOVEMENTS = ["pan", "orbit", "zoom"] as const;

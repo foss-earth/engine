@@ -384,7 +384,7 @@ export interface ImageryDistributionDraft {
  * share its estimated screen area in proportion to their Mercator area.
  * Missing bound coverage makes the estimate unavailable.
  */
-export function measureLoadedImagery(regions: readonly LoadedImageryRegion[], bindings: readonly LoadedImageryBinding[], normalTargetPx = 1): number | null {
+export function measureLoadedImagery(regions: readonly LoadedImageryRegion[], bindings: readonly LoadedImageryBinding[], normalTargetPx = 1, isExcluded?: (tile: TileId) => boolean): number | null {
   const patches = new Map(bindings.map(binding => [tileKey(binding.tile), binding]));
   const ancestors = new Set<string>();
   for (const binding of bindings) addAncestors(ancestors, binding.tile.z, binding.tile.x, binding.tile.y);
@@ -392,6 +392,7 @@ export function measureLoadedImagery(regions: readonly LoadedImageryRegion[], bi
   let missing = false;
   for (const region of regions) {
     if (!(region.screenArea > 0)) continue;
+    if (isExcluded?.(region.tile)) continue;
     // A region crossing the near plane can have unbounded projected size.
     // Its bound imagery is real but beyond the coarse end of the rail.
     if (!(region.footprintPx > 0)) { missing = true; continue; }
@@ -428,6 +429,7 @@ export function measureLoadedImagery(regions: readonly LoadedImageryRegion[], bi
       const key = tileKey(tile);
       const patch = patches.get(key);
       if (patch) { sample(patch, tile); return; }
+      if (isExcluded?.(tile)) return;
       if (!ancestors.has(key)) { missing = true; return; }
       for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) descend({ z: tile.z + 1, x: tile.x * 2 + dx, y: tile.y * 2 + dy });
     };
@@ -503,6 +505,7 @@ export function measureLoadedImageryDistribution(
   regions: readonly LoadedImageryRegion[],
   bindings: readonly LoadedImageryBinding[],
   normalTargetPx = 1,
+  isExcluded?: (tile: TileId) => boolean,
 ): ImageryDistributionDraft {
   const unavailable = (reason: string): ImageryDistributionDraft => ({ status: "unavailable", reason, samples: [], tileCount: 0, unknownCount: 0, incomplete: false });
   const patches = new Map(bindings.map(binding => [tileKey(binding.tile), binding]));
@@ -547,6 +550,7 @@ export function measureLoadedImageryDistribution(
   };
   for (const region of regions) {
     if (!(region.screenArea > 0)) continue;
+    if (isExcluded?.(region.tile)) continue;
     // Every cell sampled for this region uses the same projected footprint.
     const footprint = region.footprintPx;
     usableFootprint = footprint === Infinity || (Number.isFinite(footprint) && footprint > 0);
@@ -563,6 +567,7 @@ export function measureLoadedImageryDistribution(
       const key = tileKey(tile);
       const patch = patches.get(key);
       if (patch) { sample(patch, tile, region); return; }
+      if (isExcluded?.(tile)) return;
       if (!ancestors.has(key)) { incomplete = true; return; }
       for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) descend({ z: tile.z + 1, x: tile.x * 2 + dx, y: tile.y * 2 + dy });
     };

@@ -4,7 +4,7 @@ import type { ImageSessionBroker } from "@foss-earth/images";
 import { createCanvasRgbaSurface, type ImageTransferLimits } from "@foss-earth/images/browser";
 import { checkUntilSettled, type ReadinessPolicy, type ReadinessTimers } from "@foss-earth/renderer";
 import { whenMeshesReady, type RendererSelection, type createNativeImageResources } from "@foss-earth/renderer/babylon";
-import type { SettingsRegistry } from "@foss-earth/ui/settings";
+import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
 import { createTerrainTileLoader, type TerrainLoaderLimits } from "../terrain/terrainLoader.js";
 import { createTerrainImageDecodeLimits, loadGlobeAnchorRotationPreference, saveGlobeAnchorRotationPreference } from "../settings/index.js";
 import { createBoundedMapTextureLoader } from "../babylon/imagery/boundedMapTextureLoader.js";
@@ -21,12 +21,14 @@ import { createTerrainDecodeWorkers } from "./terrainDecodeWorkers.js";
 import type { TerrainDecodeWorkerPort } from "./terrainDecodeWorkerProtocol.js";
 import type { TerrainMeshWorkerPort } from "./terrainMeshWorkerProtocol.js";
 import type { HeightBatchWorkerPort } from "./terrainHeightBatchProtocol.js";
+import { createVectorDecodeWorkers } from "./vectorDecodeWorkers.js";
+import type { VectorDecodeWorkerPort } from "./vectorDecodeWorkerProtocol.js";
 import { createBoundedAtlasImageryLoader, type BoundedAtlasImageryLoaderOptions } from "./boundedAtlasImageryLoader.js";
 import type { createMapCache } from "./mapCache.js";
 import { measureMapResponse } from "./mapDownloadMeter.js";
 import { latestResourceTiming } from "./describeGoogleTileFailure.js";
 
-/** A terrain decode worker idle this long stops; the next tile starts one again (a few ms). */
+/** A decode worker idle this long stops; the next tile starts one again (a few ms). */
 const TERRAIN_WORKER_IDLE_MS = 30_000;
 
 export interface BrowserGlobeRealm {
@@ -64,6 +66,10 @@ export interface BrowserGlobeBindingOptions {
   /** The most terrain mesh workers at once. */
   terrainMeshWorkers?(): number;
   createTerrainHeightWorker?(): HeightBatchWorkerPort | null;
+  /** A worker running installVectorDecodeWorkerKernel. Absent or null: vector tiles decode on the page. */
+  createVectorDecodeWorker?(): VectorDecodeWorkerPort | null;
+  /** The most vector MVT decode workers at once. 0 or absent: vector tiles decode on the page. */
+  vectorDecodeWorkers?(): number;
   createCanvas(width: number, height: number): HTMLCanvasElement | OffscreenCanvas;
   decode(bytes: Uint8Array, mimeType: "image/jpeg" | "image/png"): Promise<ImageBitmap>;
   onError(error: unknown): void;
@@ -110,11 +116,12 @@ export function createBrowserGlobeBindings(options: BrowserGlobeBindingOptions) 
   let worker: ReturnType<typeof createAtlasImageryWorkerBridge> | undefined;
   let loader: ReturnType<typeof createBoundedAtlasImageryLoader> | undefined;
   let terrainWorkers: ReturnType<typeof createTerrainDecodeWorkers> | undefined;
+  let vectorWorkers: ReturnType<typeof createVectorDecodeWorkers> | undefined;
   const retire = (): void => {
     if (disposed) return;
     disposed = true;
     for (const action of [() => options.signal?.removeEventListener("abort", abort),
-      ...[...terrain].map(value => () => value.dispose()), () => terrainWorkers?.dispose(), () => loader?.dispose(), () => worker?.dispose()]) {
+      ...[...terrain].map(value => () => value.dispose()), () => terrainWorkers?.dispose(), () => vectorWorkers?.dispose(), () => loader?.dispose(), () => worker?.dispose()]) {
       try { action(); } catch (error) { errors.push(error); }
     }
     changed();
@@ -127,6 +134,9 @@ export function createBrowserGlobeBindings(options: BrowserGlobeBindingOptions) 
     if (options.createTerrainWorker) terrainWorkers = createTerrainDecodeWorkers({ createWorker: options.createTerrainWorker,
       workers: options.terrainDecodeWorkers ?? (() => 0), timers: options.timers, nowMs: () => options.clock.nowMs(),
       idleMs: TERRAIN_WORKER_IDLE_MS, limits: createTerrainImageDecodeLimits(settings), onError: options.onError });
+    if (options.createVectorDecodeWorker) vectorWorkers = createVectorDecodeWorkers({ createWorker: options.createVectorDecodeWorker,
+      workers: options.vectorDecodeWorkers ?? (() => 0), timers: options.timers, nowMs: () => options.clock.nowMs(),
+      idleMs: TERRAIN_WORKER_IDLE_MS, onError: options.onError });
     worker = createAtlasImageryWorkerBridge({ broker, createWorker: options.createWorker, decode: options.decode, onError: options.onError });
     const files = worker.createFileService({ limits: options.imageTransferLimits, priority: options.mapPriority, fetch: mapFetch, cache: null });
     loader = createBoundedAtlasImageryLoader({ broker, files, worker, describe: options.describeMapTransfer, priority: options.mapPriority,
@@ -206,6 +216,7 @@ export function createBrowserGlobeBindings(options: BrowserGlobeBindingOptions) 
         resourceTiming: url => latestResourceTiming(url, realm.performance.getEntriesByType("resource")),
         online: () => realm.window.navigator.onLine, origin: () => realm.window.location.origin, log: options.log,
       },
+      vector: vectorWorkers ? { decodeTile: (bytes, request) => track(vectorWorkers!.decode(bytes, request)) } : undefined,
     };
     const platform: GlobeRuntimePlatform = {
       isHidden: () => realm.document.hidden, abortError: message => new realm.DOMException(message, "AbortError"),
@@ -232,6 +243,8 @@ export function createBrowserGlobeBindings(options: BrowserGlobeBindingOptions) 
         setNightLightMap: (value: Parameters<typeof lighting.setTerrainNightLightMap>[1]) => lighting.setTerrainNightLightMap(scene, value) },
       /** Terrain decode workers: live, busy, queued and per-worker counts, and tiles decoded on the page. Null without workers. */
       terrainDecodeStats: () => terrainWorkers?.stats() ?? null,
+      /** Vector MVT decode workers stats. Null without workers. */
+      vectorDecodeStats: () => vectorWorkers?.stats() ?? null,
       retire, dispose: retire,
       async whenSettled() {
         const results = await Promise.allSettled([worker!.whenSettled(), loader!.whenSettled(), native.whenSettled()]);

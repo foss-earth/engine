@@ -91,6 +91,12 @@ const MAX_BAND_LEVELS = 4;
 /** A corner keeps a sub-tile this many pixels wide. */
 const CORNER_SIZE = 2;
 const bands = new WeakMap<TerrainGrid, Map<string, readonly TerrainGrid[]>>();
+const bandSources = new WeakMap<TerrainGrid, TerrainGrid>();
+
+/** The full neighbour grid a band sub-grid was sliced from, if any. */
+export function neighborBandSource(band: TerrainGrid): TerrainGrid | undefined {
+  return bandSources.get(band);
+}
 
 /**
  * The part of a neighbour at the patch's own zoom that the patch reads, as
@@ -127,7 +133,9 @@ export function neighborBand(neighbor: TerrainGrid, dx: number, dy: number, band
       const from = (row * sub + line) * size + column * sub;
       part.set(heights.subarray(from, from + sub), line * sub);
     }
-    result.push({ z: neighbor.z + levels, x: neighbor.x * split + column, y: neighbor.y * split + row, size: sub, heights: part });
+    const piece: TerrainGrid = { z: neighbor.z + levels, x: neighbor.x * split + column, y: neighbor.y * split + row, size: sub, heights: part };
+    bandSources.set(piece, neighbor);
+    result.push(piece);
   }
   if (!made) bands.set(neighbor, made = new Map());
   made.set(side, result);

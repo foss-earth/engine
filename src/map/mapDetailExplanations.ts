@@ -1,6 +1,6 @@
 import type { ImageryConstraint, ImageryConstraintCause } from "../terrain/imagery/imageryConstraints.js";
 import type { DetailLimit } from "../terrain/mapDetailPolicy.js";
-import type { SettingsRegistry } from "@foss-earth/ui/settings";
+import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
 
 const count = (value: number, one: string, many = `${one}s`): string => `${value} ${value === 1 ? one : many}`;
 const mebibytes = (value: number): string => `${value >= 10 ? Math.round(value) : Math.round(value * 10) / 10} MiB`;

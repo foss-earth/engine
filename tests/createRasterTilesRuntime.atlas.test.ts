@@ -560,6 +560,8 @@ describe("raster runtime with atlas imagery", () => {
     /** A view over the ocean and what it shows at points `offsets` degrees north and east of its centre. */
     async function watch(offsets: Array<[number, number]>, start: { zoomMeters?: number } = {}, loader?: ImageryLoader<AbortSignal>, extra: Partial<RasterTilesRuntimeOptions> = {}) {
       vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+      // Exercise map-tile imagery streaming over a flat 0 m test surface.
+      getAppSettings().set("map.ocean", "off");
       pending.heights = () => [0, 0, 0, 0];
       const test = await setup(0, loader, extra);
       const { runtime, scene, controller, view } = test;

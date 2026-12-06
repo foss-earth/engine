@@ -14,7 +14,7 @@ import { describeLoadedTiles, layoutDetailDistribution, type DetailBinLayout } f
 import { MAP_DETAIL_LOADED_PRESENTATION_ID } from "../settings/catalogue/map.js";
 import type { MapDetailController } from "./mapDetailController.js";
 import { CONSTRAINT_LIMIT, describeImageryConstraint } from "./mapDetailExplanations.js";
-import type { SettingsRegistry } from "@foss-earth/ui/settings";
+import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
 
 export interface MapDetailSliderOptions {
   document: Document;

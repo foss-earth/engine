@@ -24,6 +24,7 @@ import {
 } from "@babylonjs/core";
 
 import { resolveTerrainSource, sampleTerrainGrid, type TerrainGrid, type TerrainSource } from "../terrain/terrainGrid.js";
+import { DEFAULT_OCEAN_COLOR, oceanPatch, regionLevel } from "../terrain/ocean.js";
 import { GLOBAL_TERRAIN } from "../terrain/globalTerrain.js";
 import { createRasterSurfaceSampler } from "./rasterSurfaceSampler.js";
 import type { SurfaceHit } from "../surface/contracts.js";
@@ -37,15 +38,17 @@ import {
   type StagedTerrainPositions,
 } from "./meshRefinement.js";
 import type { GlobeViewState } from "../view.js";
-import { lonLatToMercator, mercatorX, mercatorY } from "../terrain/imagery/imageryGeometry.js";
+import { lonLatToMercator, mercatorX, mercatorY, tileContains } from "../terrain/imagery/imageryGeometry.js";
 import { createImageryRuntime, type ImageryDiagnostics, type ImageryFocusRequest, type ImageryRuntime, type ImageryRuntimeOptions } from "./imagery/createImageryRuntime.js";
 import { IMAGERY_TABLE_MAX_CELLS_LOG2 } from "../terrain/imagery/imageryAtlasLayout.js";
 import type { Material, MaterialPluginBase } from "@babylonjs/core";
 import type { ImageryLoader } from "../terrain/imagery/imageryResidency.js";
 import type { RasterBaseMapSource } from "../map/rasterBaseMaps.js";
-import type { SettingsRegistry } from "@foss-earth/ui/settings";
+import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
 import { IMAGERY_LIMIT_IDS, IMAGERY_TUNING_IDS, imageryLimitsFrom, imageryTuningFrom } from "../settings/imageryParameters.js";
 import { attachTerrainRegionHighlight } from "./terrainRegionHighlight.js";
+import { OceanSurfaceMaterialPlugin, type OceanSurfaceMode } from "./imagery/oceanSurfacePlugin.js";
+import type { CoastlineRuntime } from "./imagery/coastlineTexture.js";
 import { readImageryView, imageryViewChanged } from "./imagery/imageryView.js";
 import type { ImageryView } from "../terrain/imagery/imageryGeometry.js";
 import { selectTerrain, TERRAIN_PROXIMITY_DEFAULTS, type TerrainFocus, type TerrainLeaf, type TerrainProximityConfig, type TerrainRefinePoint, type TerrainSelection } from "../terrain/terrainSelector.js";
@@ -123,6 +126,8 @@ export interface RasterTilesRuntimeOptions {
   after(callback: () => void, delayMs: number): () => void;
   /** Generic backend compatibility; source map gamma/filtering retained. */
   loadMapTexture?: ReturnType<typeof createMapTextureLoader>;
+  /** Optional shared streaming vector-coastline SDF runtime for smooth per-pixel ocean masking. */
+  coastline?: CoastlineRuntime;
   /** Optional bounded async per-mesh path; takes precedence over the legacy
    * synchronous factory. Uses the host's one broker/cache/uploader/frame pump. */
   asyncMapTextures?: AsyncRasterMapTextures;
@@ -201,6 +206,8 @@ export interface RasterTilesRuntime {
    */
   setSuspended(suspended: boolean): void;
   getMetrics(): RasterTileMetrics;
+  /** Visible loaded tiles split into sea and land, using the same filter as `getMetrics`. */
+  getVisibleSurfaceCounts(): { sea: number; land: number };
   /**
    * The region's tiles at a tier's elevation level, or at the finest the
    * elevation source and the finest terrain level allow. `outline` receives
@@ -258,8 +265,17 @@ interface RasterTileRecord {
   failed: boolean;
   settled: boolean;
   grid?: TerrainGrid;
+  /** Original adopted grid before procedural ocean flattening, for live toggle. */
+  rawGrid?: TerrainGrid;
   /** Finest decoded heights, available to contact queries before mesh preparation. */
   decodedGrid?: TerrainGrid;
+  /** Original decoded grid before procedural ocean flattening. */
+  rawDecodedGrid?: TerrainGrid;
+  oceanPlugin: OceanSurfaceMaterialPlugin;
+  sea: boolean;
+  classifiedMode: OceanSurfaceMode;
+  textureLoaded: boolean;
+  reapplyOcean(): void;
   imageryReady: boolean;
   elevationOnly: boolean;
   inCore: boolean;
@@ -280,6 +296,9 @@ interface RasterTileRecord {
   /** When failed detail elevation is requested again; Infinity when none failed. */
   terrainRetryAt: number;
   terrainFailures: number;
+  /** When failed deferred legacy per-tile imagery is retried; Infinity when none failed. */
+  imageryRetryAt: number;
+  imageryRetryFailures: number;
   /** Atlas imagery only: checks whether fallback coverage can now draw this patch. */
   refreshImagery(): void;
   /** Lowest and highest adopted heights, for imagery culling. */
@@ -318,6 +337,122 @@ function buildTileUrl(source: RasterBaseMapSource, tile: TileCoord): string {
     .replace(/\{y\}/g, String(tile.y));
 }
 
+const heightsHasNegativeCache = new WeakMap<Float32Array, boolean>();
+
+function heightsHasNegative(h: Float32Array): boolean {
+  const cached = heightsHasNegativeCache.get(h);
+  if (cached !== undefined) return cached;
+  let found = false;
+  for (let i = 0; i < h.length; i++) {
+    if (h[i] < 0) { found = true; break; }
+  }
+  heightsHasNegativeCache.set(h, found);
+  return found;
+}
+
+function gridHasNegativeHeights(grid: TerrainGrid): boolean {
+  if (heightsHasNegative(grid.heights)) return true;
+  if (grid.neighbors) {
+    for (let i = 0; i < grid.neighbors.length; i++) {
+      if (heightsHasNegative(grid.neighbors[i].heights)) return true;
+    }
+  }
+  return false;
+}
+
+function sameTerrainGridValues(a: TerrainGrid, b: TerrainGrid): boolean {
+  if (a === b) return true;
+  if (a.z !== b.z || a.x !== b.x || a.y !== b.y || a.size !== b.size) return false;
+  const ah = a.heights, bh = b.heights;
+  if (ah !== bh) {
+    if (ah.length !== bh.length) return false;
+    for (let i = 0; i < ah.length; i++) {
+      if (ah[i] !== bh[i]) return false;
+    }
+  }
+  return true;
+}
+
+function sameFlattenedGrid(a: TerrainGrid | undefined, b: TerrainGrid | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (!sameTerrainGridValues(a, b)) return false;
+  const an = a.neighbors, bn = b.neighbors;
+  if (an === bn) return true;
+  if (!an || !bn || an.length !== bn.length) return false;
+  for (let i = 0; i < an.length; i++) {
+    if (!sameTerrainGridValues(an[i], bn[i])) return false;
+  }
+  return true;
+}
+
+function allocHeightsCopy(src: Float32Array): Float32Array {
+  if (typeof SharedArrayBuffer !== "undefined" && src.buffer instanceof SharedArrayBuffer) {
+    const out = new Float32Array(new SharedArrayBuffer(src.byteLength));
+    out.set(src);
+    return out;
+  }
+  return new Float32Array(src);
+}
+
+function flattenSingleCoastlineGrid(
+  grid: TerrainGrid,
+  forceZero: boolean,
+  coastline: CoastlineRuntime,
+): TerrainGrid {
+  const h = grid.heights;
+  if (!heightsHasNegative(h)) return grid;
+  if (forceZero) {
+    const out = typeof SharedArrayBuffer !== "undefined" && h.buffer instanceof SharedArrayBuffer
+      ? new Float32Array(new SharedArrayBuffer(h.byteLength))
+      : new Float32Array(h.length);
+    heightsHasNegativeCache.set(out, false);
+    return { ...grid, heights: out };
+  }
+  if (coastline.flattenNegativeHeights) {
+    const out = coastline.flattenNegativeHeights(h, grid.z, grid.x, grid.y, grid.size, allocHeightsCopy);
+    return out ? { ...grid, heights: out } : grid;
+  }
+  const { size, x, y, z } = grid;
+  const invN = 1 / (2 ** z);
+  const invSize = 1 / size;
+  let out: Float32Array | null = null;
+  for (let row = 0; row < size; row++) {
+    const v = (y + (row + 0.5) * invSize) * invN;
+    const rowOff = row * size;
+    for (let col = 0; col < size; col++) {
+      const idx = rowOff + col;
+      if (h[idx] < 0) {
+        const u = (x + (col + 0.5) * invSize) * invN;
+        if (coastline.isOceanPoint(u, v)) {
+          if (!out) out = allocHeightsCopy(h);
+          out[idx] = 0;
+        }
+      }
+    }
+  }
+  return out ? { ...grid, heights: out } : grid;
+}
+
+function flattenCoastlinePatch(
+  grid: TerrainGrid,
+  mode: OceanSurfaceMode,
+  coastline: CoastlineRuntime,
+): TerrainGrid {
+  if (mode === "land") return oceanPatch(grid);
+  if (!gridHasNegativeHeights(grid)) return grid;
+  const flat = flattenSingleCoastlineGrid(grid, mode === "ocean", coastline);
+  if (!grid.neighbors || grid.neighbors.length === 0) return flat;
+  let neighborsChanged = false;
+  const nextNeighbors = grid.neighbors.map(n => {
+    const fn = flattenSingleCoastlineGrid(n, false, coastline);
+    if (fn !== n) neighborsChanged = true;
+    return fn;
+  });
+  if (!neighborsChanged) return flat;
+  return { ...flat, neighbors: nextNeighbors };
+}
+
 function createTileRecord(
   options: RasterTilesRuntimeOptions,
   source: RasterBaseMapSource,
@@ -333,6 +468,7 @@ function createTileRecord(
   demand?: { elevationOnly: boolean; inCore: boolean; priority: number },
   onDecoded?: (record: RasterTileRecord) => void,
   initialTerrainGeneration = 0,
+  ocean?: { enabled: () => boolean; flattenGrid: (tile: TileCoord, rawGrid: TerrainGrid) => TerrainGrid; updateSea: (record: RasterTileRecord, allowReapply?: boolean) => void },
 ): RasterTileRecord {
   const { scene } = options;
   const key = tileKey(tile);
@@ -342,6 +478,8 @@ function createTileRecord(
   // this function. Until then each dirty mark only walks every mesh in the
   // scene to find none using it, so they are blocked.
   material.blockDirtyMechanism = true;
+  // Shades whole-tile ocean patches with a uniform sea colour before terrain lighting.
+  const oceanPlugin = new OceanSurfaceMaterialPlugin(material);
   // Shows the tile's imagery under the scene's terrain light, when a sky model sets one.
   options.attachTerrainLighting(material);
   // Its surface inside a shown aircraft region is tinted red.
@@ -366,6 +504,11 @@ function createTileRecord(
     cancelPendingMesh: null,
     terrainPending: true,
     grid: options.getSurfaceHeightMeters ? undefined : GLOBAL_TERRAIN,
+    oceanPlugin,
+    sea: false,
+    classifiedMode: "land",
+    textureLoaded: false,
+    reapplyOcean: () => {},
     target: meshPositions(mesh),
     targetTerrainZoom: mesh.metadata.terrainZoom ?? -1,
     imageryGeneration: 0,
@@ -376,6 +519,8 @@ function createTileRecord(
     terrainInterest: createTerrainInterest(),
     terrainRetryAt: Infinity,
     terrainFailures: 0,
+    imageryRetryAt: Infinity,
+    imageryRetryFailures: 0,
     refreshImagery: () => {},
     heightBounds: mesh.metadata.heightBounds,
   };
@@ -389,29 +534,37 @@ function createTileRecord(
     if (!record.settled && ready && terrainReady && applyInFlight === 0) onSettled(record);
   };
   let targetSeq = 0;
-  const applyGrid = (grid: TerrainGrid | undefined, generation: number): Promise<void> | void => {
+  let pendingMeshGrid: TerrainGrid | undefined;
+  const applyGrid = (rawGrid: TerrainGrid | undefined, generation: number, force = false): Promise<void> | void => {
     if (record.disposed || record.mesh.isDisposed() || generation !== record.terrainGeneration) return;
-    // Decoding can finish before either worker result is adopted. A late
-    // coarse stand-in must not cancel the finer job that is already queued.
-    if (grid && record.decodedGrid && grid.z < record.decodedGrid.z) return;
-    const currentZoom = Math.max(record.mesh.metadata.terrainZoom, record.targetTerrainZoom);
-    if (grid && record.appliedTerrainGeneration === generation && grid.z <= currentZoom) return;
-    if (grid && (!record.decodedGrid || grid.z > record.decodedGrid.z)) {
+    const grid = rawGrid && ocean?.enabled() ? ocean.flattenGrid(tile, rawGrid) : rawGrid;
+    if (!force) {
+      // Decoding can finish before either worker result is adopted. A late
+      // coarse stand-in must not cancel the finer job that is already queued.
+      if (grid && record.decodedGrid && grid.z < record.decodedGrid.z) return;
+      const currentZoom = Math.max(record.mesh.metadata.terrainZoom, record.targetTerrainZoom);
+      if (grid && record.appliedTerrainGeneration === generation && grid.z <= currentZoom) return;
+    }
+    if (rawGrid && (!record.rawDecodedGrid || rawGrid.z > record.rawDecodedGrid.z || (force && rawGrid.z === record.rawDecodedGrid.z))) {
+      record.rawDecodedGrid = rawGrid;
       record.decodedGrid = grid;
       onDecoded?.(record);
     }
     const seq = ++targetSeq;
     record.cancelPendingMesh?.();
     record.cancelPendingMesh = null;
+    pendingMeshGrid = undefined;
     const started = options.performanceCapture ? options.nowMs() : 0;
     // Callback elevation is sampled once, when the mesh is built.
     if (options.getSurfaceHeightMeters) return;
     const adopt = (positions: Float32Array, heightBounds: { min: number; max: number }, beforeChange?: () => void) => {
       record.target = positions;
+      record.rawGrid = rawGrid;
       record.grid = grid;
       record.heightBounds = heightBounds;
       record.appliedTerrainGeneration = generation;
       record.targetTerrainZoom = grid?.z ?? -1;
+      ocean?.updateSea(record, false);
       if (started && options.performanceCapture) {
         options.performanceCapture.counters.preparationCpuMs += options.nowMs() - started;
       }
@@ -435,6 +588,7 @@ function createTileRecord(
     const controller = options.imageryPorts.createAbortController();
     const cancelMesh = () => controller.abort();
     record.cancelPendingMesh = cancelMesh;
+    pendingMeshGrid = grid;
     meshSafetyPriority = record.inCore;
     return meshWorkers.prepare({
       tile,
@@ -451,7 +605,7 @@ function createTileRecord(
       if (controller.signal.aborted || record.mesh.isDisposed() || generation !== record.terrainGeneration || seq !== targetSeq) return;
       onPage();
     }).finally(() => {
-      if (record.cancelPendingMesh === cancelMesh) { record.cancelPendingMesh = null; meshSafetyPriority = false; }
+      if (record.cancelPendingMesh === cancelMesh) { record.cancelPendingMesh = null; pendingMeshGrid = undefined; meshSafetyPriority = false; }
       applyInFlight--;
       finish();
     });
@@ -467,6 +621,7 @@ function createTileRecord(
   const requestTerrain = (nextLoadTerrain: LoadTerrain, generation: number) => {
     if (record.terrainGeneration !== generation) {
       record.cancelPendingMesh?.();
+      record.rawDecodedGrid = undefined;
       record.decodedGrid = undefined;
       onDecoded?.(record);
     }
@@ -499,10 +654,51 @@ function createTileRecord(
       settleTerrain();
     }));
   };
+  record.reapplyOcean = () => {
+    if (record.disposed || record.mesh.isDisposed()) return;
+    const useOcean = ocean?.enabled() ?? false;
+    if (record.rawDecodedGrid) {
+      const nextDecoded = useOcean && ocean ? ocean.flattenGrid(tile, record.rawDecodedGrid) : record.rawDecodedGrid;
+      if (!sameFlattenedGrid(nextDecoded, record.decodedGrid)) {
+        record.decodedGrid = nextDecoded;
+        onDecoded?.(record);
+      }
+    }
+    // Prefer the finest decoded grid of the current generation so a live toggle
+    // neither misses an in-flight initial worker nor downgrades a finer job.
+    const candidate = record.rawDecodedGrid ?? (record.appliedTerrainGeneration === record.terrainGeneration ? record.rawGrid : undefined);
+    if (candidate) {
+      const nextGrid = useOcean && ocean ? ocean.flattenGrid(tile, candidate) : candidate;
+      const currentGrid = record.cancelPendingMesh ? pendingMeshGrid : record.grid;
+      if (!sameFlattenedGrid(nextGrid, currentGrid)) {
+        ocean?.updateSea(record, false);
+        void applyGrid(candidate, record.terrainGeneration, true);
+        return;
+      }
+    }
+    ocean?.updateSea(record, false);
+  };
   record.replaceTerrain = requestTerrain;
   requestTerrain(loadTerrain, initialTerrainGeneration);
+  let imageryRequestSeq = 0;
+  let deferredImagery = false;
+  const retirePendingImagery = () => {
+    imageryRequestSeq += 1;
+    const previousCancel = record.cancelPendingImagery;
+    record.cancelPendingImagery = null;
+    try { previousCancel?.(); }
+    catch (error) { try { options.log.warn("Previous map acquisition cancellation failed.", error); } catch { /* supplied diagnostic failure */ } }
+  };
+  const scheduleDeferredImageryRetry = () => {
+    deferredImagery = true;
+    record.imageryRetryFailures += 1;
+    record.imageryRetryAt = options.nowMs() + retryDelayMs(record.imageryRetryFailures, options.retryDelay?.());
+    onRetryScheduled(record.imageryRetryAt);
+  };
   const loadImagery = (nextSource: RasterBaseMapSource, generation: number) => {
     const url = buildTileUrl(nextSource, tile);
+    const requestSeq = ++imageryRequestSeq;
+    record.imageryRetryAt = Infinity;
     options.onDebugEvent?.("imagery-request-start", { key, source: nextSource.id, generation, url });
     // A source can switch before its first image settles. The replacement is
     // still responsible for activating this record once it arrives.
@@ -519,7 +715,7 @@ function createTileRecord(
       const cancel = (): void => { if (cancelled) return; cancelled = true; controller?.abort(); };
       record.cancelPendingImagery = cancel;
       const current = (): boolean => !cancelled && !record.disposed && !record.mesh.isDisposed()
-        && generation === record.imageryGeneration && !controller?.signal.aborted;
+        && generation === record.imageryGeneration && requestSeq === imageryRequestSeq && !controller?.signal.aborted;
       void work.track((async () => {
         let incoming: LoadedMapTexture | undefined, published = false;
         const failures: unknown[] = [];
@@ -546,6 +742,9 @@ function createTileRecord(
           const outgoingHandle = record.textureHandle, outgoingTexture = record.texture;
           material.diffuseTexture = incoming.texture;
           record.texture = incoming.texture; record.textureHandle = incoming;
+          record.textureLoaded = true;
+          record.imageryRetryFailures = 0;
+          record.imageryRetryAt = Infinity;
           published = true;
           if (record.cancelPendingImagery === cancel) record.cancelPendingImagery = null;
           let outgoingReleased = false;
@@ -554,6 +753,7 @@ function createTileRecord(
             // A throwing disposer has not proved handback. Keep the incoming
             // overlap charge conservatively until its own eventual release.
             () => { if (outgoingReleased) incoming!.settleReplacement(); },
+            () => { ocean?.updateSea(record, false); },
             () => { if (activatesRecord) { record.imageryReady = true; finish(); } else options.requestRender(); },
             () => options.onDebugEvent?.("texture-material-assignment", { key, source: nextSource.id, generation }),
             () => options.onDebugEvent?.("imagery-request-success", { key, source: nextSource.id, generation }),
@@ -570,7 +770,16 @@ function createTileRecord(
         finishOwnedCleanup([
           () => options.onLoadError?.(error, url),
           () => options.onDebugEvent?.("imagery-request-error", { key, source: nextSource.id, generation, url, error: error.message }),
-          () => { if (!published && activatesRecord && current()) { record.failed = true; onSettled(record); } },
+          () => {
+            if (!published && current()) {
+              if (activatesRecord && !record.settled && !record.sea) {
+                record.failed = true;
+                onSettled(record);
+              } else if (!record.textureLoaded && !record.sea) {
+                scheduleDeferredImageryRetry();
+              }
+            }
+          },
         ], "Map error reporting and initial settlement failed.");
       })().catch(error => {
         // Every resource has already been retired. A throwing supplied error
@@ -586,13 +795,20 @@ function createTileRecord(
     try { texture = options.loadMapTexture!(url, scene,
       () => {
         try {
-        if (!texture || record.mesh.isDisposed() || generation !== record.imageryGeneration) {
-          texture?.dispose();
+        if (!texture || record.mesh.isDisposed() || generation !== record.imageryGeneration || requestSeq !== imageryRequestSeq) {
+          if (texture) {
+            if (record.texture === texture) { record.texture = null; material.diffuseTexture = null; }
+            texture.dispose();
+          }
           return;
         }
         const oldTexture = record.texture;
         record.texture = texture;
+        record.textureLoaded = true;
+        record.imageryRetryFailures = 0;
+        record.imageryRetryAt = Infinity;
         material.diffuseTexture = texture;
+        ocean?.updateSea(record, false);
         options.onDebugEvent?.("texture-material-assignment", { key, source: nextSource.id, generation });
         if (oldTexture && oldTexture !== texture) oldTexture.dispose();
         if (activatesRecord) {
@@ -606,13 +822,19 @@ function createTileRecord(
       },
       (message, exception) => {
         try {
-        if (record.mesh.isDisposed() || generation !== record.imageryGeneration) return;
+        if (record.mesh.isDisposed() || generation !== record.imageryGeneration || requestSeq !== imageryRequestSeq) {
+          if (texture && texture !== record.texture) texture.dispose();
+          return;
+        }
+        if (texture && texture !== record.texture) texture.dispose();
         const detail = exception instanceof Error ? exception.message : String(message ?? "unknown texture load error");
         options.onDebugEvent?.("imagery-request-error", { key, source: nextSource.id, generation, url, error: detail });
         options.onLoadError?.(new Error(detail), url);
-        if (activatesRecord) {
+        if (activatesRecord && !record.settled && !record.sea) {
           record.failed = true;
           onSettled(record);
+        } else if (!record.textureLoaded && !record.sea) {
+          scheduleDeferredImageryRetry();
         }
         // During a hot swap the old texture remains visible after a failure.
         } catch (error) { work.recordCleanupFailure(error); throw error; } finally { finishNative(); }
@@ -634,42 +856,75 @@ function createTileRecord(
     record.elevationOnly = elevationOnly; record.inCore = inCore; record.priority = priority;
     // Requeue an earlier ordinary mesh task at safety-core priority. Aborting
     // its token also prevents a late reply from falling back onto the page.
-    if (promoteMesh) void applyGrid(record.decodedGrid, record.terrainGeneration);
+    if (promoteMesh) void applyGrid(record.rawDecodedGrid ?? record.decodedGrid, record.terrainGeneration, true);
     finish();
   };
+  material.specularColor = Color3.Black();
+  material.emissiveColor = Color3.White();
+  material.disableLighting = true;
+  material.backFaceCulling = false;
+
   if (imagery) {
     // Imagery comes from the atlas: the patch is drawable once fallback
     // coverage is resident, and no image is ever bound to this mesh.
     imagery.attachPatch(key, tile, material);
     record.refreshImagery = () => {
-      if (record.imageryReady || record.mesh.isDisposed() || !imagery.hasCoverage(tile)) return;
+      if (record.imageryReady || record.mesh.isDisposed()) return;
+      if (!record.sea && !imagery.hasCoverage(tile)) return;
       record.imageryReady = true;
       finish();
     };
+    ocean?.updateSea(record, false);
     record.refreshImagery();
   } else {
     let requestedSource = source;
-    let deferredImagery = false;
+    const retryReady = () => record.imageryRetryAt === Infinity || options.nowMs() >= record.imageryRetryAt;
     record.replaceImagery = (nextSource, generation) => {
       requestedSource = nextSource;
       record.imageryGeneration = generation;
-      if (record.elevationOnly) { deferredImagery = true; return; }
+      record.imageryRetryAt = Infinity;
+      record.imageryRetryFailures = 0;
+      if (record.elevationOnly || record.sea) {
+        deferredImagery = true;
+        if (record.sea && !record.textureLoaded) retirePendingImagery();
+        if (record.sea && !record.imageryReady && !record.mesh.isDisposed()) {
+          record.imageryReady = true;
+          finish();
+        }
+        return;
+      }
       deferredImagery = false;
       loadImagery(nextSource, generation);
     };
-    record.setSelection = (elevationOnly, inCore, priority) => {
-      const needsImagery = record.elevationOnly && !elevationOnly && (!record.imageryReady || deferredImagery);
-      setSelectionDemand(elevationOnly, inCore, priority);
-      if (needsImagery) { deferredImagery = false; loadImagery(requestedSource, record.imageryGeneration); }
+    record.refreshImagery = () => {
+      if (record.mesh.isDisposed()) return;
+      if (record.sea) {
+        if (!record.textureLoaded) {
+          retirePendingImagery();
+          deferredImagery = true;
+          record.imageryRetryAt = Infinity;
+        }
+        if (!record.imageryReady) {
+          record.imageryReady = true;
+          finish();
+        }
+        return;
+      }
+      if (!record.elevationOnly && deferredImagery && retryReady()) {
+        deferredImagery = false;
+        loadImagery(requestedSource, record.imageryGeneration);
+      }
     };
+    record.setSelection = (elevationOnly, inCore, priority) => {
+      const needsImagery = record.elevationOnly && !elevationOnly && !record.sea && (!record.imageryReady || deferredImagery) && retryReady();
+      if (needsImagery) deferredImagery = false;
+      setSelectionDemand(elevationOnly, inCore, priority);
+      if (needsImagery) loadImagery(requestedSource, record.imageryGeneration);
+    };
+    ocean?.updateSea(record, false);
     record.replaceImagery(source, 0);
   }
   if (imagery) record.setSelection = setSelectionDemand;
-
-  material.specularColor = Color3.Black();
-  material.emissiveColor = Color3.White();
-  material.disableLighting = true;
-  material.backFaceCulling = false;
   unblockUnusedMaterial(material);
   mesh.material = material;
 
@@ -730,6 +985,9 @@ const TERRAIN_SELECTION_IDS = new Set([
   "map.terrain.proximityFalloffExponent",
   "map.terrain.proximityLookaheadSeconds",
   "map.terrain.minProximityZoom",
+  "map.ocean",
+  "map.ocean.coastBufferMeters",
+  "map.ocean.minFetchDepthMeters",
 ]);
 
 export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): SettledRasterTilesRuntime {
@@ -748,7 +1006,25 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
     return typeof value === "object" && value !== null && "min" in value ? value : { min: Number.NaN, max: Number.NaN };
   };
   let imagerySource = options.source;
+  let lastDisplayedSourceId = options.source.id;
+  const oceanSources = new Map<string, RasterBaseMapSource>([[options.source.id, options.source]]);
+  const sameOceanColor = (a?: readonly [number, number, number], b?: readonly [number, number, number]): boolean =>
+    a === b || (Boolean(a && b) && a![0] === b![0] && a![1] === b![1] && a![2] === b![2]);
   let imageryGeneration = 0;
+  const oceanEnabled = (): boolean => (settings.has("map.ocean") ? settings.get("map.ocean") !== "off" : true);
+  const coastBufferMeters = (): number => {
+    if (!settings.has("map.ocean.coastBufferMeters")) return 0;
+    const value = settings.get("map.ocean.coastBufferMeters");
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+  };
+  const minFetchDepthMeters = (): number => {
+    if (!settings.has("map.ocean.minFetchDepthMeters")) return 0;
+    const value = settings.get("map.ocean.minFetchDepthMeters");
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+  };
+  let appliedOcean = oceanEnabled();
+  let appliedCoastBuffer = coastBufferMeters();
+  let appliedMinFetchDepth = minFetchDepthMeters();
   // Tile-record callbacks retain this object, so a new segment count also
   // reaches meshes prepared after the change.
   const meshOptions: RasterTilesRuntimeOptions = {
@@ -1009,6 +1285,112 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
    * range must not widen to the fallback then, or a reselection with nothing
    * moved would choose differently.
    */
+  const activeOceanColor = (): readonly [number, number, number] => {
+    const displayedId = imageryRuntime?.getDisplayedSourceId?.();
+    if (displayedId) lastDisplayedSourceId = displayedId;
+    const id = imageryRuntime ? lastDisplayedSourceId : imagerySource.id;
+    const source = oceanSources.get(id) ?? imagerySource;
+    return source.oceanColor ?? DEFAULT_OCEAN_COLOR;
+  };
+  const minOceanGridZoom = (): number => {
+    const source = resolveTerrainSource(terrainSource);
+    // Mapterhorn serves 512px tiles (~2.45 km/px at z=5); 256px sources (AWS Terrarium) reach that pixel size at z=6.
+    return Math.min(source.id === "mapterhorn" ? 5 : 6, source.maxZoom);
+  };
+  const isTrustedOceanGrid = (record: RasterTileRecord): boolean => Boolean(
+    record.grid
+    && record.grid !== GLOBAL_TERRAIN
+    && record.appliedTerrainGeneration === terrainGeneration
+    && record.grid.z >= minOceanGridZoom(),
+  );
+  const knownLevel = (tile: TileCoord): number | null => {
+    if (!oceanEnabled()) return null;
+    let best: RasterTileRecord | null = null;
+    let { z, x, y } = tile;
+    for (;;) {
+      const record = cache.get(`${z}/${x}/${y}`);
+      if (record && isTrustedOceanGrid(record) && (!best || record.grid!.z > best.grid!.z)) best = record;
+      if (z === 0) break;
+      z -= 1; x >>= 1; y >>= 1;
+    }
+    return best ? regionLevel(best.grid!, tile) : null;
+  };
+  const tileOceanMode = (tile: TileCoord): OceanSurfaceMode => {
+    if (!oceanEnabled()) return "land";
+    if (options.coastline) {
+      return options.coastline.classifyTile(tile.z, tile.x, tile.y, coastBufferMeters(), minFetchDepthMeters());
+    }
+    return knownLevel(tile) === 0 ? "ocean" : "land";
+  };
+  const flattenOceanGrid = (tile: TileCoord, rawGrid: TerrainGrid): TerrainGrid => {
+    if (!oceanEnabled()) return rawGrid;
+    if (options.coastline) {
+      return flattenCoastlinePatch(rawGrid, tileOceanMode(tile), options.coastline);
+    }
+    return oceanPatch(rawGrid);
+  };
+  const updateRecordSea = (record: RasterTileRecord, allowReapply = true, coastlineUpdated = false): boolean => {
+    const mode = tileOceanMode(record.tile);
+    const sea = mode === "ocean";
+    const changed = record.sea !== sea;
+    const modeChanged = record.classifiedMode !== mode;
+    record.sea = sea;
+    record.classifiedMode = mode;
+    // While procedural ocean is enabled, hold the shader on uniform "ocean"
+    // during an ocean -> coastal/land transition until imagery arrives (atlas
+    // coverage in atlas mode, or a loaded per-tile texture in legacy mode) so
+    // previously skipped ocean tiles never flash dark-grey or white placeholders.
+    const holdUntilCovered = Boolean(
+      oceanEnabled()
+      && !sea
+      && record.oceanPlugin.getMode() === "ocean"
+      && (imageryRuntime ? !imageryRuntime.hasCoverage(record.tile) : !record.textureLoaded),
+    );
+    const shaderMode: OceanSurfaceMode = holdUntilCovered ? "ocean" : mode;
+    if (record.oceanPlugin.setOceanMode(shaderMode, activeOceanColor()) && !record.mesh.isDisposed() && record.mesh.isEnabled()) {
+      drawChanges += 1;
+    }
+    if (sea || !imageryRuntime) record.refreshImagery();
+    const raw = record.rawDecodedGrid ?? (record.appliedTerrainGeneration === terrainGeneration ? record.rawGrid : undefined);
+    if (
+      allowReapply
+      && options.coastline
+      && (changed || modeChanged || (coastlineUpdated && mode === "coastal"))
+      && record.terrainGeneration === terrainGeneration
+      && raw
+      && gridHasNegativeHeights(raw)
+    ) {
+      record.reapplyOcean();
+    }
+    return changed;
+  };
+  const syncSeaUnder = (tile: TileCoord | null, coastlineUpdated = false): boolean => {
+    let changed = false;
+    for (const record of cache.values()) {
+      if (tile && !tileContains(tile, record.tile)) continue;
+      if (updateRecordSea(record, true, coastlineUpdated)) changed = true;
+    }
+    return changed;
+  };
+  const syncOceanColors = (): void => {
+    const color = activeOceanColor();
+    for (const record of cache.values()) {
+      const mode = record.oceanPlugin.getMode();
+      if (mode !== "land" && record.oceanPlugin.setOceanMode(mode, color) && !record.mesh.isDisposed() && record.mesh.isEnabled()) {
+        drawChanges += 1;
+      }
+    }
+  };
+  // Only sea-level ocean drops terrain zoom to sagitta error: non-sea flat tiles
+  // (airports, polders, inland lakes) still display imagery and need fine terrain
+  // patches so maxLevelFor (patch.z + IMAGERY_TABLE_MAX_CELLS_LOG2) never caps imagery.
+  const knownFlat = (tile: TileCoord): boolean => {
+    if (!oceanEnabled()) return false;
+    if (options.coastline) {
+      return options.coastline.classifyTile(tile.z, tile.x, tile.y, coastBufferMeters(), minFetchDepthMeters()) === "ocean";
+    }
+    return knownLevel(tile) === 0;
+  };
   const knownHeightBounds = (tile: TileCoord): { min: number; max: number } | null => {
     let { z, x, y } = tile;
     for (;;) {
@@ -1100,6 +1482,23 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
       const bounds = knownHeightBounds(tile) ?? coveringVisibleRecord(tile)?.heightBounds;
       return bounds ? { min: bounds.min - 50, max: bounds.max + 50 } : { min: -500, max: 9000 };
     },
+    isSea(tile: TileCoord): boolean {
+      if (!oceanEnabled()) return false;
+      if (options.coastline) {
+        return options.coastline.classifyTile(tile.z, tile.x, tile.y, coastBufferMeters(), minFetchDepthMeters()) === "ocean";
+      }
+      const cover = coveringVisibleRecord(tile);
+      if (cover) return cover.sea;
+      // Tile is coarser than the visible terrain patches underneath it: only
+      // skip imagery when visible sea patches partition the entire tile.
+      let covered = 0;
+      for (const record of visibleRecords) {
+        if (!tileContains(tile, record.tile)) continue;
+        if (!record.sea) return false;
+        covered += 4 ** (tile.z - record.tile.z);
+      }
+      return covered === 1;
+    },
     maxLevelFor(tile: TileCoord): number {
       const record = coveringVisibleRecord(tile);
       return record ? record.tile.z + IMAGERY_TABLE_MAX_CELLS_LOG2 : Infinity;
@@ -1127,7 +1526,11 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
       onError: (error, url) => options.onLoadError?.(error, url),
       onFeedback: () => options.onDetailFeedback?.(),
       onCoverageChange: () => {
-        for (const record of cache.values()) record.refreshImagery();
+        for (const record of cache.values()) {
+          record.refreshImagery();
+          updateRecordSea(record, false);
+        }
+        syncOceanColors();
         visibilityDirty = true;
         requestWork();
         // The displayed source may have changed: its credit follows.
@@ -1193,10 +1596,34 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
         selectionDirty = true;
       }
     }
+    if (changed.has("map.ocean") && oceanEnabled() !== appliedOcean) {
+      appliedOcean = oceanEnabled();
+      for (const record of cache.values()) {
+        if (record.terrainGeneration === terrainGeneration) record.reapplyOcean();
+        else updateRecordSea(record, false);
+      }
+      changeImagery(null);
+      selectionDirty = true;
+      visibilityDirty = true;
+    }
+    if (
+      (changed.has("map.ocean.coastBufferMeters") && coastBufferMeters() !== appliedCoastBuffer)
+      || (changed.has("map.ocean.minFetchDepthMeters") && minFetchDepthMeters() !== appliedMinFetchDepth)
+    ) {
+      appliedCoastBuffer = coastBufferMeters();
+      appliedMinFetchDepth = minFetchDepthMeters();
+      if (oceanEnabled()) {
+        syncSeaUnder(null);
+        changeImagery(null);
+        selectionDirty = true;
+        visibilityDirty = true;
+      }
+    }
     if (changed.has("map.terrain.coarserElevation") && coarserElevation() !== appliedCoarserElevation) {
       appliedCoarserElevation = coarserElevation();
       terrainGeneration += 1;
       refreshDecodedGrids();
+      if (syncSeaUnder(null)) changeImagery(null);
       // The displayed terrain stays until each tile's new elevation arrives.
       // Choosing again asks for the coarser tiles kept above them, whose
       // finer elevation would otherwise keep their children from showing;
@@ -1215,6 +1642,17 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
     if (ids.some(id => TERRAIN_SELECTION_IDS.has(id) || id.startsWith("map.auto.") || id.startsWith("map.detail."))) applyDetail();
     options.requestRender?.();
   });
+  const unsubscribeCoastline = options.coastline?.subscribe(() => {
+    if (disposed || !oceanEnabled()) return;
+    const seaChanged = syncSeaUnder(null, true);
+    if (seaChanged) {
+      changeImagery(null);
+      selectionDirty = true;
+      visibilityDirty = true;
+    }
+    requestWork();
+    options.requestRender?.();
+  }) ?? (() => {});
   // With projected imagery, terrain levels no longer follow the imagery
   // provider's cap and tile size: `map.terrain.maxLevel` bounds them.
   const zoomLimits = (): ZoomLimits => (imageryRuntime ? { minZoom: 0, maxZoom: Math.round(setting("map.terrain.maxLevel")) } : imagerySource);
@@ -1233,6 +1671,18 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
       if (record.mesh.isEnabled() && record.loaded && !record.failed) visibleTiles += 1;
     }
     return { visibleTiles, activeTiles: cache.size };
+  }
+
+  function getVisibleSurfaceCounts(): { sea: number; land: number } {
+    let sea = 0;
+    let land = 0;
+    for (const record of visibleRecords) {
+      if (record.mesh.isEnabled() && record.loaded && !record.failed) {
+        if (record.sea) sea += 1;
+        else land += 1;
+      }
+    }
+    return { sea, land };
   }
 
   function beginLoad(): void {
@@ -1269,14 +1719,18 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
     loadingCount = Math.max(0, loadingCount - 1);
     if (record.failed) {
       // Drop failed tiles from the cache so we can retry on next request.
+      const wasTrusted = isTrustedOceanGrid(record);
       cache.delete(record.key);
+      let invalidated = false;
       if (visibleTileKeys.delete(record.key)) {
         coverageRecordsDirty = true;
         revision += 1;
         changeImagery([record.tile]);
+        invalidated = true;
         visibleRecords = visibleRecords.filter(visible => visible !== record);
         surfaceSampler.setCoverage(visibleRecords);
       }
+      if (wasTrusted && syncSeaUnder(record.tile) && !invalidated) changeImagery([record.tile]);
       const failures = (imageryFailures.get(record.key) ?? 0) + 1;
       imageryFailures.set(record.key, failures);
       const retryAt = options.nowMs() + retryDelayMs(failures, meshOptions.retryDelay?.());
@@ -1317,6 +1771,10 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
         if (options.nowMs() >= existing.terrainRetryAt) existing.replaceTerrain(loadDetail, terrainGeneration);
         else scheduleRetry(existing.terrainRetryAt);
       }
+      if (existing.imageryRetryAt !== Infinity) {
+        if (options.nowMs() >= existing.imageryRetryAt) existing.refreshImagery();
+        else scheduleRetry(existing.imageryRetryAt);
+      }
       return;
     }
     const retryAt = retryAfter.get(key) ?? 0;
@@ -1326,14 +1784,15 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
     }
     beginLoad();
     const record = createTileRecord(meshOptions, imagerySource, tile, finishLoad, loadProgressive, changed => {
-      if (visibleTileKeys.has(changed.key)) changeImagery([changed.tile]);
+      const seaChanged = syncSeaUnder(changed.tile);
+      if (visibleTileKeys.has(changed.key) || seaChanged) changeImagery([changed.tile]);
       geometryDirty = true;
       dirtyGeometryKeys.add(changed.key);
       visibilityDirty = true;
       heightsArrived = true;
       requestWork();
       options.onSurfaceChange?.("loading");
-    }, scheduleRetry, imageryRuntime, work, meshWorkers, checkPageParity, { elevationOnly, inCore, priority }, decodedGridArrived, terrainGeneration);
+    }, scheduleRetry, imageryRuntime, work, meshWorkers, checkPageParity, { elevationOnly, inCore, priority }, decodedGridArrived, terrainGeneration, { enabled: oceanEnabled, flattenGrid: flattenOceanGrid, updateSea: updateRecordSea });
     cache.set(key, record);
     if (visibleTileKeys.has(key)) coverageRecordsDirty = true;
     evictionDirty = true;
@@ -1517,11 +1976,13 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
   function dropUnneeded(): void {
     for (const [key, record] of cache) {
       if (record.settled || neededKeys.has(key) || visibleTileKeys.has(key)) continue;
+      const wasTrusted = isTrustedOceanGrid(record);
       cache.delete(key);
       lastUsedTick.delete(key);
       record.settled = true;
       loadingCount = Math.max(0, loadingCount - 1);
       disposeRecord(record);
+      if (wasTrusted && syncSeaUnder(record.tile)) changeImagery([record.tile]);
     }
   }
 
@@ -1549,9 +2010,11 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
       if (toEvict <= 0) break;
       const record = cache.get(key);
       if (!record) continue;
+      const wasTrusted = isTrustedOceanGrid(record);
       cache.delete(key);
       lastUsedTick.delete(key);
       disposeRecord(record);
+      if (wasTrusted && syncSeaUnder(record.tile)) changeImagery([record.tile]);
       toEvict -= 1;
     }
   }
@@ -1815,6 +2278,7 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
         const bounds = knownHeightBounds(tile);
         return bounds ? { min: bounds.min - 50, max: bounds.max + 50 } : { min: -500, max: 9000 };
       },
+      flatFor: knownFlat,
     });
     neededLeafKeys = new Set(selection.leaves.filter(leaf => leaf.inFrustum ?? leaf.needed).map(leaf => leaf.key));
     const baseZoom = selection.rootLevel;
@@ -1856,7 +2320,9 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
     const grids: TerrainGrid[] = [], seen = new Set<TerrainGrid>(), buffers = new Set<ArrayBufferLike>();
     for (const record of cache.values()) {
       if (record.grid) grids.push(record.grid);
+      if (record.rawGrid) grids.push(record.rawGrid);
       if (record.decodedGrid) grids.push(record.decodedGrid);
+      if (record.rawDecodedGrid) grids.push(record.rawDecodedGrid);
       const triangles = record.mesh.getTotalIndices() / 3;
       cachedTriangles += triangles;
       if (visibleTileKeys.has(record.key)) adoptedTriangles += triangles;
@@ -1989,17 +2455,28 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
     setSource(source): void {
       if (disposed) return;
       // The same source with a key added or changed is a new source: its requests differ.
-      if (source.id === imagerySource.id && source.version === imagerySource.version && source.urlTemplate === imagerySource.urlTemplate) return;
+      if (source.id === imagerySource.id && source.version === imagerySource.version && source.urlTemplate === imagerySource.urlTemplate) {
+        if (!sameOceanColor(source.oceanColor, imagerySource.oceanColor)) {
+          oceanSources.set(source.id, source);
+          imagerySource = source;
+          syncOceanColors();
+          options.requestRender?.();
+        }
+        return;
+      }
+      oceanSources.set(source.id, source);
       if (imageryRuntime) {
         // Imagery only: no mesh, grid or selection of terrain changes.
         imagerySource = source;
         imageryRuntime.setSource(source);
+        syncOceanColors();
         options.requestRender?.();
         return;
       }
       imagerySource = source;
       imageryGeneration += 1;
       for (const record of cache.values()) record.replaceImagery(source, imageryGeneration);
+      syncOceanColors();
       // A provider may have different useful bounds/levels. Selection updates
       // independently from the DEM and does not revise the physical surface.
       selectionDirty = true;
@@ -2022,6 +2499,10 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
       terrain = createTerrainLoader();
       terrainGeneration += 1;
       refreshDecodedGrids();
+      if (syncSeaUnder(null)) {
+        changeImagery(null);
+        selectionDirty = true;
+      }
       // Keep the adopted mesh live until its replacement grid commits. Current
       // desired and visible tiles get priority; cache-only tiles switch lazily
       // if they later become useful again.
@@ -2034,6 +2515,7 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
       options.onSurfaceChange?.("loading");
     },
     getMetrics,
+    getVisibleSurfaceCounts,
     getRevision: () => revision,
     getDrawRevision: drawRevision,
     setDetailTarget(offset): void {
@@ -2111,7 +2593,7 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
       loadingCount = 0;
       loadCycleActive = false;
       try { finishOwnedCleanup([
-        unsubscribeSettings, () => terrain.dispose(), () => ownedImagery?.dispose(), () => meshWorkers?.dispose(), () => heightBatches?.dispose(),
+        unsubscribeSettings, unsubscribeCoastline, () => terrain.dispose(), () => ownedImagery?.dispose(), () => meshWorkers?.dispose(), () => heightBatches?.dispose(),
         ...records.map(record => () => disposeTile(record)),
         ...retired.map(mesh => () => mesh.dispose()),
         () => surfaceSampler.setCoverage([]), () => surfaceSampler.clearDecodedGrids(), () => stopRetry?.(),

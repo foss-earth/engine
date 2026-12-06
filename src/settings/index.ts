@@ -2,6 +2,7 @@ export * from "./inputPreferences.js";
 export * from "./orbitPreferences.js";
 export * from "./catalogue/controls.js";
 export * from "./catalogue/map.js";
+export * from "./catalogue/vector.js";
 export * from "./catalogue/loading.js";
 export * from "./catalogue/auto.js";
 export * from "./mapRuntimeConfig.js";

@@ -482,7 +482,7 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
     const focus = lastView ? currentFocus(lastView) : null;
     if (!focus) return null;
     let pages = 0;
-    for (const leaf of plan?.leaves ?? []) if (leaf.inFocus) pages += leaf.pages;
+    for (const leaf of plan?.leaves ?? []) if (leaf.inFocus && !leaf.sea) pages += leaf.pages;
     return { pages, estimatedPages: Math.round(estimateFocusPages(focus)) };
   }
 
@@ -527,7 +527,7 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
     const target = current.physicalTarget;
     const exceed = (footprint: number) => Math.max(0, footprint / target - 1);
     for (const leaf of current.leaves) {
-      if (leaf.presumedMissing || residency.isMissing(leaf.imageKey)) continue;
+      if (leaf.sea || leaf.presumedMissing || residency.isMissing(leaf.imageKey)) continue;
       const pages = leaf.pages;
       const pageLevel = leaf.tile.z + Math.log2(Math.sqrt(pages));
       // Improvement over what the display shows there now, per byte to decode and upload.
@@ -790,7 +790,7 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
     if (!planChangedSincePublish && !patchesChanged && residencyRevision === lastPublishedResidency) return;
     const nextAtlas = atlas, source = requested, selected = plan;
     const candidate = buildImageryDisplay({
-      leaves: selected.leaves.map(leaf => ({ tile: leaf.tile, imageKey: leaf.imageKey, pagesPerSide: Math.round(Math.sqrt(leaf.pages)), presumedMissing: leaf.presumedMissing })),
+      leaves: selected.leaves.filter(leaf => !leaf.sea).map(leaf => ({ tile: leaf.tile, imageKey: leaf.imageKey, pagesPerSide: Math.round(Math.sqrt(leaf.pages)), presumedMissing: leaf.presumedMissing })),
       coverage: selected.coverage, slotsFor: residency.slotsFor, standardKey: tile => standardKey(source, tile), isMissing: residency.isMissing,
     });
     capped = 0; emptyCells = 0; fallbackPatches = 0; tablesNeeded = 0; let logicalTables = 0;
@@ -823,7 +823,7 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
         // proven table. Missing/coarsened selections may still adopt directly.
         const awaitingDetail = !needsTable && patch.block !== null && patch.boundSource
           && (patch.atlas !== nextAtlas || patch.boundSource !== source)
-          && selected.leaves.some(leaf => !leaf.presumedMissing && !residency.isMissing(leaf.imageKey)
+          && selected.leaves.some(leaf => !leaf.sea && !leaf.presumedMissing && !residency.isMissing(leaf.imageKey)
             && !residency.isResident(leaf.imageKey)
             && leaf.tile.z + Math.round(Math.log2(Math.sqrt(leaf.pages))) > patch.tile.z
             && (tileContains(patch.tile, leaf.tile) || tileContains(leaf.tile, patch.tile)));
@@ -886,7 +886,7 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
       const source = displayed;
       const wasComplete = display !== null;
       display = buildImageryDisplay({
-        leaves: plan.leaves.map(leaf => ({ tile: leaf.tile, imageKey: leaf.imageKey, pagesPerSide: Math.round(Math.sqrt(leaf.pages)), presumedMissing: leaf.presumedMissing })),
+        leaves: plan.leaves.filter(leaf => !leaf.sea).map(leaf => ({ tile: leaf.tile, imageKey: leaf.imageKey, pagesPerSide: Math.round(Math.sqrt(leaf.pages)), presumedMissing: leaf.presumedMissing })),
         coverage: plan.coverage,
         slotsFor: residency.slotsFor,
         standardKey: tile => standardKey(source, tile),
@@ -1051,7 +1051,7 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
     }
     const bindings: LoadedImageryBinding[] = [];
     let visible = 0;
-    for (const patch of patches.values()) if (patch.visible) {
+    for (const patch of patches.values()) if (patch.visible && !options.surface.isSea?.(patch.tile)) {
       visible++;
       if (patch.bound) bindings.push(patch.bound);
     }
@@ -1073,7 +1073,7 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
       distributionView = latestView;
       distributionSurface = surfaceRevision;
     }
-    const draft = measureLoadedImageryDistribution(distributionRegions, bindings, shownPlan.plan.physicalTarget * 2 ** shownPlan.plan.offset);
+    const draft = measureLoadedImageryDistribution(distributionRegions, bindings, shownPlan.plan.physicalTarget * 2 ** shownPlan.plan.offset, options.surface.isSea);
     const incomplete = draft.incomplete || bindings.length < visible;
     loadedDistribution = createDetailDistribution({
       ...draft, kind: "raster", sourceKey, generation: distributionGeneration, incomplete,
@@ -1101,14 +1101,22 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
       // measured from a point describe loading around it, so measure its
       // leaves from the actual view without choosing or requesting more imagery.
       const reusable = shownPlan.viewFootprints && !imageryViewChanged(lastView, latestView) && surfaceRevision === lastSurfaceRevision && current === plan;
-      loadedRegions = reusable ? current.leaves.map(leaf => ({
-        tile: leaf.tile,
-        referenceLevel: leaf.tile.z + Math.log2((leaf.variant === null ? source.tileWidth : source.variants.find(variant => variant.id === leaf.variant)!.width) / 256),
-        footprintPx: leaf.footprintPx,
-        screenArea: leaf.screenArea,
-      })) : measureImageryView({ view: latestView, source, surface: options.surface }, current.leaves.map(leaf => leaf.tile), current.coverage, viewMeasurements).map(region => ({
-        ...region, referenceLevel: region.tile.z + Math.log2(source.tileWidth / 256),
-      }));
+      const imageryLeaves = current.leaves.filter(leaf => !leaf.sea);
+      if (reusable) {
+        loadedRegions = imageryLeaves.map(leaf => ({
+          tile: leaf.tile,
+          referenceLevel: leaf.tile.z + Math.log2((leaf.variant === null ? source.tileWidth : source.variants.find(variant => variant.id === leaf.variant)!.width) / 256),
+          footprintPx: leaf.footprintPx,
+          screenArea: leaf.screenArea,
+        }));
+      } else {
+        const seaKeys = new Set(current.leaves.filter(leaf => leaf.sea).map(leaf => leaf.key));
+        loadedRegions = measureImageryView({ view: latestView, source, surface: options.surface }, current.leaves.map(leaf => leaf.tile), current.coverage, viewMeasurements)
+          .filter(region => !seaKeys.has(`${region.tile.z}/${region.tile.x}/${region.tile.y}`) && !options.surface.isSea?.(region.tile))
+          .map(region => ({
+            ...region, referenceLevel: region.tile.z + Math.log2(source.tileWidth / 256),
+          }));
+      }
       measuredPlan = current;
       measuredView = latestView;
       measuredSurfaceRevision = surfaceRevision;
@@ -1118,8 +1126,8 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
       if (!bindingsChanged) return;
     }
     const bindings: LoadedImageryBinding[] = [];
-    for (const patch of patches.values()) if (patch.visible && patch.bound) bindings.push(patch.bound);
-    loadedTarget = measureLoadedImagery(loadedRegions, bindings, shownPlan.plan.physicalTarget * 2 ** shownPlan.plan.offset);
+    for (const patch of patches.values()) if (patch.visible && patch.bound && !options.surface.isSea?.(patch.tile)) bindings.push(patch.bound);
+    loadedTarget = measureLoadedImagery(loadedRegions, bindings, shownPlan.plan.physicalTarget * 2 ** shownPlan.plan.offset, options.surface.isSea);
     measuredPublish = counters.publishes;
     readoutAt = now();
     syncDistribution();

@@ -1,5 +1,6 @@
 import { PointerEventTypes, Vector3 } from "@babylonjs/core";
 import type { AbstractMesh, GeospatialCamera, Scene } from "@babylonjs/core";
+import { paniniPickCoordinates } from "@foss-earth/renderer/babylon";
 import { DEFAULT_INPUT_RATES } from "../input/inputRates.js";
 import type { PoiDescriptor } from "./types.js";
 
@@ -75,6 +76,21 @@ export function createPoiTracking(
 ): PoiTrackingHandle {
   const dragThresholdPx = options.dragThresholdPx ?? (() => DEFAULT_INPUT_RATES.mouseDragThresholdPx);
   const meshToPoiMap = new Map<AbstractMesh, PoiDescriptor>();
+  function poiFromMesh(mesh: AbstractMesh | null | undefined): PoiDescriptor | null {
+    if (!mesh) return null;
+    const registered = meshToPoiMap.get(mesh);
+    if (registered) return registered;
+    const candidate = mesh.metadata?.poi as PoiDescriptor | undefined;
+    if (candidate && candidate.mesh === mesh && typeof candidate.getPosition === "function") return candidate;
+    return null;
+  }
+  function spritePoiOf(sprite: { metadata?: unknown } | null | undefined): PoiDescriptor | null {
+    const metadata = sprite?.metadata;
+    if (!metadata || typeof metadata !== "object") return null;
+    const candidate = (metadata as { poi?: PoiDescriptor }).poi;
+    if (candidate && typeof candidate.getPosition === "function") return candidate;
+    return null;
+  }
   let currentPoi: PoiDescriptor | null = null;
   let suspended = false;
   let disposed = false;
@@ -166,15 +182,19 @@ export function createPoiTracking(
       const canvasRect = canvas?.getBoundingClientRect();
       const pickX = canvasRect ? event.clientX - canvasRect.left : event.offsetX;
       const pickY = canvasRect ? event.clientY - canvasRect.top : event.offsetY;
-      const pickResult = scene.pick(pickX, pickY);
+      const pickAt = paniniPickCoordinates(scene, pickX, pickY);
+      const pickSprite = typeof scene.pickSprite === "function" ? scene.pickSprite(...pickAt) : null;
+      const spritePoi = pickSprite?.hit ? spritePoiOf(pickSprite.pickedSprite as { metadata?: unknown } | null) : null;
+      if (spritePoi) {
+        enterTracking(spritePoi);
+        return;
+      }
+      const pickResult = scene.pick(...pickAt);
       const pickedMesh = pickResult?.hit ? pickResult.pickedMesh : null;
-
-      if (pickedMesh) {
-        const poi = meshToPoiMap.get(pickedMesh);
-        if (poi) {
-          enterTracking(poi);
-          return;
-        }
+      const poi = poiFromMesh(pickedMesh);
+      if (poi) {
+        enterTracking(poi);
+        return;
       }
 
       // Click on empty space or a non-POI mesh — exit tracking if active
@@ -188,14 +208,12 @@ export function createPoiTracking(
 
   function setPois(pois: PoiDescriptor[]): void {
     if (disposed) return;
+    // A point carried on mesh metadata is not part of this set. Replacing the
+    // layer points must not drop it. A layer point that left the set does.
+    const trackedWasRegistered = !!currentPoi && meshToPoiMap.get(currentPoi.mesh) === currentPoi;
     meshToPoiMap.clear();
-    for (const poi of pois) {
-      meshToPoiMap.set(poi.mesh, poi);
-    }
-    // If the tracked POI was removed from the set, exit cleanly
-    if (currentPoi && !pois.includes(currentPoi)) {
-      exitTracking();
-    }
+    for (const poi of pois) meshToPoiMap.set(poi.mesh, poi);
+    if (trackedWasRegistered && currentPoi && !pois.includes(currentPoi)) exitTracking();
   }
 
   function destroy(): void {

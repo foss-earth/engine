@@ -35,17 +35,22 @@ export interface GeodeticCoord {
  * @param lonRad Geodetic longitude in radians
  * @param altMeters Height above the WGS84 ellipsoid in metres
  */
-export function geodeticToEcef(latRad: number, lonRad: number, altMeters: number): EcefCoord {
+export function geodeticToEcef(latRad: number, lonRad: number, altMeters: number, out?: EcefCoord): EcefCoord {
   const sinLat = Math.sin(latRad);
   const cosLat = Math.cos(latRad);
   const sinLon = Math.sin(lonRad);
   const cosLon = Math.cos(lonRad);
   const N = WGS84_A / Math.sqrt(1 - WGS84_E2 * sinLat * sinLat);
-  return {
-    x: (N + altMeters) * cosLat * cosLon,
-    y: (N + altMeters) * cosLat * sinLon,
-    z: (N * (1 - WGS84_E2) + altMeters) * sinLat,
-  };
+  const x = (N + altMeters) * cosLat * cosLon;
+  const y = (N + altMeters) * cosLat * sinLon;
+  const z = (N * (1 - WGS84_E2) + altMeters) * sinLat;
+  if (out) {
+    out.x = x;
+    out.y = y;
+    out.z = z;
+    return out;
+  }
+  return { x, y, z };
 }
 
 /** The part of geodeticToEcef that depends only on latitude. */
@@ -71,7 +76,7 @@ export function ecefOnParallel(parallel: GeodeticParallel, sinLon: number, cosLo
  * Convert ECEF Cartesian coordinates to geodetic (WGS84).
  * Uses Bowring's non-iterative closed-form method, accurate to ~1 mm.
  */
-export function ecefToGeodetic(x: number, y: number, z: number): GeodeticCoord {
+export function ecefToGeodetic(x: number, y: number, z: number, out?: GeodeticCoord): GeodeticCoord {
   const p = Math.sqrt(x * x + y * y);
   const lonRad = Math.atan2(y, x);
 
@@ -92,6 +97,12 @@ export function ecefToGeodetic(x: number, y: number, z: number): GeodeticCoord {
       ? p / cosLat - N
       : Math.abs(z) / Math.abs(sinLat) - N * (1 - WGS84_E2);
 
+  if (out) {
+    out.latRad = latRad;
+    out.lonRad = lonRad;
+    out.altMeters = altMeters;
+    return out;
+  }
   return { latRad, lonRad, altMeters };
 }
 

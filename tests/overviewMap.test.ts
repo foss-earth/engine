@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createSettingsRegistry } from "@foss-earth/ui/settings";
+import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
 import type { RasterBaseMapSource } from "../src/map/rasterBaseMaps.js";
 import {
   AERONAUTICAL_CHART, createOverviewMap, inverseOrthographic, mercatorX, mercatorY, orthographicPoint, overviewPointToLatLon, planOverview, resolveOverviewSource, sphereRadiusPx, tileUrl,

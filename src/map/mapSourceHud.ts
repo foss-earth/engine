@@ -1,5 +1,5 @@
 import type { MapRuntimeStatus } from "./runtimeContracts.js";
-import type { createExternalLinkIcon } from "@foss-earth/ui/browser";
+import type { createExternalLinkIcon } from "@g-ai/3d-ui/browser";
 import { createMapDetailSlider, type MapDetailSliderHandle, type MapDetailSliderOptions } from "./mapDetailSlider.js";
 
 const googleLogo = new URL("../../assets/providers/google-g.svg", import.meta.url).href;

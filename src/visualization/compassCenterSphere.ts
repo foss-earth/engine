@@ -11,7 +11,8 @@
  * buildings and hills in front still hide it. It never writes depth. Hidden, it
  * is disabled: the frame neither draws it nor culls it.
  */
-import { Color4, Mesh, ShaderLanguage, ShaderMaterial, Vector2, VertexData, type Scene, type Vector3 } from "@babylonjs/core";
+import { Color4, Mesh, ShaderLanguage, ShaderMaterial, Vector2, Vector4, VertexData, type Scene, type Vector3 } from "@babylonjs/core";
+import { PANINI_VERTEX_GLSL, PANINI_VERTEX_WGSL, paniniVertexUniforms } from "@foss-earth/renderer/babylon";
 
 /** Radius on screen, CSS pixels. */
 export const COMPASS_CENTER_SPHERE_RADIUS_PX = 26;
@@ -21,6 +22,7 @@ export const COMPASS_CENTER_SPHERE_OPACITY = 0.22;
 const COLOR: readonly [number, number, number] = [0xfd / 255, 0xe6 / 255, 0x8a / 255];
 
 // In view space, so large-world rendering's eye-relative `world` and `view` keep it exact at any distance from the Earth's center.
+// Under Panini its centre goes where Panini shows it, and it stays round about that.
 const VERTEX = `
 precision highp float;
 attribute vec3 position;
@@ -28,12 +30,15 @@ uniform mat4 world;
 uniform mat4 view;
 uniform mat4 projection;
 uniform vec2 radiusClip;
+uniform vec4 fossPaniniShape;
+uniform vec4 fossPaniniPlane;
 varying vec2 vUV;
+${PANINI_VERTEX_GLSL}
 void main(void) {
   vec3 centre = (view * vec4(world[3].xyz, 1.0)).xyz;
   float depth = length(centre);
   float radius = radiusClip.y * depth / projection[1][1];
-  vec4 clip = projection * vec4(centre * max(0.0, 1.0 - radius / depth), 1.0);
+  vec4 clip = fossPanini(projection * vec4(centre * max(0.0, 1.0 - radius / depth), 1.0), fossPaniniShape, fossPaniniPlane);
   clip.xy += position.xy * radiusClip * clip.w;
   vUV = position.xy;
   gl_Position = clip;
@@ -64,14 +69,18 @@ uniform world : mat4x4<f32>;
 uniform view : mat4x4<f32>;
 uniform projection : mat4x4<f32>;
 uniform radiusClip : vec2<f32>;
+uniform fossPaniniShape : vec4<f32>;
+uniform fossPaniniPlane : vec4<f32>;
 varying vUV : vec2<f32>;
+
+${PANINI_VERTEX_WGSL}
 
 @vertex
 fn main(input : VertexInputs) -> FragmentInputs {
   let centre = (uniforms.view * vec4<f32>(uniforms.world[3].xyz, 1.0)).xyz;
   let depth = length(centre);
   let radius = uniforms.radiusClip.y * depth / uniforms.projection[1][1];
-  var clip = uniforms.projection * vec4<f32>(centre * max(0.0, 1.0 - radius / depth), 1.0);
+  var clip = fossPanini(uniforms.projection * vec4<f32>(centre * max(0.0, 1.0 - radius / depth), 1.0), uniforms.fossPaniniShape, uniforms.fossPaniniPlane);
   clip = vec4<f32>(clip.xy + vertexInputs.position.xy * uniforms.radiusClip * clip.w, clip.zw);
   vertexOutputs.vUV = vertexInputs.position.xy;
   vertexOutputs.position = clip;
@@ -110,7 +119,7 @@ export function createCompassCenterSphere(scene: Scene, canvas: HTMLCanvasElemen
   const material = new ShaderMaterial("compass-center-sphere", scene,
     webGpu ? { vertexSource: VERTEX_WGSL, fragmentSource: FRAGMENT_WGSL } : { vertexSource: VERTEX, fragmentSource: FRAGMENT }, {
       attributes: ["position"],
-      uniforms: ["world", "view", "projection", "radiusClip", "color", "edge"],
+      uniforms: ["world", "view", "projection", "radiusClip", "fossPaniniShape", "fossPaniniPlane", "color", "edge"],
       needAlphaBlending: true,
       shaderLanguage: webGpu ? ShaderLanguage.WGSL : ShaderLanguage.GLSL,
     });
@@ -132,6 +141,7 @@ export function createCompassCenterSphere(scene: Scene, canvas: HTMLCanvasElemen
   void material.forceCompilationAsync(mesh).catch(() => { /* The scene can already be gone. */ });
 
   const radiusClip = new Vector2();
+  const paniniShape = new Vector4(), paniniPlane = new Vector4();
   const color = new Color4(COLOR[0], COLOR[1], COLOR[2], 0);
   let disposed = false;
 
@@ -153,6 +163,9 @@ export function createCompassCenterSphere(scene: Scene, canvas: HTMLCanvasElemen
       if (!mesh.position.equals(point)) mesh.position.copyFrom(point);
       radiusClip.set(2 * COMPASS_CENTER_SPHERE_RADIUS_PX / width, 2 * COMPASS_CENTER_SPHERE_RADIUS_PX / height);
       material.setVector2("radiusClip", radiusClip);
+      const panini = paniniVertexUniforms(scene);
+      material.setVector4("fossPaniniShape", paniniShape.set(panini.shape[0], panini.shape[1], panini.shape[2], panini.shape[3]));
+      material.setVector4("fossPaniniPlane", paniniPlane.set(panini.plane[0], panini.plane[1], panini.plane[2], panini.plane[3]));
       // One device pixel of rim, as a share of the radius.
       material.setFloat("edge", 1 / (COMPASS_CENTER_SPHERE_RADIUS_PX * (scene.getEngine().getRenderHeight() / canvas.clientHeight || 1)));
       color.a = opacity;

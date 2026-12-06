@@ -1,4 +1,5 @@
 import type { AbstractMesh, Scene, Sprite } from "@babylonjs/core";
+import { paniniPickCoordinates } from "@foss-earth/renderer/babylon";
 
 /**
  * What the ground and its tiles record on a mesh. A point of interest has
@@ -42,7 +43,9 @@ export function pickPointMetadata<T = unknown>(
   options: PickPointMetadataOptions = {},
 ): T | null {
   const spritePredicate = options.spritePredicate ?? ((s: Sprite) => s.isPickable);
-  const sr = scene.pickSprite(x, y, spritePredicate);
+  // Under Panini the picture's point shows the rectilinear ray at another place.
+  const [pickX, pickY] = paniniPickCoordinates(scene, x, y);
+  const sr = scene.pickSprite(pickX, pickY, spritePredicate);
   if (sr?.hit && sr.pickedSprite) {
     const meta = (sr.pickedSprite as unknown as { metadata?: unknown }).metadata;
     if (meta !== undefined && meta !== null) return meta as T;
@@ -51,7 +54,7 @@ export function pickPointMetadata<T = unknown>(
 
   const meshPredicate = options.meshPredicate
     ?? ((m: AbstractMesh) => isWorldPointMetadata(m.metadata));
-  const mr = scene.pick(x, y, meshPredicate);
+  const mr = scene.pick(pickX, pickY, meshPredicate);
   if (mr?.hit && mr.pickedMesh?.metadata !== undefined && mr.pickedMesh?.metadata !== null) {
     return mr.pickedMesh.metadata as T;
   }

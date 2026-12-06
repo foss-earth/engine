@@ -1,15 +1,22 @@
-import type { NumberRange, SettingsRegistry } from "@foss-earth/ui/settings";
+import type { NumberRange, SettingsRegistry } from "@g-ai/3d-ui/settings";
 import { DEFAULT_CAMERA_LIMITS, DEFAULT_EYE_CONTACT, type CameraLimits, type EyeContact, type GroundFollow } from "../camera/cameraLimits.js";
 import { DEG_TO_RAD } from "../camera/cameraMath.js";
+import { isFieldOfViewAxis, verticalFovForAxis, type FieldOfViewAxis } from "../camera/fieldOfView.js";
 import type { GlobeIntentRates } from "../input/globeIntentMotion.js";
 import { DEFAULT_INPUT_RATES, type InputRates } from "../input/inputRates.js";
 import { INPUT_RATE_IDS } from "./catalogue/controls.js";
 const numberRange = (value: unknown): value is NumberRange => !!value && typeof value === "object"
   && typeof (value as NumberRange).min === "number" && typeof (value as NumberRange).max === "number";
 /** Pure reads from the one host registry; no default registry or device observation. */
-export function createCameraSettings(settings: Pick<SettingsRegistry, "get">) {
+export function createCameraSettings(settings: Pick<SettingsRegistry, "get" | "has">) {
+  const fieldOfViewAxis = (): FieldOfViewAxis => {
+    const axis = settings.has("camera.fieldOfView.axis") ? settings.get("camera.fieldOfView.axis") : "vertical";
+    return isFieldOfViewAxis(axis) ? axis : "vertical";
+  };
   return {
-    fieldOfViewRad: () => settings.get<number>("camera.fieldOfView") * DEG_TO_RAD,
+    fieldOfViewAxis,
+    /** The camera's vertical field of view for a picture of this aspect (width / height). */
+    fieldOfViewRad: (aspect: number) => verticalFovForAxis(settings.get<number>("camera.fieldOfView") * DEG_TO_RAD, fieldOfViewAxis(), aspect),
     limits(): CameraLimits {
       const pitch = settings.get("camera.pitchLimits"), zoom = settings.get("camera.zoomLimits");
       return { pitchDeg: numberRange(pitch) ? pitch : DEFAULT_CAMERA_LIMITS.pitchDeg,

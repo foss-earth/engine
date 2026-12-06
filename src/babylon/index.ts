@@ -12,6 +12,8 @@ export * from "./imagery/imageryAtlas.js";
 export * from "./imagery/mapTextureLoader.js";
 export * from "./imagery/createImageryRuntime.js";
 export * from "./imagery/imageryMaterialPlugin.js";
+export * from "./imagery/coastlineTexture.js";
+export * from "./imagery/oceanSurfacePlugin.js";
 export * from "./imagery/terrainLightPlugin.js";
 export * from "./createRasterTilesRuntime.js";
 export * from "./createTilesRuntime.js";

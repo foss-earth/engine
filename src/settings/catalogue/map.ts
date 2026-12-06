@@ -6,10 +6,30 @@ import {
   RASTER_DETAIL_ENVELOPE,
   RASTER_DETAIL_STEP,
 } from "../../terrain/mapDetailPolicy.js";
-import type { ParameterSpec } from "@foss-earth/ui/settings";
+import type { ParameterSpec } from "@g-ai/3d-ui/settings";
 
-/** The Map tab's sections, in order. */
+/** Tab id for the globe's Basemap tab (rendered in the UI as `"Basemap"`). */
+export const BASEMAP_TAB = "basemap";
+/** Tab id for the 2D/sphere overview Map tab (rendered in the UI as `"Map"`). */
 export const MAP_TAB = "map";
+
+/** Default ocean coastline buffer (m) past vector land where map tiles are still fetched and blended. */
+export const DEFAULT_OCEAN_COAST_BUFFER_METERS = 10_000;
+
+/** Bounds for `map.ocean.coastBufferMeters`. */
+export const OCEAN_COAST_BUFFER_BOUNDS = { min: 0, max: 100_000 } as const;
+
+/** Default seabed depth cutoff (m below sea level) shallower than which coastal ocean map tiles are still fetched. */
+export const DEFAULT_OCEAN_MIN_FETCH_DEPTH_METERS = 100;
+
+/** Bounds for `map.ocean.minFetchDepthMeters`. */
+export const OCEAN_MIN_FETCH_DEPTH_BOUNDS = { min: 0, max: 500 } as const;
+
+/** Default Beer–Lambert optical water clarity length (m) for shallow-to-deep ocean haze. */
+export const DEFAULT_OCEAN_WATER_CLARITY_METERS = 40;
+
+/** Bounds for `map.ocean.waterClarityMeters`. */
+export const OCEAN_WATER_CLARITY_BOUNDS = { min: 0, max: 200 } as const;
 
 export const MAP_SOURCE_PARAMETERS: readonly ParameterSpec[] = [
   {
@@ -24,7 +44,7 @@ export const MAP_SOURCE_PARAMETERS: readonly ParameterSpec[] = [
     ],
     default: DEFAULT_RASTER_BASE_MAP_ID,
     defaultReason: "USGS imagery with labels needs no key; an app with a Google key makes Google 3D Tiles the default.",
-    home: { tab: MAP_TAB, section: "source", level: "main" },
+    home: { tab: BASEMAP_TAB, section: "source", level: "main" },
     appliesLive: true,
     source: "src/settings/mapRuntimeConfig.ts",
   },
@@ -37,9 +57,71 @@ export const MAP_SOURCE_PARAMETERS: readonly ParameterSpec[] = [
     choices: TERRAIN_SOURCES.map(source => ({ id: source.id, label: source.label })),
     default: TERRAIN_SOURCES[0].id,
     defaultReason: "Mapterhorn serves global terrain without a key.",
-    home: { tab: MAP_TAB, section: "source", level: "main" },
+    home: { tab: BASEMAP_TAB, section: "source", level: "main" },
     appliesLive: true,
     source: "src/terrain/terrainTiles.ts",
+  },
+  {
+    id: "map.ocean",
+    label: "Ocean surface",
+    description: "Render open-ocean areas beyond the vector coastline as a sea-level surface instead of downloading and subdividing ocean map tiles. Flat mode keeps the ocean flat at 0 m ASL and blends coastal imagery into ocean colour by depth without underwater haze or Fresnel shading to save GPU resources.",
+    unit: "none",
+    kind: "choice",
+    choices: [
+      { id: "surface", label: "Sea-level surface" },
+      { id: "flat", label: "Flat (low power)" },
+      { id: "off", label: "Map tiles" },
+    ],
+    default: "surface",
+    defaultReason: "Skips ocean map tile downloads and keeps ocean meshes flat at sea level along the vector coastline.",
+    home: { tab: BASEMAP_TAB, section: "source", level: "main" },
+    appliesLive: true,
+    source: "src/babylon/createRasterTilesRuntime.ts",
+  },
+  {
+    id: "map.ocean.coastBufferMeters",
+    label: "Coastline buffer",
+    description: "Extra distance past the vector coastline where map tiles are still fetched and blended before switching to the sea-level ocean surface.",
+    unit: "m",
+    kind: "number",
+    bounds: () => OCEAN_COAST_BUFFER_BOUNDS,
+    step: 1_000,
+    scale: "linear",
+    default: DEFAULT_OCEAN_COAST_BUFFER_METERS,
+    defaultReason: "10 km preserves coastal shallows and smooth shoreline transitions while skipping open-ocean tile downloads.",
+    home: { tab: BASEMAP_TAB, section: "source", level: "main" },
+    appliesLive: true,
+    source: "src/terrain/coastline/coastlineStore.ts",
+  },
+  {
+    id: "map.ocean.minFetchDepthMeters",
+    label: "Ocean fetch depth",
+    description: "Maximum seabed depth below sea level where coastal ocean map tiles are still fetched when bathymetry is available; deeper water is skipped because water haze hides the seabed.",
+    unit: "m",
+    kind: "number",
+    bounds: () => OCEAN_MIN_FETCH_DEPTH_BOUNDS,
+    step: 10,
+    scale: "linear",
+    default: DEFAULT_OCEAN_MIN_FETCH_DEPTH_METERS,
+    defaultReason: "By 100 m depth, Beer–Lambert water absorption makes the seabed opaque so deeper ocean tiles can be skipped without a visible seam.",
+    home: { tab: BASEMAP_TAB, section: "source", level: "main" },
+    appliesLive: true,
+    source: "src/terrain/coastline/coastlineStore.ts",
+  },
+  {
+    id: "map.ocean.waterClarityMeters",
+    label: "Water clarity",
+    description: "Optical attenuation length for Beer–Lambert underwater haze along coastlines and shallow shelves. 0 m disables water haze for a crisp shoreline cut.",
+    unit: "m",
+    kind: "number",
+    bounds: () => OCEAN_WATER_CLARITY_BOUNDS,
+    step: 5,
+    scale: "linear",
+    default: DEFAULT_OCEAN_WATER_CLARITY_METERS,
+    defaultReason: "40 m matches clear oceanic water: turquoise shallow shelves fade smoothly into opaque deep ocean before 100 m depth.",
+    home: { tab: BASEMAP_TAB, section: "source", level: "main" },
+    appliesLive: true,
+    source: "src/babylon/imagery/oceanSurfacePlugin.ts",
   },
   {
     id: "map.source.googleKey",
@@ -49,7 +131,7 @@ export const MAP_SOURCE_PARAMETERS: readonly ParameterSpec[] = [
     kind: "text",
     default: "",
     defaultReason: "No key is built in; `?gkey=` saves one on this device and leaves the address bar.",
-    home: { tab: MAP_TAB, section: "source", level: "main" },
+    home: { tab: BASEMAP_TAB, section: "source", level: "main" },
     appliesLive: true,
     source: "src/babylon/createTilesRuntime.ts",
     sensitive: true,
@@ -62,7 +144,7 @@ export const MAP_SOURCE_PARAMETERS: readonly ParameterSpec[] = [
     kind: "text",
     default: "",
     defaultReason: "No key is built in. Without one, CARTO answers with an \"API key required\" tile.",
-    home: { tab: MAP_TAB, section: "source", level: "main" },
+    home: { tab: BASEMAP_TAB, section: "source", level: "main" },
     appliesLive: true,
     source: "src/map/rasterBaseMaps.ts",
     sensitive: true,
@@ -92,7 +174,7 @@ export const MAP_DETAIL_PARAMETERS: readonly ParameterSpec[] = [
     track: { reversed: true, ramp: "detail" },
     default: { min: RASTER_DETAIL_ENVELOPE.coarsest, max: RASTER_DETAIL_ENVELOPE.finest },
     defaultReason: "Every offset the imagery selector supports.",
-    home: { tab: MAP_TAB, section: "detail", level: "main" },
+    home: { tab: BASEMAP_TAB, section: "detail", level: "main" },
     appliesLive: true,
     source: "src/shell/mapDetailController.ts",
   },
@@ -109,7 +191,7 @@ export const MAP_DETAIL_PARAMETERS: readonly ParameterSpec[] = [
     track: { reversed: true, ramp: "detail" },
     default: "normal",
     defaultReason: "Normal: one image pixel on about one screen pixel.",
-    home: { tab: MAP_TAB, section: "detail", level: "main" },
+    home: { tab: BASEMAP_TAB, section: "detail", level: "main" },
     appliesLive: true,
     source: "src/shell/mapDetailController.ts",
   },
@@ -125,7 +207,7 @@ export const MAP_DETAIL_PARAMETERS: readonly ParameterSpec[] = [
     track: { ramp: "detail" },
     default: { min: 4, max: 64 },
     defaultReason: "From 4 px, near the finest most devices sustain, to 64 px, where the mesh visibly coarsens.",
-    home: { tab: MAP_TAB, section: "detail", level: "main" },
+    home: { tab: BASEMAP_TAB, section: "detail", level: "main" },
     appliesLive: true,
     source: "src/shell/mapDetailController.ts",
   },
@@ -145,7 +227,7 @@ export const MAP_DETAIL_PARAMETERS: readonly ParameterSpec[] = [
     track: { ramp: "detail" },
     default: 32,
     defaultReason: "32 px, coarser than the 20 px Google's tiles plugin recommends: fewer tiles to load and draw. Tried on the flight on 8 November 2026 and kept for speed.",
-    home: { tab: MAP_TAB, section: "detail", level: "main" },
+    home: { tab: BASEMAP_TAB, section: "detail", level: "main" },
     appliesLive: true,
     source: "src/shell/mapDetailController.ts",
   },
@@ -161,7 +243,7 @@ export const MAP_DETAIL_PARAMETERS: readonly ParameterSpec[] = [
     track: { ramp: "detail" },
     default: { min: 2, max: 16 },
     defaultReason: "From 2 px, Cesium's default for terrain, to 16 px, where relief visibly flattens.",
-    home: { tab: MAP_TAB, section: "detail", level: "main" },
+    home: { tab: BASEMAP_TAB, section: "detail", level: "main" },
     appliesLive: true,
     source: "src/babylon/createRasterTilesRuntime.ts",
   },
@@ -177,7 +259,7 @@ export const MAP_DETAIL_PARAMETERS: readonly ParameterSpec[] = [
     track: { ramp: "detail" },
     default: 4,
     defaultReason: "About the error terrain showed under the camera before this became a setting.",
-    home: { tab: MAP_TAB, section: "detail", level: "main" },
+    home: { tab: BASEMAP_TAB, section: "detail", level: "main" },
     appliesLive: true,
     source: "src/babylon/createRasterTilesRuntime.ts",
   },
@@ -189,7 +271,7 @@ export const MAP_DETAIL_PARAMETERS: readonly ParameterSpec[] = [
     kind: "boolean",
     default: true,
     defaultReason: "Finer imagery on coarse relief looks wrong, and coarser imagery rarely needs fine relief.",
-    home: { tab: MAP_TAB, section: "detail", level: "main" },
+    home: { tab: BASEMAP_TAB, section: "detail", level: "main" },
     appliesLive: true,
     source: "src/babylon/createRasterTilesRuntime.ts",
   },
@@ -205,7 +287,7 @@ export const MAP_DETAIL_PARAMETERS: readonly ParameterSpec[] = [
     ],
     default: "distribution",
     defaultReason: "The rail shows how many visible tiles sit at each detail. I-beam keeps the previous marker.",
-    home: { tab: MAP_TAB, section: "detail", level: "main" },
+    home: { tab: BASEMAP_TAB, section: "detail", level: "main" },
     appliesLive: true,
     source: "src/map/mapDetailSlider.ts",
   },
@@ -221,7 +303,7 @@ export const MAP_DETAIL_PARAMETERS: readonly ParameterSpec[] = [
     ],
     default: "atlas",
     defaultReason: "Released with the evidence in validation/evidence/map-detail/; per-tile imagery is the rollback.",
-    home: { tab: MAP_TAB, section: "detail", level: "all" },
+    home: { tab: BASEMAP_TAB, section: "detail", level: "all" },
     appliesLive: false,
     source: "src/babylon/createRasterTilesRuntime.ts",
   },
@@ -238,7 +320,7 @@ export const MAP_DETAIL_PARAMETERS: readonly ParameterSpec[] = [
     ],
     default: "view",
     defaultReason: "What the camera sees costs the least memory and bandwidth.",
-    home: { tab: MAP_TAB, section: "detail", level: "main" },
+    home: { tab: BASEMAP_TAB, section: "detail", level: "main" },
     appliesLive: true,
     source: "src/terrain/imagery/imagerySelector.ts",
   },
@@ -252,7 +334,7 @@ export const MAP_DETAIL_PARAMETERS: readonly ParameterSpec[] = [
     dynamicChoices: true,
     default: "orbit-target",
     defaultReason: "The point the camera turns around.",
-    home: { tab: MAP_TAB, section: "detail", level: "main" },
+    home: { tab: BASEMAP_TAB, section: "detail", level: "main" },
     appliesLive: true,
     source: "src/settings/cameraSettings.ts",
   },
@@ -267,7 +349,7 @@ export const MAP_DETAIL_PARAMETERS: readonly ParameterSpec[] = [
     step: 0.05,
     default: 10_000,
     defaultReason: "A starting value; the reading beside it estimates the imagery pages it implies.",
-    home: { tab: MAP_TAB, section: "detail", level: "main" },
+    home: { tab: BASEMAP_TAB, section: "detail", level: "main" },
     appliesLive: true,
     source: "src/terrain/imagery/imagerySelector.ts",
   },
@@ -279,7 +361,7 @@ export const MAP_DETAIL_PARAMETERS: readonly ParameterSpec[] = [
     kind: "boolean",
     default: true,
     defaultReason: "Nothing near the focus point can see it.",
-    home: { tab: MAP_TAB, section: "detail", level: "all" },
+    home: { tab: BASEMAP_TAB, section: "detail", level: "all" },
     appliesLive: true,
     source: "src/terrain/imagery/imagerySelector.ts",
   },
@@ -296,7 +378,7 @@ export const MAP_DETAIL_PARAMETERS: readonly ParameterSpec[] = [
     track: { reversed: true, ramp: "detail" },
     default: "detail",
     defaultReason: "The region asks for what the Detail setting asks for.",
-    home: { tab: MAP_TAB, section: "detail", level: "all" },
+    home: { tab: BASEMAP_TAB, section: "detail", level: "all" },
     appliesLive: true,
     source: "src/babylon/imagery/createImageryRuntime.ts",
   },
@@ -313,7 +395,7 @@ export const MAP_DETAIL_PARAMETERS: readonly ParameterSpec[] = [
     track: { ramp: "detail" },
     default: "detail",
     defaultReason: "The region asks for what the Detail setting asks for.",
-    home: { tab: MAP_TAB, section: "detail", level: "all" },
+    home: { tab: BASEMAP_TAB, section: "detail", level: "all" },
     appliesLive: true,
     source: "src/babylon/createTilesRuntime.ts",
   },
@@ -329,7 +411,7 @@ export const MAP_DETAIL_PARAMETERS: readonly ParameterSpec[] = [
     ],
     default: "camera",
     defaultReason: "The camera is where the mesh is seen from.",
-    home: { tab: MAP_TAB, section: "detail", level: "main" },
+    home: { tab: BASEMAP_TAB, section: "detail", level: "main" },
     appliesLive: true,
     source: "src/babylon/createTilesRuntime.ts",
   },
@@ -345,7 +427,7 @@ export const MAP_DETAIL_PARAMETERS: readonly ParameterSpec[] = [
     ],
     default: "focus",
     defaultReason: "Turning or tilting the camera around the point it looks at should not reload the map.",
-    home: { tab: MAP_TAB, section: "detail", level: "main" },
+    home: { tab: BASEMAP_TAB, section: "detail", level: "main" },
     appliesLive: true,
     source: "src/terrain/imagery/imagerySelector.ts",
   },
@@ -375,7 +457,7 @@ export const OVERVIEW_MAP_PARAMETERS: readonly ParameterSpec[] = [
     ],
     default: OVERVIEW_PROVIDER_CHARTS,
     defaultReason: "The Map tab opens on aeronautical charts. The globe keeps its own basemap.",
-    home: { tab: "overview", section: "source", level: "main" },
+    home: { tab: MAP_TAB, section: "source", level: "main" },
     appliesLive: true,
     source: "src/map/overviewMap.ts",
   },
@@ -391,7 +473,7 @@ export const OVERVIEW_MAP_PARAMETERS: readonly ParameterSpec[] = [
     ],
     default: OVERVIEW_PROJECTION_SPHERE,
     defaultReason: "The Map tab opens on a globe. The same chart tiles are draped on it; 2D is the flat map.",
-    home: { tab: "overview", section: "source", level: "main" },
+    home: { tab: MAP_TAB, section: "source", level: "main" },
     appliesLive: true,
     source: "src/map/overviewMap.ts",
   },

@@ -161,6 +161,8 @@ export interface TerrainSelectionInput {
   previous: { split: ReadonlySet<string>; leaves: ReadonlySet<string> } | null;
   /** The lowest and highest heights a tile may have, in metres. */
   boundsFor(tile: TileId): { min: number; max: number };
+  /** True when the tile's known elevation is constant (e.g. ocean or flat lake), so only ellipsoid curvature error applies. */
+  flatFor?(tile: TileId): boolean;
   /** Opt-in: Keep tiles directly under the camera eye refined so safe-space checks have fine elevation. */
   robustOrbitLOD?: boolean;
   proximity?: TerrainProximityConfig;
@@ -624,10 +626,12 @@ export function selectTerrain(input: TerrainSelectionInput): TerrainSelection {
       result.inFrustum = true; result.distanceMeters = region.priority; }
     if (!view || pixelAngle <= 0) return result;
     prepareTileGeometry(tile, key);
-    const error = geometrySlot < 0 ? terrainTileErrorMeters(tile, input.segments, input.errorPerSpacing)
-      : input.errorPerSpacing * geometryWidths[geometrySlot] / input.segments;
     const span = geometrySlot < 0 ? tileAngularSpan(tile) : geometrySpans[geometrySlot];
     const lift = geometrySlot < 0 ? sagittaMeters(span / 2) : geometryLifts[geometrySlot];
+    const flat = input.flatFor?.(tile) === true;
+    const error = flat ? sagittaMeters(span / Math.max(1, input.segments))
+      : geometrySlot < 0 ? terrainTileErrorMeters(tile, input.segments, input.errorPerSpacing)
+        : input.errorPerSpacing * geometryWidths[geometrySlot] / input.segments;
 
     if (proximity || focus?.mode !== "around") {
       const low = lowestGround(bounds, cameraGeo!.altMeters);

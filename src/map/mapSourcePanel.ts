@@ -1,7 +1,8 @@
 import type { RasterBaseMapSource } from "./rasterBaseMaps.js";
 import type { TerrainSource } from "../terrain/terrainGrid.js";
-import type { SettingsRegistry } from "@foss-earth/ui/settings";
-import type { checkChoice, createChoiceGroup, createChoiceNote, createHelpTooltip, createIconButton, Choice, appendHostSections, createParameterSection, createSectionsElement, ParameterSectionOptions } from "@foss-earth/ui/browser";
+import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { checkChoice, createChoiceGroup, createChoiceNote, createHelpTooltip, createIconButton, Choice, appendHostSections, createParameterSection, createSectionsElement, ParameterSectionOptions } from "@g-ai/3d-ui/browser";
+import { BASEMAP_TAB } from "../settings/catalogue/map.js";
 import { createMapCacheSection, type MapCacheSectionPorts } from "./mapCacheSection.js";
 import { MAP_DETAIL_PARAMETER_IDS, type MapDetailController } from "./mapDetailController.js";
 import { createMapDetailPanel, type MapDetailPanelHandle } from "./mapDetailPanel.js";
@@ -51,8 +52,8 @@ export interface MapSourcePanelHandle {
   destroy(): void;
 }
 
-/** The Map tab's own sections; hosts' sections for the tab follow them. */
-const MAP_SECTIONS = ["source", "detail", "auto", "loading", "selection", "terrain-selection"] as const;
+/** The Basemap tab's own sections; hosts' sections for the tab follow them. */
+const BASEMAP_SECTIONS = ["source", "detail", "auto", "loading", "selection", "terrain-selection"] as const;
 
 function formatBasemapWarning(status: MapSourceStatus): string | null {
   const raw = status.lastError?.trim();
@@ -70,7 +71,7 @@ function formatBasemapWarning(status: MapSourceStatus): string | null {
 }
 
 /**
- * The contents of the Map tab, one collapsible section per group: Source (a
+ * The contents of the Basemap tab, one collapsible section per group: Source (a
  * 3D basemap, which brings its own terrain, or a 2D basemap draped over the
  * chosen elevation provider, and their keys), Detail, Loading and memory, and
  * any section a host's parameters are homed in.
@@ -109,33 +110,33 @@ export function createMapSourcePanel(options: MapSourcePanelOptions): MapSourceP
   warning.hidden = true;
   sourceChoices.append(warning);
   const element = sourceChoices;
-  const sourceSection = createParameterSection(settings, { document, refresh: options.refresh, panelStorage: options.panelStorage, tab: "map", section: "source", main: sourceChoices, covers: ["map.source.basemap", "map.source.elevation"] });
+  const sourceSection = createParameterSection(settings, { document, refresh: options.refresh, panelStorage: options.panelStorage, tab: BASEMAP_TAB, section: "source", main: sourceChoices, covers: ["map.source.basemap", "map.source.elevation"] });
   const detail: MapDetailPanelHandle | null = options.detail ? createMapDetailPanel(options.detail, { ...options.detailPanel, document, heading: false, createChoiceGroup, createHelpTooltip, createIconButton }) : null;
   const detailSection = createParameterSection(settings, { document, refresh: options.refresh, panelStorage: options.panelStorage,
-    tab: "map",
+    tab: BASEMAP_TAB,
     section: "detail",
     main: detail?.element,
     covers: detail ? Object.values(MAP_DETAIL_PARAMETER_IDS).flatMap(ids => [ids.range, ids.default]) : [],
   });
   // The budgets first, each beside what it bounds; then what the tile cache holds.
   const cache = createMapCacheSection({ ...options.cache, document, refresh: options.refresh, createHelpTooltip, createIconButton });
-  const loading = createParameterSection(settings, { document, refresh: options.refresh, panelStorage: options.panelStorage, tab: "map", section: "loading", footer: cache.element });
+  const loading = createParameterSection(settings, { document, refresh: options.refresh, panelStorage: options.panelStorage, tab: BASEMAP_TAB, section: "loading", footer: cache.element });
   // What each section is for is behind the ? at the end of its title.
-  const selection = createParameterSection(settings, { document, refresh: options.refresh, panelStorage: options.panelStorage, tab: "map", section: "selection" });
-  const auto = createParameterSection(settings, { document, refresh: options.refresh, panelStorage: options.panelStorage, tab: "map", section: "auto" });
-  const terrainSelection = createParameterSection(settings, { document, refresh: options.refresh, panelStorage: options.panelStorage, tab: "map", section: "terrain-selection" });
+  const selection = createParameterSection(settings, { document, refresh: options.refresh, panelStorage: options.panelStorage, tab: BASEMAP_TAB, section: "selection" });
+  const auto = createParameterSection(settings, { document, refresh: options.refresh, panelStorage: options.panelStorage, tab: BASEMAP_TAB, section: "auto" });
+  const terrainSelection = createParameterSection(settings, { document, refresh: options.refresh, panelStorage: options.panelStorage, tab: BASEMAP_TAB, section: "terrain-selection" });
   const sections = createSectionsElement([
-    { id: "map.source", title: settings.getSectionTitle("map", "source"), element: sourceSection.element, defaultOpen: true },
-    { id: "map.detail", title: settings.getSectionTitle("map", "detail"), element: detailSection.element, defaultOpen: true },
-    { id: "map.auto", title: settings.getSectionTitle("map", "auto"), element: auto.element, defaultOpen: false,
+    { id: "map.source", title: settings.getSectionTitle(BASEMAP_TAB, "source"), element: sourceSection.element, defaultOpen: true },
+    { id: "map.detail", title: settings.getSectionTitle(BASEMAP_TAB, "detail"), element: detailSection.element, defaultOpen: true },
+    { id: "map.auto", title: settings.getSectionTitle(BASEMAP_TAB, "auto"), element: auto.element, defaultOpen: false,
       help: "When frames take longer than the goal, 2D basemap detail may coarsen, a step at a time, toward the coarse end of the ranges in Detail, and return once frames are fast again. It never goes finer than you asked for." },
-    { id: "map.loading", title: settings.getSectionTitle("map", "loading"), element: loading.element, defaultOpen: false },
-    { id: "map.selection", title: settings.getSectionTitle("map", "selection"), element: selection.element, defaultOpen: false,
+    { id: "map.loading", title: settings.getSectionTitle(BASEMAP_TAB, "loading"), element: loading.element, defaultOpen: false },
+    { id: "map.selection", title: settings.getSectionTitle(BASEMAP_TAB, "selection"), element: selection.element, defaultOpen: false,
       help: "How 2D imagery is chosen as the view moves: when a region refines or coarsens, and what stands in while finer imagery loads. The values are the selector's starting calibration." },
-    { id: "map.terrain-selection", title: settings.getSectionTitle("map", "terrain-selection"), element: terrainSelection.element, defaultOpen: false,
+    { id: "map.terrain-selection", title: settings.getSectionTitle(BASEMAP_TAB, "terrain-selection"), element: terrainSelection.element, defaultOpen: false,
       help: "Terrain refines while its projected error exceeds the detail target. Robust orbit LOD adds independent nearby-ground detail for raster basemaps and Google 3D Tiles, with anchor, motion lookahead, view weighting and safety-core controls." },
   ], { document, storage: options.panelStorage });
-  const hostSections = appendHostSections(settings, "map", sections, MAP_SECTIONS, { document, panelStorage: options.panelStorage, refresh: options.refresh });
+  const hostSections = appendHostSections(settings, BASEMAP_TAB, sections, BASEMAP_SECTIONS, { document, panelStorage: options.panelStorage, refresh: options.refresh });
 
   let shown: string | null = null;
   const update = (status: MapSourceStatus): void => {

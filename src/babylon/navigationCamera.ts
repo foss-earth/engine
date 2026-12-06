@@ -1,6 +1,6 @@
 import { Vector2, Vector3, ComputeYawPitchFromLookAtToRef, type GeospatialCamera, type Scene } from "@babylonjs/core";
 import type { RenderScheduler } from "@foss-earth/renderer";
-import type { SettingsRegistry } from "@foss-earth/ui/settings";
+import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
 import { CameraController } from "./cameraState.js";
 import { ecefToGeodetic, RAD_TO_DEG } from "../camera/cameraMath.js";
 import { withinTilt, orbitCenterOnSight, orbitGlideRates, type GlideVec3 } from "../camera/cameraGlide.js";

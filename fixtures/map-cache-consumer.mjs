@@ -6,7 +6,7 @@ import { createElement, act } from "react";
 import { createMapCache } from "@foss-earth/engine/browser";
 import { MapCachePanel } from "@foss-earth/engine/react";
 import { createMapCachePresentationPolicy, MAP_CACHE_PRESENTATION_PARAMETERS } from "@foss-earth/engine/settings";
-import { createSettingsRegistry } from "@foss-earth/ui/settings";
+import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
 
 const dom = new JSDOM("<!doctype html><div id='host'></div>"), globals = { window: dom.window, document: dom.window.document, navigator: dom.window.navigator, IS_REACT_ACT_ENVIRONMENT: true };
 const previous = Object.entries(globals).map(([name]) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);

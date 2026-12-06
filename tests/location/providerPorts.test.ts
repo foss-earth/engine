@@ -1,7 +1,7 @@
 import { expect,it,vi } from "vitest";
 import { createLocationLookupCache,createLocationLookupTransport,createLocationSearchTuning } from "../../src/location-provider.js";
 import { LOCATION_LOOKUP_PARAMETERS } from "../../src/settings/catalogue/locationLookup.js";
-import { createSettingsRegistry } from "@foss-earth/ui/settings";
+import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
 
 it("uses the one host registry live and keeps the Location search homes, units and defaults", () => {
   const settings = createSettingsRegistry({ storage: null });settings.register(LOCATION_LOOKUP_PARAMETERS);

@@ -123,18 +123,18 @@ describe("terrain light", () => {
   it("leaves the shader untouched without a light, and declares its uniforms in both shader languages", () => {
     const target = scene();
     const plugin = new TerrainLightMaterialPlugin(new StandardMaterial("terrain", target));
-    const defines = { TERRAIN_LIGHT: true, TERRAIN_LIGHT_PER_POINT: true, TERRAIN_NIGHT_LIGHTS: true };
+    const defines = { TERRAIN_LIGHT: true, TERRAIN_LIGHT_PER_POINT: true, TERRAIN_NIGHT_LIGHTS: true, TERRAIN_LIGHT_LIT: true, TERRAIN_AERIAL_PERSPECTIVE: true };
     plugin.prepareDefines(defines as never);
-    expect(defines).toEqual({ TERRAIN_LIGHT: false, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false });
+    expect(defines).toEqual({ TERRAIN_LIGHT: false, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: false, TERRAIN_AERIAL_PERSPECTIVE: false });
     setTerrainLighting(target, lighting());
     setTerrainLocalLights(target, [{ position: [0, 0, 0], direction: [0, -1, 0], cosInner: 0.9, cosOuter: 0.8, factor: [1, 1, 1] }]);
     plugin.prepareDefines(defines as never);
-    expect(defines).toEqual({ TERRAIN_LIGHT: true, TERRAIN_LIGHT_PER_POINT: true, TERRAIN_NIGHT_LIGHTS: false });
+    expect(defines).toEqual({ TERRAIN_LIGHT: true, TERRAIN_LIGHT_PER_POINT: true, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: false, TERRAIN_AERIAL_PERSPECTIVE: false });
 
     expect(plugin.getCustomCode("vertex")).toBeNull();
     for (const language of [ShaderLanguage.GLSL, ShaderLanguage.WGSL]) {
       const code = plugin.getCustomCode("fragment", language)!;
-      expect(Object.keys(code).sort()).toEqual(["CUSTOM_FRAGMENT_DEFINITIONS", "CUSTOM_FRAGMENT_UPDATE_DIFFUSE"]);
+      expect(Object.keys(code).sort()).toEqual(["CUSTOM_FRAGMENT_BEFORE_FOG", "CUSTOM_FRAGMENT_DEFINITIONS", "CUSTOM_FRAGMENT_UPDATE_DIFFUSE"]);
       // All of it inside the define: without a light the shader is as it was.
       for (const text of Object.values(code)) {
         expect(text.startsWith("#ifdef TERRAIN_LIGHT\n")).toBe(true);
@@ -286,24 +286,45 @@ describe("terrain light", () => {
     for (const code of [walked, indexed, wgsl]) expect(code).not.toContain("TERRAIN_LOCAL_LIGHTS");
   });
 
-  it("puts unlit materials from a source such as Google 3D Tiles under the light once, and leaves lit ones to the scene's lights", () => {
+  it("attaches terrain lighting once to unlit materials and lit PBR terrain materials, and grounds lit PBR when surfaceLit is set", () => {
     const target = scene();
     const unlit = new PBRMaterial("unlit tile", target);
     unlit.unlit = true;
     const unlitStandard = new StandardMaterial("unlit standard", target);
     unlitStandard.disableLighting = true;
     const lit = new PBRMaterial("lit tile", target);
+    const litStandard = new StandardMaterial("lit standard", target);
     expect(isUnlitMaterial(unlit)).toBe(true);
     expect(isUnlitMaterial(unlitStandard)).toBe(true);
     expect(isUnlitMaterial(lit)).toBe(false);
-    expect(isUnlitMaterial(new StandardMaterial("lit standard", target))).toBe(false);
+    expect(isUnlitMaterial(litStandard)).toBe(false);
 
     expect(followTerrainLight(unlit)).toBe(true);
     expect(followTerrainLight(unlit)).toBe(false);
     expect(followTerrainLight(unlitStandard)).toBe(true);
+    expect(followTerrainLight(lit)).toBe(true);
     expect(followTerrainLight(lit)).toBe(false);
+    expect(followTerrainLight(litStandard)).toBe(false);
     expect(unlit.pluginManager?.getPlugin("TerrainLight")).toBeInstanceOf(TerrainLightMaterialPlugin);
-    expect(lit.pluginManager?.getPlugin("TerrainLight") ?? null).toBeNull();
+    const litPlugin = lit.pluginManager?.getPlugin("TerrainLight") as InstanceType<typeof TerrainLightMaterialPlugin>;
+    expect(litPlugin).toBeInstanceOf(TerrainLightMaterialPlugin);
+
+    // Without surfaceLit, lit PBR stays untouched (TERRAIN_LIGHT and TERRAIN_LIGHT_LIT both false).
+    const defines = { TERRAIN_LIGHT: false, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: false, TERRAIN_AERIAL_PERSPECTIVE: false };
+    setTerrainLighting(target, lighting());
+    litPlugin.prepareDefines(defines as never);
+    expect(defines).toEqual({ TERRAIN_LIGHT: false, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: false, TERRAIN_AERIAL_PERSPECTIVE: false });
+
+    // With surfaceLit, lit PBR enables TERRAIN_LIGHT_LIT and emits surface-anchored GLSL + WGSL lighting.
+    setTerrainLighting(target, lighting({
+      surfaceLit: { directDirection: [0, 0, 1], directColor: [2, 2, 2], skyColor: [0.3, 0.4, 0.5], groundColor: [0.1, 0.1, 0.1], localLightScale: 1 },
+    }));
+    litPlugin.prepareDefines(defines as never);
+    expect(defines).toEqual({ TERRAIN_LIGHT: true, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: true, TERRAIN_AERIAL_PERSPECTIVE: false });
+    expect(litPlugin.getCustomCode("fragment", ShaderLanguage.GLSL)!.CUSTOM_FRAGMENT_BEFORE_FINALCOLORCOMPOSITION)
+      .toContain("terrainSurfaceDirect.rgb");
+    expect(litPlugin.getCustomCode("fragment", ShaderLanguage.WGSL)!.CUSTOM_FRAGMENT_BEFORE_FINALCOLORCOMPOSITION)
+      .toContain("uniforms.terrainSurfaceDirect.rgb");
   });
 
   it("knows Babylon's PBR materials, and classes derived from them, by name without importing them", () => {
@@ -355,7 +376,7 @@ describe("terrain light", () => {
     expect(defines.TERRAIN_NIGHT_LIGHTS).toBe(false);
     const samplers: string[] = [];
     plugin.getSamplers(samplers);
-    expect(samplers).toEqual(["terrainNightMap"]);
+    expect(samplers).toEqual(["terrainNightMap", "terrainAerialLut"]);
   });
 
   it("adds the lamps' light to the factor and the satellite's picture after it, in both shader languages", () => {
@@ -365,6 +386,9 @@ describe("terrain light", () => {
     const glsl = standard.getCustomCode("fragment", ShaderLanguage.GLSL)!;
     expect(glsl.CUSTOM_FRAGMENT_UPDATE_DIFFUSE).toContain(`#ifdef TERRAIN_NIGHT_LIGHTS
 float terrainNight = terrainNightRadiance(vPositionW);
+#ifdef TERRAIN_OCEAN_MASK
+terrainNight *= (1.0 - terrainOceanMaskFactor);
+#endif
 baseColor.rgb = pow(pow(baseColor.rgb, vec3(2.2)) * (terrainLightAt(vPositionW) + terrainNight * terrainNightLight.rgb) + terrainNight * terrainNightPicture.rgb, vec3(${1 / 2.2}));
 #else`);
     // Without night lights, the shader is as it was.
@@ -372,7 +396,7 @@ baseColor.rgb = pow(pow(baseColor.rgb, vec3(2.2)) * (terrainLightAt(vPositionW) 
     expect(pbr.getCustomCode("fragment", ShaderLanguage.GLSL)!.CUSTOM_FRAGMENT_BEFORE_LIGHTS)
       .toContain("surfaceAlbedo = surfaceAlbedo * (terrainLightAt(vPositionW) + terrainNight * terrainNightLight.rgb) + terrainNight * terrainNightPicture.rgb;");
     const wgsl = standard.getCustomCode("fragment", ShaderLanguage.WGSL)!;
-    expect(wgsl.CUSTOM_FRAGMENT_UPDATE_DIFFUSE).toContain("let terrainNight = terrainNightRadiance(fragmentInputs.vPositionW);");
+    expect(wgsl.CUSTOM_FRAGMENT_UPDATE_DIFFUSE).toContain("var terrainNight = terrainNightRadiance(fragmentInputs.vPositionW);");
     expect(wgsl.CUSTOM_FRAGMENT_UPDATE_DIFFUSE).toContain("+ terrainNight * uniforms.terrainNightPicture.rgb, vec3f(");
     expect(pbr.getCustomCode("fragment", ShaderLanguage.WGSL)!.CUSTOM_FRAGMENT_BEFORE_LIGHTS)
       .toContain("surfaceAlbedo = surfaceAlbedo * (terrainLightAt(fragmentInputs.vPositionW) + terrainNight * uniforms.terrainNightLight.rgb) + terrainNight * uniforms.terrainNightPicture.rgb;");
@@ -564,5 +588,69 @@ baseColor.rgb = pow(pow(baseColor.rgb, vec3(2.2)) * (terrainLightAt(vPositionW) 
     // Without a switch, as from a sky that has none, they are on even by day.
     const always = lighting({ ambient: [0, 0, 0], table: dark, night: NIGHT });
     expect(terrainLightFactor(always, [], pointUnderSun(30), 10.5)[0]).toBeCloseTo(1, 9);
+  });
+
+  it("enables TERRAIN_AERIAL_PERSPECTIVE only when aerial is set, injects GLSL and WGSL at CUSTOM_FRAGMENT_BEFORE_FOG, and updates uniforms without recompile", () => {
+    const target = scene();
+    const standard = new StandardMaterial("terrain-ap", target);
+    const stdPlugin = new TerrainLightMaterialPlugin(standard);
+    const pbr = new PBRMaterial("pbr-ap", target);
+    pbr.unlit = true;
+    const pbrPlugin = new TerrainLightMaterialPlugin(pbr);
+    const dirty = vi.spyOn(stdPlugin, "markAllDefinesAsDirty");
+    const fakeTex = {} as never;
+    const aerial = {
+      lutTexture: fakeTex,
+      eyePosition: [0, 0, 15_000_000] as const,
+      eyeRadiusMeters: 15_000_000,
+      eyeUp: [0, 0, 1] as const,
+      sunDirection: [0, 1, 0] as const,
+      params: [14_800_000, -0.9, 10, 1] as const,
+    };
+
+    setTerrainLighting(target, lighting());
+    dirty.mockClear();
+    // Turning aerial on recompiles once.
+    setTerrainLighting(target, lighting({ aerial }));
+    expect(dirty).toHaveBeenCalledTimes(1);
+    const defines = { TERRAIN_LIGHT: false, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: false, TERRAIN_AERIAL_PERSPECTIVE: false };
+    stdPlugin.prepareDefines(defines as never);
+    expect(defines.TERRAIN_AERIAL_PERSPECTIVE).toBe(true);
+    pbrPlugin.prepareDefines(defines as never);
+    expect(defines.TERRAIN_AERIAL_PERSPECTIVE).toBe(true);
+
+    // The view's physical eye and the LUT's sample radius are separate uniforms.
+    const buffer = { updateFloat4: vi.fn(), updateFloatArray: vi.fn(), setTexture: vi.fn() };
+    stdPlugin.bindForSubMesh(buffer as unknown as UniformBuffer);
+    expect(buffer.updateFloat4).toHaveBeenCalledWith("terrainAerialEye", 0, 0, 15_000_000, 15_000_000);
+    expect(buffer.updateFloat4).toHaveBeenCalledWith("terrainAerialParams", 14_800_000, -0.9, 10, 1);
+
+    // Moving away from the baked radius neither replaces the texture nor recompiles the effect.
+    setTerrainLighting(target, lighting({ aerial: { ...aerial, eyeRadiusMeters: 15_050_000 } }));
+    stdPlugin.bindForSubMesh(buffer as unknown as UniformBuffer);
+    expect(buffer.updateFloat4).toHaveBeenCalledWith("terrainAerialEye", 0, 0, 15_000_000, 15_050_000);
+    expect(dirty).toHaveBeenCalledTimes(1);
+
+    // GLSL & WGSL inject terrainApplyAerial in CUSTOM_FRAGMENT_BEFORE_FOG for both StandardMaterial and PBRMaterial.
+    expect(stdPlugin.getCustomCode("fragment", ShaderLanguage.GLSL)!.CUSTOM_FRAGMENT_BEFORE_FOG).toContain("terrainApplyAerial");
+    expect(stdPlugin.getCustomCode("fragment", ShaderLanguage.WGSL)!.CUSTOM_FRAGMENT_BEFORE_FOG).toContain("terrainApplyAerial");
+    expect(pbrPlugin.getCustomCode("fragment", ShaderLanguage.GLSL)!.CUSTOM_FRAGMENT_BEFORE_FOG).toContain("finalColor.rgb = terrainApplyAerial");
+    expect(pbrPlugin.getCustomCode("fragment", ShaderLanguage.WGSL)!.CUSTOM_FRAGMENT_BEFORE_FOG).toContain("terrainApplyAerial(finalColor.rgb");
+
+    const samplers: string[] = [];
+    stdPlugin.getSamplers(samplers);
+    expect(samplers).toContain("terrainAerialLut");
+
+    // Both GLSL and WGSL march the static 64×64 atmosphere atlas with analytic
+    // Earth shadow gating and blend toward the smooth orbital reference surface above 100-300 km.
+    const glslDefs = stdPlugin.getCustomCode("fragment", ShaderLanguage.GLSL)!.CUSTOM_FRAGMENT_DEFINITIONS!;
+    const wgslDefs = stdPlugin.getCustomCode("fragment", ShaderLanguage.WGSL)!.CUSTOM_FRAGMENT_DEFINITIONS!;
+    for (const defs of [glslDefs, wgslDefs]) {
+      expect(defs).toContain("aerialExpSlabMean");
+      expect(defs).toContain("sinTheta");
+      expect(defs).toContain("shadowCos");
+      expect(defs).toContain("referenceWeight");
+      expect(defs).toContain("smoothstep(6471000.0, 6671000.0, liveRadius)");
+    }
   });
 });

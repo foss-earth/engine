@@ -1,5 +1,5 @@
 import type { AbstractMesh, Matrix, Scene, TransformNode } from "@babylonjs/core";
-import type { SettingsRegistry } from "@foss-earth/ui/settings";
+import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
 import type { RendererSelection, BabylonRendererLifecycle, FrameProfileSession } from "@foss-earth/renderer/babylon";
 import type { SkyRuntime } from "@foss-earth/sky/babylon";
 import type { NavigationHost } from "../navigation/navigationLease.js";
@@ -10,6 +10,7 @@ import type { TerrainPerformanceCapture } from "../terrain/terrainPerformanceCap
 import type { InputControllerOptions } from "../browser/createInputController.js";
 import type { PassToWorldOptions } from "../browser/passToWorld.js";
 import type { MapCacheLimits } from "../browser/mapCache.js";
+import type { VectorTileDecoder } from "../vector/client.js";
 import type { GoogleTilesCredential, GoogleTilesRuntimeOptions } from "./createTilesRuntime.js";
 import type { RasterTilesRuntimeOptions } from "./createRasterTilesRuntime.js";
 import type { BabylonRuntimeStatus } from "./createGlobeRuntime.js";
@@ -46,7 +47,11 @@ export type GlobeGooglePorts = Pick<GoogleTilesRuntimeOptions, "createTilesRende
    * called, otherwise a promise that settles when they can. Google mode waits for it, keeping the map it shows. */
   ready?(): Promise<void> | null;
 };
-export interface GlobeMapPorts { raster: GlobeRasterPorts; google: GlobeGooglePorts; setCacheLimits(limits: MapCacheLimits): void }
+export interface GlobeVectorPorts {
+  /** Optional off-main-thread OpenMapTiles MVT decoder (e.g. Web Worker pool). */
+  decodeTile?: VectorTileDecoder;
+}
+export interface GlobeMapPorts { raster: GlobeRasterPorts; google: GlobeGooglePorts; vector?: GlobeVectorPorts; setCacheLimits(limits: MapCacheLimits): void }
 export interface GlobeExternalCamera {
   /** Borrowed host root, e.g. moved by a generic floating-origin adapter. */
   worldRoot: TransformNode | null;
@@ -110,6 +115,8 @@ export interface GlobeRuntimeOptions {
   rasterBaseMap?: RasterBaseMapSource | null;
   getSurfaceHeightMeters?: (latDeg: number, lonDeg: number) => number | null;
   terrainSource?: TerrainSource;
+  /** Optional base URL for static `foss-earth/ocean-data` coastline & bathymetry supertiles. */
+  oceanDataBaseUrl?: string;
   /** Retired quality profiles are ignored for compatibility. */ rasterQuality?: unknown;
   rasterImagery?: "atlas" | "legacy";
   terrainPerformanceCapture?: TerrainPerformanceCapture;

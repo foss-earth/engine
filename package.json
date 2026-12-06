@@ -182,7 +182,7 @@
   "peerDependencies": {
     "@babylonjs/core": "8.56.2",
     "@foss-earth/renderer": "0.1.0",
-    "@foss-earth/ui": "0.1.0",
+    "@g-ai/3d-ui": "0.1.0",
     "@felipegalind0/gamepad-tools": "0.1.0",
     "3d-tiles-renderer": "0.4.24",
     "react": "19.2.6",
@@ -195,7 +195,7 @@
     "@foss-earth/renderer": {
       "optional": true
     },
-    "@foss-earth/ui": {
+    "@g-ai/3d-ui": {
       "optional": true
     },
     "@felipegalind0/gamepad-tools": {
@@ -226,7 +226,7 @@
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.3",
     "@foss-earth/sky": "0.1.0",
-    "@foss-earth/ui": "0.1.0",
+    "@g-ai/3d-ui": "0.1.0",
     "@foss-earth/renderer": "0.1.0",
     "@felipegalind0/gamepad-tools": "0.1.0"
   },

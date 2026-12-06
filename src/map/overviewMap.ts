@@ -1,5 +1,5 @@
-import type { SettingsRegistry } from "@foss-earth/ui/settings";
-import { createExternalLinkIcon, createTabPresetSave } from "@foss-earth/ui/browser";
+import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
+import { createExternalLinkIcon, createTabPresetSave } from "@g-ai/3d-ui/browser";
 import { attachSafariGestures, isSafariGestureSupported } from "../browser/safariGestures.js";
 import { createInertialCameraController } from "../input/inertialCameraController.js";
 import { DEFAULT_INPUT_RATES } from "../input/inputRates.js";
@@ -544,7 +544,7 @@ export function createOverviewMap(options: OverviewMapOptions): OverviewMapHandl
     button.textContent = choice.label;
     shape.append(button);
   }
-  const preset = createTabPresetSave(settings, "overview", "Map", document);
+  const preset = createTabPresetSave(settings, "map", "Map", document);
   menuPanel.append(shape, preset.element);
   const recenter = document.createElement("button");
   recenter.type = "button";

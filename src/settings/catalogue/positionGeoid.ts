@@ -1,4 +1,4 @@
-import type { ParameterSpec } from "@foss-earth/ui/settings";
+import type { ParameterSpec } from "@g-ai/3d-ui/settings";
 export const POSITION_SEA_LEVEL_GRID_ID = "interface.position.seaLevelGrid";
 const POSITION_ALTITUDE_ID = "interface.position.altitude";
 const POSITION_READOUT = { tab: "interface", section: "position", level: "main" } as const;

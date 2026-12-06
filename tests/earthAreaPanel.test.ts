@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createHelpTooltip, createIconButton } from "@foss-earth/ui/browser";
+import { createHelpTooltip, createIconButton } from "@g-ai/3d-ui/browser";
 import { createEarthAreaPanel } from "../src/area/earthAreaPanel.js";
 import { createEarthAreaStore } from "../src/area/earthAreaStore.js";
 import type { GlobeNavigationAnchors, NavigationAnchorStatus } from "../src/input/navigationAnchors.js";

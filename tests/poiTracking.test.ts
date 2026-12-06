@@ -8,7 +8,7 @@ function stubScene() {
     onPointerObservable,
     onBeforeRenderObservable: new Observable<Scene>(),
     getEngine: () => ({ getRenderingCanvas: () => null }),
-    pick: vi.fn(() => ({ hit: false, pickedMesh: null })),
+    pick: vi.fn(() => ({ hit: false, pickedMesh: null as AbstractMesh | null })),
   };
   const press = (type: number, x: number) => onPointerObservable.notifyObservers({
     type, event: { pointerType: "mouse", button: 0, clientX: x, clientY: 0, offsetX: x, offsetY: 0 },
@@ -88,6 +88,21 @@ describe("createPoiTracking", () => {
     position = new Vector3(11, 0, 0);
     scene.onBeforeRenderObservable.notifyObservers(scene as unknown as Scene);
     expect(camera.center).toBe(position);
+    tracking.destroy();
+  });
+  it("tracks a point carried on the mesh, and keeps it when the layer set is replaced", () => {
+    const { scene, click } = stubScene();
+    const position = new Vector3(3, 4, 5);
+    const mesh = { name: "vector-poi", metadata: {} } as AbstractMesh;
+    const poi = { mesh, getPosition: () => position };
+    mesh.metadata = { poi, vectorPoi: { name: "Cafe", class: "cafe", subclass: "", rank: 1 } };
+    scene.pick.mockReturnValue({ hit: true, pickedMesh: mesh });
+    const tracking = createPoiTracking(scene as unknown as Scene, () => ({ center: Vector3.Zero() }) as GeospatialCamera);
+    click(0, 1);
+    expect(tracking.isTracking()).toBe(true);
+    expect(tracking.getOrbitTarget()).toBe(position);
+    tracking.setPois([]);
+    expect(tracking.isTracking()).toBe(true);
     tracking.destroy();
   });
 });

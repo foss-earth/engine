@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe,expect,it,vi } from "vitest";
-import { createHelpTooltip, createIconButton } from "@foss-earth/ui/browser";
+import { createHelpTooltip, createIconButton } from "@g-ai/3d-ui/browser";
 import { createMapCacheSection as createInjectedMapCacheSection } from "../src/map/mapCacheSection.js";
 const createMapCacheSection = (ports: Omit<Parameters<typeof createInjectedMapCacheSection>[0], "createHelpTooltip" | "createIconButton">) => createInjectedMapCacheSection({ ...ports, createHelpTooltip, createIconButton });
 import type { MapCacheSnapshot } from "../src/browser/mapCache.js";

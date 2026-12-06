@@ -73,6 +73,8 @@ export interface RasterBaseMapSource {
     east: number;
     north: number;
   };
+  /** Display-encoded RGB (0..1) for procedural sea-level ocean tiles matching this basemap. */
+  oceanColor?: readonly [number, number, number];
 }
 
 export const DEFAULT_RASTER_BASE_MAP_ID = "usgs-imagery-topo";
@@ -93,6 +95,7 @@ export const RASTER_BASE_MAP_SOURCES: readonly RasterBaseMapSource[] = [
     minZoom: 0,
     maxZoom: 16,
     bounds: { west: -180, south: -14, east: 180, north: 72 },
+    oceanColor: [0.06, 0.15, 0.28],
   },
   {
     id: "usgs-imagery-topo",
@@ -110,6 +113,7 @@ export const RASTER_BASE_MAP_SOURCES: readonly RasterBaseMapSource[] = [
     minZoom: 0,
     maxZoom: 16,
     bounds: { west: -180, south: -14, east: 180, north: 72 },
+    oceanColor: [0.06, 0.15, 0.28],
   },
   {
     id: "usgs-topo",
@@ -126,6 +130,7 @@ export const RASTER_BASE_MAP_SOURCES: readonly RasterBaseMapSource[] = [
     minZoom: 0,
     maxZoom: 16,
     bounds: { west: -180, south: -14, east: 180, north: 72 },
+    oceanColor: [0.65, 0.82, 0.96],
   },
   {
     id: "osm-standard",
@@ -143,6 +148,7 @@ export const RASTER_BASE_MAP_SOURCES: readonly RasterBaseMapSource[] = [
     logo: openStreetMapLogo,
     minZoom: 0,
     maxZoom: 19,
+    oceanColor: [0.6667, 0.8275, 0.8745],
   },
   {
     id: "carto-positron",
@@ -163,6 +169,7 @@ export const RASTER_BASE_MAP_SOURCES: readonly RasterBaseMapSource[] = [
     wordmark: { onDark: cartoLogoOnDark, onLight: cartoLogoOnLight, label: "Positron" },
     minZoom: 0,
     maxZoom: 20,
+    oceanColor: [0.8314, 0.8549, 0.8627],
   },
   {
     id: "carto-dark-matter",
@@ -181,6 +188,7 @@ export const RASTER_BASE_MAP_SOURCES: readonly RasterBaseMapSource[] = [
     wordmark: { onDark: cartoLogoOnDark, onLight: cartoLogoOnLight, label: "Dark Matter" },
     minZoom: 0,
     maxZoom: 20,
+    oceanColor: [0.149, 0.149, 0.149],
   },
   {
     id: "open-topo-map",
@@ -196,6 +204,7 @@ export const RASTER_BASE_MAP_SOURCES: readonly RasterBaseMapSource[] = [
     attributionUrl: "https://opentopomap.org/about",
     minZoom: 0,
     maxZoom: 17,
+    oceanColor: [0.02, 0.365, 0.62],
   },
 ];
 

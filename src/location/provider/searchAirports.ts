@@ -1,9 +1,30 @@
 import type { Airport, AirportPoint, AirportRunway } from "./airportTypes.js";
 import { bearing, distance } from "./airportGeometry.js";
+import {
+  decodeGazetteerIndex,
+  decodeGazetteerTile,
+  lookupGazetteerCode,
+  type GazetteerIndexEntry,
+} from "./gazetteerCodec.js";
 import type { LocationLookupCache } from "./lookupCache.js";
 import type { LocationLookupTransport } from "./transport.js";
-export interface AirportLookupPorts { cache: LocationLookupCache; transport: LocationLookupTransport; copyAirports(airports: readonly Airport[]): Airport[] }
 import { isAirport } from "./validateAirport.js";
+
+/** Default static binary airport & runway catalogue hosted on GitHub Pages. */
+export const DEFAULT_GAZETTEER_BASE_URL = "https://foss-earth.github.io/gazetteer-data/v1";
+
+export interface AirportLookupPorts {
+  cache: LocationLookupCache;
+  transport: LocationLookupTransport;
+  copyAirports(airports: readonly Airport[]): Airport[];
+  /**
+   * Base URL for the static `foss-earth/gazetteer-data/v1` binary catalogue.
+   * When set, airport codes and runway thresholds resolve statically from
+   * `airports.idx` + `tiles/{z}/{x}/{y}.bin` with zero runtime Overpass or
+   * FreeAirportDB dependency.
+   */
+  gazetteerBaseUrl?: string | null;
+}
 
 interface Element {
   type: string; id: number; lat?: number; lon?: number;
@@ -89,52 +110,121 @@ export function parseAirports(elements: Element[], code: string): Airport[] {
   return airports;
 }
 
-/** On-demand, keyless browser lookup. No airport dataset is shipped with the app. */
-export function createAirportLookup(ports: AirportLookupPorts) {
-const { cachedLookup, aliasLookup } = ports.cache;
-const getJson = (url: string, signal: AbortSignal) => ports.transport.json(url, signal, "Airport");
-async function searchAirports(rawCode: string, signal: AbortSignal): Promise<Airport[]> {
-  const code = rawCode.trim().toUpperCase();
-  if (!/^[A-Z0-9]{3,4}$/.test(code)) throw new Error("Enter a 3-letter IATA or 4-character ICAO airport code.");
-  const lookup = await cachedLookup(lookupKey(code), signal, validLookup, async lookupSignal => {
-    const key = code.length === 3 ? "iata" : "icao";
-    const query = `[out:json][timeout:15];nwr["aeroway"="aerodrome"]["${key}"="${code}"];out center tags;way(around:5000)["aeroway"="runway"];out geom;`;
-    const payload = await getJson(`https://overpass-api.de/api/interpreter?data=${encodeURIComponent(query)}`, lookupSignal);
-    if (!record(payload) || payload.remark || !validElements(payload.elements)) throw new Error("Airport lookup is temporarily unavailable. Try again.");
-    const airports = parseAirports(payload.elements, code);
-    const aliases = airports.length === 1 ? payload.elements.filter(element => element.tags?.aeroway === "aerodrome"
-      && [element.tags.icao, element.tags.iata].some(value => value?.toUpperCase() === code))
-      .flatMap(element => [element.tags?.icao, element.tags?.iata])
-      .filter((alias): alias is string => typeof alias === "string" && /^[a-z0-9]{3,4}$/i.test(alias)).map(alias => alias.toUpperCase()) : [];
-    return { airports, aliases };
-  });
-  aliasLookup(lookupKey(code), lookup.aliases.map(lookupKey));
-  // Enrichment has its own cached answer: a transient elevation failure can retry
-  // without fetching runway geometry again or mutating the cached base airport.
-  const airports = ports.copyAirports(lookup.airports);
+function matchGazetteerAirport(airports: readonly Airport[], hit: GazetteerIndexEntry): Airport | undefined {
+  const byCode = airports.find(a => a.code === hit.code);
+  if (byCode) return byCode;
+  // Alias entry (e.g. IATA "MSP" pointing to canonical ICAO "KMSP") shares exact coordinates.
+  let best: Airport | undefined;
+  let bestDist = 500;
   for (const airport of airports) {
-    if (airport.elevationMeters !== undefined) continue;
-    try {
-      const url = `https://api.freeairportdb.com/v1/airports/${encodeURIComponent(airport.code)}`;
-      const meters = await cachedLookup(url, signal, (value): value is number | null => value === null
-        || (typeof value === "number" && Number.isFinite(value)), async lookupSignal => {
-        const response = await getJson(url, lookupSignal);
-        if (!record(response) || !record(response.data)) throw new Error("Airport elevation is temporarily unavailable.");
-        const value = response.data.elevation;
-        if (value === undefined || value === null) return null;
-        if (typeof value !== "number" || !Number.isFinite(value)) throw new Error("Invalid airport elevation response.");
-        return value;
-      });
-      if (meters !== null) {
-        airport.elevationMeters = meters;
-        for (const runway of airport.runways) runway.elevationMeters ??= meters;
-      }
-    } catch { signal.throwIfAborted(); /* Unknown elevation stays unavailable; never assume sea level. */ }
+    const d = distance(airport, hit);
+    if (d < bestDist) {
+      bestDist = d;
+      best = airport;
+    }
   }
-  signal.throwIfAborted();
-  return airports;
+  return best;
 }
 
-return { searchAirports };
+/**
+ * On-demand, keyless browser lookup. When `gazetteerBaseUrl` is supplied,
+ * resolves codes and runway thresholds statically from `foss-earth/gazetteer-data`
+ * (`airports.idx` + `tiles/{z}/{x}/{y}.bin`) without live Overpass or FreeAirportDB calls.
+ */
+export function createAirportLookup(ports: AirportLookupPorts) {
+  const { cachedLookup, aliasLookup } = ports.cache;
+  const getJson = (url: string, signal: AbortSignal) => ports.transport.json(url, signal, "Airport");
+  const getBytes = (url: string, signal: AbortSignal) => ports.transport.bytes(url, signal, "Airport");
+  const baseUrl = ports.gazetteerBaseUrl?.replace(/\/+$/, "") || null;
+
+  let indexCache: GazetteerIndexEntry[] | null = null;
+  let indexInflight: Promise<GazetteerIndexEntry[]> | null = null;
+  const tileCache = new Map<string, Airport[]>();
+
+  async function loadGazetteerIndex(signal: AbortSignal): Promise<GazetteerIndexEntry[]> {
+    if (indexCache) return indexCache;
+    if (!indexInflight) {
+      indexInflight = getBytes(`${baseUrl}/airports.idx`, signal)
+        .then(bytes => {
+          indexCache = decodeGazetteerIndex(bytes);
+          return indexCache;
+        })
+        .finally(() => { indexInflight = null; });
+    }
+    return indexInflight;
+  }
+
+  async function loadGazetteerTile(z: number, x: number, y: number, signal: AbortSignal): Promise<Airport[]> {
+    const key = `${z}/${x}/${y}`;
+    const existing = tileCache.get(key);
+    if (existing) return existing;
+    const bytes = await getBytes(`${baseUrl}/tiles/${key}.bin`, signal);
+    const decoded = decodeGazetteerTile(bytes);
+    if (tileCache.size > 64) {
+      const first = tileCache.keys().next().value;
+      if (first) tileCache.delete(first);
+    }
+    tileCache.set(key, decoded.airports);
+    return decoded.airports;
+  }
+
+  async function searchGazetteer(code: string, signal: AbortSignal): Promise<AirportLookup> {
+    const index = await loadGazetteerIndex(signal);
+    const hit = lookupGazetteerCode(index, code);
+    if (!hit) return { airports: [], aliases: [] };
+    const tileAirports = await loadGazetteerTile(hit.z, hit.x, hit.y, signal);
+    const matched = matchGazetteerAirport(tileAirports, hit);
+    if (!matched) return { airports: [], aliases: [] };
+    const aliases = matched.code !== code && /^[A-Z0-9]{3,4}$/.test(matched.code)
+      ? [code, matched.code]
+      : [code];
+    return { airports: [matched], aliases };
+  }
+
+  async function searchAirports(rawCode: string, signal: AbortSignal): Promise<Airport[]> {
+    const code = rawCode.trim().toUpperCase();
+    if (!/^[A-Z0-9]{3,4}$/.test(code)) throw new Error("Enter a 3-letter IATA or 4-character ICAO airport code.");
+    const lookup = await cachedLookup(lookupKey(code), signal, validLookup, async lookupSignal => {
+      if (baseUrl) return searchGazetteer(code, lookupSignal);
+      const key = code.length === 3 ? "iata" : "icao";
+      const query = `[out:json][timeout:15];nwr["aeroway"="aerodrome"]["${key}"="${code}"];out center tags;way(around:5000)["aeroway"="runway"];out geom;`;
+      const payload = await getJson(`https://overpass-api.de/api/interpreter?data=${encodeURIComponent(query)}`, lookupSignal);
+      if (!record(payload) || payload.remark || !validElements(payload.elements)) throw new Error("Airport lookup is temporarily unavailable. Try again.");
+      const airports = parseAirports(payload.elements, code);
+      const aliases = airports.length === 1 ? payload.elements.filter(element => element.tags?.aeroway === "aerodrome"
+        && [element.tags.icao, element.tags.iata].some(value => value?.toUpperCase() === code))
+        .flatMap(element => [element.tags?.icao, element.tags?.iata])
+        .filter((alias): alias is string => typeof alias === "string" && /^[a-z0-9]{3,4}$/i.test(alias)).map(alias => alias.toUpperCase()) : [];
+      return { airports, aliases };
+    });
+    aliasLookup(lookupKey(code), lookup.aliases.map(lookupKey));
+    const airports = ports.copyAirports(lookup.airports);
+    if (!baseUrl) {
+      // Legacy Overpass fallback enrichment only when static gazetteer is not configured.
+      for (const airport of airports) {
+        if (airport.elevationMeters !== undefined) continue;
+        try {
+          const url = `https://api.freeairportdb.com/v1/airports/${encodeURIComponent(airport.code)}`;
+          const meters = await cachedLookup(url, signal, (value): value is number | null => value === null
+            || (typeof value === "number" && Number.isFinite(value)), async lookupSignal => {
+            const response = await getJson(url, lookupSignal);
+            if (!record(response) || !record(response.data)) throw new Error("Airport elevation is temporarily unavailable.");
+            const value = response.data.elevation;
+            if (value === undefined || value === null) return null;
+            if (typeof value !== "number" || !Number.isFinite(value)) throw new Error("Invalid airport elevation response.");
+            return value;
+          });
+          if (meters !== null) {
+            airport.elevationMeters = meters;
+            for (const runway of airport.runways) runway.elevationMeters ??= meters;
+          }
+        } catch { signal.throwIfAborted(); /* Unknown elevation stays unavailable; never assume sea level. */ }
+      }
+    }
+    signal.throwIfAborted();
+    return airports;
+  }
+
+  return { searchAirports };
 }
 export type AirportLookupProvider = Pick<ReturnType<typeof createAirportLookup>, "searchAirports">;
