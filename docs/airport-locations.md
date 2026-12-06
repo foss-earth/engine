@@ -2,7 +2,9 @@
 
 In flight mode, enter an ICAO or IATA code in Location search (for example, `KMSP` or `MSP`). Select the airport, choose Departure or Arrival and a runway direction, then press Go. `KMSP arrival` also selects the initial mode. Ordinary coordinate and place searches remain available.
 
-The browser requests one airport and nearby runway centerlines from Overpass. The lookup module is loaded on demand; no airport database or new package is bundled. Successful answers are cached on the device across reloads. Missing airport elevation is requested from FreeAirportDB and cached too. If usable runway geometry or elevation is unavailable, airport Go is disabled; manual coordinates remain available.
+Flight loads runway thresholds from the static catalogue at <https://foss-earth.github.io/gazetteer-data/v1/>. The byte layout, sources, and the 2026-12-05 pack are in the [runway catalogue guide](https://github.com/foss-earth/gazetteer/blob/main/docs/runway-catalogue.md). The flight side of the same split is [0SFS fly `docs/runway-catalogue.md`](https://github.com/0SFS/fly/blob/main/docs/runway-catalogue.md). The lookup reads `airports.idx` once, then one tile. Successful answers are cached on the device across reloads. Missing airport elevation is requested from FreeAirportDB and cached too. Nearby airports and place names still come from FreeAirportDB and Nominatim. If usable runway geometry or elevation is unavailable, airport Go is disabled; manual coordinates remain available.
+
+The globe's location provider in `src/location/provider/searchAirports.ts` still requests runway geometry from Overpass. Flight does not.
 
 Location remembers its search text, results list, loaded nearby-airport groups and their expanded state, selected airport with its runway data, Departure/Arrival choice, runway direction, and coordinate entries in browser storage. Switching tabs, closing the panel, or reloading restores the form and results without searching or moving the aircraft. For example, choosing MSP, Departure, runway 35 leaves that selection ready for Go next time. Editing or repeating a search keeps the current airport selection until another result is selected or Enter coordinates instead is used. Applying coordinate entries keeps them available for reuse. Flight and ordinary globe drafts are separate. The displayed results and selected airport are saved form preferences; they stay available independently of response-cache expiry. Submitting Search again refreshes expired lookup data.
 
@@ -11,6 +13,8 @@ Loaded result groups reopen from their saved children. A group whose load was in
 Runway true headings come from geometry, rather than assuming runway numbers are true bearings. Both directions are selectable, with the longest runway listed first. Departure starts 50 m along the selected runway (less for short runways), with C172 ground clearance, zero ground speed, idle throttle and brakes applied. The simulator pauses; resuming releases the brakes unless B is held. Arrival starts 5 NM before the threshold on a nominal 3-degree descent, with a 50-foot threshold crossing height, at 75 knots. This is a basic straight-in preset, not a published arrival procedure or a terrain-clearance calculation. Existing pause state is preserved for arrival.
 
 ## API check, 2026-09-07
+
+These Overpass timings are historical. On 2026-12-05 the same KMSP query no longer returned in time for the 20-second client abort, which is why flight runways moved to the catalogue above. The measurements below are the last successful check of that live query.
 
 Requests were made with an Origin header to check CORS responses. These are individual measurements, not service guarantees.
 
