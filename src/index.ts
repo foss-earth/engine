@@ -32,6 +32,7 @@ export * from "./terrain/coastline/mvtOcean.js";
 export * from "./terrain/coastline/coastlineSdf.js";
 export * from "./terrain/coastline/oceanDataFormat.js";
 export * from "./terrain/coastline/coastlineStore.js";
+export * from "./terrain/coastline/coastlineSdfJob.js";
 export * from "./surface/coverageSamples.js";
 export * from "./terrain/geoid.js";
 export * from "./input/globeNavigationTypes.js";

@@ -29,37 +29,38 @@ export function worldRenderRect(css: WorldViewportRect, cssWidth: number, cssHei
 // from these fractions; a thousandth of a pixel keeps whole edges whole.
 const NUDGE_PX = 1e-3;
 
-/** Points the active camera's viewport at the world's part of the canvas, and records what it draws. */
-export function applyWorldViewport(scene: Scene, canvas: HTMLCanvasElement): void {
+function applyWorldViewportWithSize(scene: Scene, canvas: HTMLCanvasElement, cssWidth: number, cssHeight: number): void {
   const camera = scene.activeCamera;
   if (!camera) return;
   const engine = scene.getEngine();
   const renderWidth = engine.getRenderWidth(), renderHeight = engine.getRenderHeight();
-  const cssWidth = canvas.clientWidth, cssHeight = canvas.clientHeight;
-  let next = { x: 0, y: 0, width: 1, height: 1 };
+  let nextX = 0, nextY = 0, nextW = 1, nextH = 1;
   if (renderWidth > 0 && renderHeight > 0 && cssWidth > 0 && cssHeight > 0) {
-    const pixels = worldRenderRect(requestedWorldViewport(canvas), cssWidth, cssHeight, renderWidth, renderHeight);
+    const pixels = worldRenderRect(requestedWorldViewport(canvas, cssWidth, cssHeight), cssWidth, cssHeight, renderWidth, renderHeight);
     if (pixels.x !== 0 || pixels.y !== 0 || pixels.width !== renderWidth || pixels.height !== renderHeight) {
-      next = {
-        x: (pixels.x + NUDGE_PX) / renderWidth,
-        y: (renderHeight - pixels.y - pixels.height + NUDGE_PX) / renderHeight,
-        width: (pixels.width + NUDGE_PX) / renderWidth,
-        height: (pixels.height + NUDGE_PX) / renderHeight,
-      };
+      nextX = (pixels.x + NUDGE_PX) / renderWidth;
+      nextY = (renderHeight - pixels.y - pixels.height + NUDGE_PX) / renderHeight;
+      nextW = (pixels.width + NUDGE_PX) / renderWidth;
+      nextH = (pixels.height + NUDGE_PX) / renderHeight;
     }
     commitWorldViewport(canvas, {
       x: pixels.x * cssWidth / renderWidth,
       y: pixels.y * cssHeight / renderHeight,
       width: pixels.width * cssWidth / renderWidth,
       height: pixels.height * cssHeight / renderHeight,
-    });
+    }, cssWidth, cssHeight);
   } else {
     commitWorldViewport(canvas, null);
   }
   const current = camera.viewport;
-  if (current.x !== next.x || current.y !== next.y || current.width !== next.width || current.height !== next.height) {
-    camera.viewport = new Viewport(next.x, next.y, next.width, next.height);
+  if (current.x !== nextX || current.y !== nextY || current.width !== nextW || current.height !== nextH) {
+    camera.viewport = new Viewport(nextX, nextY, nextW, nextH);
   }
+}
+
+/** Points the active camera's viewport at the world's part of the canvas, and records what it draws. */
+export function applyWorldViewport(scene: Scene, canvas: HTMLCanvasElement): void {
+  applyWorldViewportWithSize(scene, canvas, canvas.clientWidth, canvas.clientHeight);
 }
 
 /**
@@ -68,11 +69,45 @@ export function applyWorldViewport(scene: Scene, canvas: HTMLCanvasElement): voi
  * so everything prepared from the camera sees this frame's viewport.
  */
 export function attachWorldViewport(scene: Scene, canvas: HTMLCanvasElement): { apply(): void; dispose(): void } {
-  const apply = (): void => applyWorldViewport(scene, canvas);
+  const canObserveResize = typeof ResizeObserver === "function";
+  let cachedWidth = -1;
+  let cachedHeight = -1;
+  let resizeDirty = true;
+  let resizeObserver: ResizeObserver | null = null;
+  const win = canvas.ownerDocument?.defaultView ?? null;
+  const markDirty = (): void => { resizeDirty = true; };
+  if (canObserveResize) {
+    resizeObserver = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (entry && entry.contentRect.width > 0 && entry.contentRect.height > 0) {
+        cachedWidth = Math.round(entry.contentRect.width);
+        cachedHeight = Math.round(entry.contentRect.height);
+        resizeDirty = false;
+      } else {
+        resizeDirty = true;
+      }
+    });
+    resizeObserver.observe(canvas);
+    win?.addEventListener("resize", markDirty, { passive: true });
+  }
+  const apply = (): void => {
+    if (!canObserveResize) {
+      applyWorldViewport(scene, canvas);
+      return;
+    }
+    if (resizeDirty || cachedWidth <= 0 || cachedHeight <= 0) {
+      cachedWidth = canvas.clientWidth;
+      cachedHeight = canvas.clientHeight;
+      resizeDirty = false;
+    }
+    applyWorldViewportWithSize(scene, canvas, cachedWidth, cachedHeight);
+  };
   const observer = scene.onBeforeRenderObservable.add(apply, undefined, true);
   return {
     apply,
     dispose() {
+      resizeObserver?.disconnect();
+      win?.removeEventListener("resize", markDirty);
       scene.onBeforeRenderObservable.remove(observer);
       commitWorldViewport(canvas, null);
     },

@@ -123,18 +123,18 @@ describe("terrain light", () => {
   it("leaves the shader untouched without a light, and declares its uniforms in both shader languages", () => {
     const target = scene();
     const plugin = new TerrainLightMaterialPlugin(new StandardMaterial("terrain", target));
-    const defines = { TERRAIN_LIGHT: true, TERRAIN_LIGHT_PER_POINT: true, TERRAIN_NIGHT_LIGHTS: true, TERRAIN_LIGHT_LIT: true, TERRAIN_AERIAL_PERSPECTIVE: true };
+    const defines = { TERRAIN_LIGHT: true, TERRAIN_LIGHT_PER_POINT: true, TERRAIN_NIGHT_LIGHTS: true, TERRAIN_LIGHT_LIT: true, TERRAIN_AERIAL_PERSPECTIVE: true, TERRAIN_LDR_ENCODE: true, TERRAIN_HDR_UNCLAMPED: true, TERRAIN_LAMP_ALPHA: true };
     plugin.prepareDefines(defines as never);
-    expect(defines).toEqual({ TERRAIN_LIGHT: false, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: false, TERRAIN_AERIAL_PERSPECTIVE: false });
+    expect(defines).toEqual({ TERRAIN_LIGHT: false, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: false, TERRAIN_AERIAL_PERSPECTIVE: false, TERRAIN_LDR_ENCODE: false, TERRAIN_HDR_UNCLAMPED: false, TERRAIN_LAMP_ALPHA: false });
     setTerrainLighting(target, lighting());
     setTerrainLocalLights(target, [{ position: [0, 0, 0], direction: [0, -1, 0], cosInner: 0.9, cosOuter: 0.8, factor: [1, 1, 1] }]);
     plugin.prepareDefines(defines as never);
-    expect(defines).toEqual({ TERRAIN_LIGHT: true, TERRAIN_LIGHT_PER_POINT: true, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: false, TERRAIN_AERIAL_PERSPECTIVE: false });
+    expect(defines).toEqual({ TERRAIN_LIGHT: true, TERRAIN_LIGHT_PER_POINT: true, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: false, TERRAIN_AERIAL_PERSPECTIVE: false, TERRAIN_LDR_ENCODE: false, TERRAIN_HDR_UNCLAMPED: false, TERRAIN_LAMP_ALPHA: false });
 
     expect(plugin.getCustomCode("vertex")).toBeNull();
     for (const language of [ShaderLanguage.GLSL, ShaderLanguage.WGSL]) {
       const code = plugin.getCustomCode("fragment", language)!;
-      expect(Object.keys(code).sort()).toEqual(["CUSTOM_FRAGMENT_BEFORE_FOG", "CUSTOM_FRAGMENT_DEFINITIONS", "CUSTOM_FRAGMENT_UPDATE_DIFFUSE"]);
+      expect(Object.keys(code).sort()).toEqual(["CUSTOM_FRAGMENT_BEFORE_FOG", "CUSTOM_FRAGMENT_DEFINITIONS", "CUSTOM_FRAGMENT_MAIN_BEGIN", "CUSTOM_FRAGMENT_UPDATE_DIFFUSE"]);
       // All of it inside the define: without a light the shader is as it was.
       for (const text of Object.values(code)) {
         expect(text.startsWith("#ifdef TERRAIN_LIGHT\n")).toBe(true);
@@ -310,17 +310,17 @@ describe("terrain light", () => {
     expect(litPlugin).toBeInstanceOf(TerrainLightMaterialPlugin);
 
     // Without surfaceLit, lit PBR stays untouched (TERRAIN_LIGHT and TERRAIN_LIGHT_LIT both false).
-    const defines = { TERRAIN_LIGHT: false, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: false, TERRAIN_AERIAL_PERSPECTIVE: false };
+    const defines = { TERRAIN_LIGHT: false, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: false, TERRAIN_AERIAL_PERSPECTIVE: false, TERRAIN_LDR_ENCODE: false, TERRAIN_HDR_UNCLAMPED: false, TERRAIN_LAMP_ALPHA: false };
     setTerrainLighting(target, lighting());
     litPlugin.prepareDefines(defines as never);
-    expect(defines).toEqual({ TERRAIN_LIGHT: false, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: false, TERRAIN_AERIAL_PERSPECTIVE: false });
+    expect(defines).toEqual({ TERRAIN_LIGHT: false, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: false, TERRAIN_AERIAL_PERSPECTIVE: false, TERRAIN_LDR_ENCODE: false, TERRAIN_HDR_UNCLAMPED: false, TERRAIN_LAMP_ALPHA: false });
 
     // With surfaceLit, lit PBR enables TERRAIN_LIGHT_LIT and emits surface-anchored GLSL + WGSL lighting.
     setTerrainLighting(target, lighting({
       surfaceLit: { directDirection: [0, 0, 1], directColor: [2, 2, 2], skyColor: [0.3, 0.4, 0.5], groundColor: [0.1, 0.1, 0.1], localLightScale: 1 },
     }));
     litPlugin.prepareDefines(defines as never);
-    expect(defines).toEqual({ TERRAIN_LIGHT: true, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: true, TERRAIN_AERIAL_PERSPECTIVE: false });
+    expect(defines).toEqual({ TERRAIN_LIGHT: true, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: true, TERRAIN_AERIAL_PERSPECTIVE: false, TERRAIN_LDR_ENCODE: false, TERRAIN_HDR_UNCLAMPED: false, TERRAIN_LAMP_ALPHA: false });
     expect(litPlugin.getCustomCode("fragment", ShaderLanguage.GLSL)!.CUSTOM_FRAGMENT_BEFORE_FINALCOLORCOMPOSITION)
       .toContain("terrainSurfaceDirect.rgb");
     expect(litPlugin.getCustomCode("fragment", ShaderLanguage.WGSL)!.CUSTOM_FRAGMENT_BEFORE_FINALCOLORCOMPOSITION)
@@ -389,8 +389,8 @@ float terrainNight = terrainNightRadiance(vPositionW);
 #ifdef TERRAIN_OCEAN_MASK
 terrainNight *= (1.0 - terrainOceanMaskFactor);
 #endif
-baseColor.rgb = pow(pow(baseColor.rgb, vec3(2.2)) * (terrainLightAt(vPositionW) + terrainNight * terrainNightLight.rgb) + terrainNight * terrainNightPicture.rgb, vec3(${1 / 2.2}));
-#else`);
+#ifdef TERRAIN_LAMP_ALPHA`);
+    expect(glsl.CUSTOM_FRAGMENT_UPDATE_DIFFUSE).toContain(`baseColor.rgb = pow(pow(baseColor.rgb, vec3(2.2)) * (terrainLightAt(vPositionW) + terrainNight * terrainNightLight.rgb) + terrainNight * terrainNightPicture.rgb, vec3(${1 / 2.2}));`);
     // Without night lights, the shader is as it was.
     expect(glsl.CUSTOM_FRAGMENT_UPDATE_DIFFUSE).toContain(`#else\nbaseColor.rgb *= pow(terrainLightAt(vPositionW), vec3(${1 / 2.2}));\n#endif`);
     expect(pbr.getCustomCode("fragment", ShaderLanguage.GLSL)!.CUSTOM_FRAGMENT_BEFORE_LIGHTS)
@@ -651,6 +651,73 @@ baseColor.rgb = pow(pow(baseColor.rgb, vec3(2.2)) * (terrainLightAt(vPositionW) 
       expect(defs).toContain("shadowCos");
       expect(defs).toContain("referenceWeight");
       expect(defs).toContain("smoothstep(6471000.0, 6671000.0, liveRadius)");
+    }
+  });
+
+  it("preserves unclipped HDR display-encoded RGB past Babylon applyImageProcessing on PBR terrain in hdr-gpu", () => {
+    // Regression: Babylon PBRMaterial always runs applyImageProcessing() -> saturateVec3() when
+    // IMAGEPROCESSINGPOSTPROCESS is undefined, clamping sunlit Google 3D Tiles to [0, 1] in rgba16float.
+    // During dark-to-bright adaptation that pegged meteredEv100 at evBase + 3.31 EV and caused a
+    // 12-14 Hz brightness strobe across every +1.5 EV rebase.
+    const target = scene();
+    const standard = new StandardMaterial("raster-hdr", target);
+    const stdPlugin = new TerrainLightMaterialPlugin(standard);
+    const unlitPbr = new PBRMaterial("google-tile-hdr", target);
+    unlitPbr.unlit = true;
+    const unlitPbrPlugin = new TerrainLightMaterialPlugin(unlitPbr);
+    const litPbr = new PBRMaterial("lit-tile-hdr", target);
+    const litPbrPlugin = new TerrainLightMaterialPlugin(litPbr);
+    const dirty = vi.spyOn(unlitPbrPlugin, "markAllDefinesAsDirty");
+
+    setTerrainLighting(target, lighting());
+    dirty.mockClear();
+    setTerrainLighting(target, lighting({ hdrUnclamped: true }));
+    expect(dirty).toHaveBeenCalledTimes(1);
+
+    const fresh = () => ({
+      TERRAIN_LIGHT: false,
+      TERRAIN_LIGHT_PER_POINT: false,
+      TERRAIN_NIGHT_LIGHTS: false,
+      TERRAIN_LIGHT_LIT: false,
+      TERRAIN_AERIAL_PERSPECTIVE: false,
+      TERRAIN_LDR_ENCODE: false,
+      TERRAIN_HDR_UNCLAMPED: false,
+      TERRAIN_LAMP_ALPHA: false,
+    });
+    const stdDefs = fresh();
+    stdPlugin.prepareDefines(stdDefs as never);
+    expect(stdDefs.TERRAIN_HDR_UNCLAMPED).toBe(false);
+
+    const unlitDefs = fresh();
+    unlitPbrPlugin.prepareDefines(unlitDefs as never);
+    expect(unlitDefs.TERRAIN_LIGHT).toBe(true);
+    expect(unlitDefs.TERRAIN_HDR_UNCLAMPED).toBe(true);
+
+    const litDefs = fresh();
+    litPbrPlugin.prepareDefines(litDefs as never);
+    expect(litDefs.TERRAIN_LIGHT).toBe(true);
+    expect(litDefs.TERRAIN_HDR_UNCLAMPED).toBe(true);
+
+    // ldrEncode takes precedence and suppresses TERRAIN_HDR_UNCLAMPED.
+    setTerrainLighting(target, lighting({ ldrEncode: true, hdrUnclamped: true }));
+    expect(dirty).toHaveBeenCalledTimes(2);
+    const ldrDefs = fresh();
+    unlitPbrPlugin.prepareDefines(ldrDefs as never);
+    expect(ldrDefs.TERRAIN_LDR_ENCODE).toBe(true);
+    expect(ldrDefs.TERRAIN_HDR_UNCLAMPED).toBe(false);
+
+    // Both WGSL and GLSL capture unclipped linear radiance before pbrBlockImageProcessing
+    // and restore unclipped pow(1/2.2) display-encoded HDR at CUSTOM_FRAGMENT_BEFORE_FRAGCOLOR.
+    for (const language of [ShaderLanguage.GLSL, ShaderLanguage.WGSL]) {
+      const code = unlitPbrPlugin.getCustomCode("fragment", language)!;
+      expect(code.CUSTOM_FRAGMENT_MAIN_BEGIN).toContain("#ifdef TERRAIN_HDR_UNCLAMPED");
+      expect(code.CUSTOM_FRAGMENT_MAIN_BEGIN).toContain("terrainHdrLinear");
+      expect(code.CUSTOM_FRAGMENT_BEFORE_FOG).toContain("terrainHdrLinear = max(finalColor.rgb");
+      expect(code.CUSTOM_FRAGMENT_BEFORE_FRAGCOLOR).toContain("defined(TERRAIN_HDR_UNCLAMPED)");
+      expect(code.CUSTOM_FRAGMENT_BEFORE_FRAGCOLOR).toContain("pow(max(terrainHdrLinear");
+      expect(code.CUSTOM_FRAGMENT_BEFORE_FRAGCOLOR).toContain(`${1 / 2.2}`);
+      expect(code.CUSTOM_FRAGMENT_BEFORE_FRAGCOLOR.startsWith("#ifdef TERRAIN_LIGHT\n")).toBe(true);
+      expect(code.CUSTOM_FRAGMENT_BEFORE_FRAGCOLOR.endsWith("\n#endif")).toBe(true);
     }
   });
 });

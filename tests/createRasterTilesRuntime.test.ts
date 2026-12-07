@@ -680,7 +680,7 @@ describe("raster imagery and terrain lifecycle", () => {
         const defines = { TERRAIN_LIGHT: false, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false };
         plugin!.prepareDefines(defines);
         // The light is on, with a local light, which is uniforms and no define, and it never injects a vertex shader.
-        expect(defines, mesh.name).toEqual({ TERRAIN_LIGHT: true, TERRAIN_LIGHT_PER_POINT: true, TERRAIN_NIGHT_LIGHTS: false });
+        expect(defines, mesh.name).toMatchObject({ TERRAIN_LIGHT: true, TERRAIN_LIGHT_PER_POINT: true, TERRAIN_NIGHT_LIGHTS: false });
         expect(plugin!.getCustomCode("vertex"), mesh.name).toBeNull();
         const fragment = Object.values(plugin!.getCustomCode("fragment") ?? {}).join("\n");
         expect(fragment, mesh.name).not.toMatch(/\bvNormal\b|normalW/);

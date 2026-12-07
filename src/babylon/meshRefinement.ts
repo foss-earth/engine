@@ -264,7 +264,7 @@ function stitch(patches: readonly TerrainPatch[], staged: StagedTerrainPositions
     const segments = mesh.metadata.segments as number;
     const held = staged.get(mesh);
     let positions = held ? held.positions : mesh.getVerticesData(VertexBuffer.PositionKind)!;
-    let copied = false, stitched = false;
+    let copied = Boolean(held?.owned && Array.isArray(positions)), stitched = false;
     for (let side = 0; side < 4; side++) {
       const x = tile.x + (side === 0 ? -1e-6 : side === 1 ? 1 + 1e-6 : 0.5);
       const y = tile.y + (side === 2 ? -1e-6 : side === 3 ? 1 + 1e-6 : 0.5);

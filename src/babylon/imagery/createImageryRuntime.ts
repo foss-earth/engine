@@ -389,7 +389,6 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
   let feedback: ImageryFeedback = { support: "unavailable", reason: unsupportedReason ?? undefined, pending: false, limits: [], activeTarget: null, loadedTarget: null, effectiveTarget: null, source: null, constraints: [], distribution: loadedDistribution };
   // Each feedback is built anew and never edited once published, so the
   // published one's JSON is kept for the next comparison, or written when first needed.
-  let feedbackJson: string | null = null;
   const patches = new Map<string, PatchState>();
   /** Where each publish builds its tables; a changed one is copied out, an unchanged one only compared. */
   const tableScratch = new Uint8Array(IMAGERY_TABLE_BLOCK ** 2 * 4);
@@ -1184,19 +1183,113 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
     return constraints;
   }
 
+  function sameDistribution(a: DetailDistribution | null | undefined, b: DetailDistribution | null | undefined): boolean {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    if (a.status !== b.status || a.kind !== b.kind || a.sourceKey !== b.sourceKey || a.generation !== b.generation
+      || a.tileCount !== b.tileCount || a.unknownCount !== b.unknownCount || a.incomplete !== b.incomplete
+      || a.reason !== b.reason || a.revision !== b.revision || a.samples.length !== b.samples.length) return false;
+    for (let i = 0; i < a.samples.length; i++) {
+      if (!Object.is(a.samples[i].value, b.samples[i].value) || a.samples[i].count !== b.samples[i].count) return false;
+    }
+    return true;
+  }
+
+  function sameConstraint(a: ImageryConstraint, b: ImageryConstraint): boolean {
+    if (a === b) return true;
+    if (a.cause !== b.cause) return false;
+    switch (a.cause) {
+      case "source": {
+        const o = b as typeof a;
+        return a.missingRegions === o.missingRegions && a.finestLevelRegions === o.finestLevelRegions
+          && a.finestLevel === o.finestLevel && a.outsideRegions === o.outsideRegions && a.scaleRegions === o.scaleRegions;
+      }
+      case "gpu-budget": {
+        const o = b as typeof a;
+        return a.configuredMiB === o.configuredMiB && a.atlasMiB === o.atlasMiB && a.atlasPages === o.atlasPages
+          && a.rendererCapped === o.rendererCapped && a.selectablePages === o.selectablePages
+          && a.selectedPages === o.selectedPages && a.morePagesAtLeast === o.morePagesAtLeast
+          && a.regions === o.regions && a.reducedRegions === o.reducedRegions;
+      }
+      case "atlas-full": {
+        const o = b as typeof a;
+        return a.configuredMiB === o.configuredMiB && a.atlasPages === o.atlasPages
+          && a.pinnedPages === o.pinnedPages && a.waitingImages === o.waitingImages;
+      }
+      case "page-tables": {
+        const o = b as typeof a;
+        return a.configured === o.configured && a.effective === o.effective
+          && a.needed === o.needed && a.patches === o.patches;
+      }
+      case "binding-depth": {
+        const o = b as typeof a;
+        return a.tableDepth === o.tableDepth && a.regions === o.regions && a.cappedPatches === o.cappedPatches
+          && ((a.levels === null && o.levels === null)
+            || (a.levels !== null && o.levels !== null && a.levels.min === o.levels.min && a.levels.max === o.levels.max));
+      }
+      case "node-cap": {
+        const o = b as typeof a;
+        return a.configured === o.configured && a.examined === o.examined
+          && a.regions === o.regions && a.reducedRegions === o.reducedRegions;
+      }
+      case "renderer":
+        return a.reason === (b as typeof a).reason;
+      case "reload": {
+        const o = b as typeof a;
+        return a.reason === o.reason && a.parameter === o.parameter && Object.is(a.value, o.value);
+      }
+    }
+  }
+
+  function sameImageryFeedback(a: ImageryFeedback, b: ImageryFeedback): boolean {
+    if (a.support !== b.support || a.reason !== b.reason || a.pending !== b.pending
+      || !Object.is(a.activeTarget, b.activeTarget) || !Object.is(a.loadedTarget, b.loadedTarget)
+      || !Object.is(a.effectiveTarget, b.effectiveTarget)) return false;
+    if (a.limits.length !== b.limits.length) return false;
+    for (let i = 0; i < a.limits.length; i++) if (a.limits[i] !== b.limits[i]) return false;
+    if (a.source !== b.source) {
+      if (!a.source || !b.source || a.source.id !== b.source.id || a.source.version !== b.source.version || a.source.label !== b.source.label) return false;
+    }
+    if (!sameDistribution(a.distribution, b.distribution)) return false;
+    if (a.constraints.length !== b.constraints.length) return false;
+    for (let i = 0; i < a.constraints.length; i++) if (!sameConstraint(a.constraints[i], b.constraints[i])) return false;
+    return true;
+  }
+
   function refreshFeedback(): void {
     let next: ImageryFeedback;
     if (!atlas || !requested) {
       next = { support: "unavailable", reason: unsupportedReason ?? "Imagery is unavailable.", pending: false, limits: [], activeTarget: null, loadedTarget: null, effectiveTarget: null, source: null, constraints: [], distribution: unavailableDetailDistribution(requested ? rasterDetailKey(requested.capabilities.id) : "", "raster", distributionGeneration, unsupportedReason ?? "Imagery is unavailable.") };
     } else {
       const stats = residency.stats();
-      const limitSet = new Set<DetailLimit>([...(plan?.limits ?? []), ...stats.limits]);
-      if (capped > 0 || fallbackPatches > 0 || backendLimited || (atlasCappedByBackend() && limitSet.has("memory"))) limitSet.add("backend");
+      let hasSource = false, hasBackend = false, hasMemory = false, hasLoading = false;
+      const planLimits = plan?.limits;
+      if (planLimits) {
+        for (let i = 0; i < planLimits.length; i++) {
+          const l = planLimits[i];
+          if (l === "source") hasSource = true;
+          else if (l === "backend") hasBackend = true;
+          else if (l === "memory") hasMemory = true;
+          else if (l === "loading") hasLoading = true;
+        }
+      }
+      for (let i = 0; i < stats.limits.length; i++) {
+        const l = stats.limits[i];
+        if (l === "source") hasSource = true;
+        else if (l === "backend") hasBackend = true;
+        else if (l === "memory") hasMemory = true;
+        else if (l === "loading") hasLoading = true;
+      }
+      if (capped > 0 || fallbackPatches > 0 || backendLimited || (atlasCappedByBackend() && hasMemory)) hasBackend = true;
       const pending = restartSelection || settleDue || selector.isRunning() || residency.isBusy() || (display?.fallbackLeaves ?? 0) > 0 || displayed !== requested || !plan || (managed !== undefined && (patchesChanged || planChangedSincePublish || pendingTableJobs.size > 0));
-      if (pending) limitSet.add("loading");
+      if (pending) hasLoading = true;
       // A reload is over once the view has everything it asks for again.
       if (!pending) reload = null;
-      const limitsList = (["source", "backend", "memory", "loading"] as const).filter(limit => limitSet.has(limit));
+      const limitsList: DetailLimit[] = [];
+      if (hasSource) limitsList.push("source");
+      if (hasBackend) limitsList.push("backend");
+      if (hasMemory) limitsList.push("memory");
+      if (hasLoading) limitsList.push("loading");
       const { id, version } = requested.capabilities;
       next = {
         support: "ready",
@@ -1210,16 +1303,8 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
         distribution: loadedDistribution,
       };
     }
-    if (!Object.is(next.loadedTarget, feedback.loadedTarget)) {
+    if (!sameImageryFeedback(feedback, next)) {
       feedback = next;
-      feedbackJson = null;
-      options.onFeedback?.();
-      return;
-    }
-    const nextJson = JSON.stringify(next);
-    if (nextJson !== (feedbackJson ??= JSON.stringify(feedback))) {
-      feedback = next;
-      feedbackJson = nextJson;
       options.onFeedback?.();
     }
   }

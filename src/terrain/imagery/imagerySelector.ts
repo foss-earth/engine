@@ -19,6 +19,9 @@ import {
   isBelowHorizon,
   isSphereBelowHorizon,
   lonLatToTileXY,
+  mercatorX,
+  mercatorY,
+  nearDistance,
   outcode,
   projectedPixelFootprint,
   SCREEN_GROUND_RAYS,
@@ -27,16 +30,17 @@ import {
   sampleTileSurface,
   tileSurfaceBasis,
   positionOnTileBasis,
+  tileSurfacePosition,
   tileAngularSpan,
   tileKey,
   tileLatDeg,
   tileLonDeg,
   tilesTouch,
-  toScreen,
   type Clip,
   type ImageryView,
   type SurfaceSample,
   type TileId,
+  type TileSurfaceBasis,
   type Vec3,
 } from "./imageryGeometry.js";
 
@@ -421,14 +425,16 @@ function outsideCoverage(source: ImagerySourceCapabilities, tile: TileId): boole
 }
 
 /** Tile-local position of the camera's nadir clamped to the tile: its nearest surface point. */
-function nearestLocal(tile: TileId, camera: { lonDeg: number; latDeg: number }): { u: number; v: number } {
+function nearestLocal(tile: TileId, camera: { lonDeg: number; latDeg: number }, out?: { u: number; v: number }): { u: number; v: number } {
   const n = 2 ** tile.z;
-  const at = lonLatToTileXY(camera.lonDeg, camera.latDeg, tile.z);
-  let dx = at.x - tile.x;
+  let dx = mercatorX(camera.lonDeg) * n - tile.x;
   // Choose the copy of the camera's longitude nearest this tile, across the dateline.
   if (dx > n / 2) dx -= n;
   if (dx < -n / 2) dx += n;
-  return { u: Math.max(0, Math.min(1, dx)), v: Math.max(0, Math.min(1, at.y - tile.y)) };
+  const u = Math.max(0, Math.min(1, dx));
+  const v = Math.max(0, Math.min(1, mercatorY(camera.latDeg) * n - tile.y));
+  if (out) { out.u = u; out.v = v; return out; }
+  return { u, v };
 }
 
 /** The camera's geodetic position: its nadir is the nearest ground. */
@@ -442,24 +448,20 @@ function latLonAt(tile: TileId, u: number, v: number): { latDeg: number; lonDeg:
 }
 
 /** A surface sample at the adopted height, tilted by the local slope. */
-function surfaceSample(input: Pick<ImagerySelectionInput, "surface">, tile: TileId, u: number, v: number, fallbackHeight: number): SurfaceSample {
+function surfaceSample(input: Pick<ImagerySelectionInput, "surface">, tile: TileId, u: number, v: number, fallbackHeight: number, out?: SurfaceSample): SurfaceSample {
   if (input.surface.heightsAt) return surfaceSamples(input, tile, [{ u, v }], fallbackHeight)[0];
-  const heightAt = (uu: number, vv: number): number | null => {
-    const { latDeg, lonDeg } = latLonAt(tile, uu, vv);
-    return input.surface.heightAt(latDeg, lonDeg);
-  };
-  const height = heightAt(u, v);
+  const height = input.surface.heightAt(tileLatDeg(tile.z, tile.y + v), tileLonDeg(tile.z, tile.x + u));
   const h = height ?? fallbackHeight;
   let slopeU = 0, slopeV = 0;
   if (height !== null) {
     const uStep = u + SLOPE_STEP <= 1 ? SLOPE_STEP : -SLOPE_STEP;
     const vStep = v + SLOPE_STEP <= 1 ? SLOPE_STEP : -SLOPE_STEP;
-    const east = heightAt(u + uStep, v);
-    const south = heightAt(u, v + vStep);
+    const east = input.surface.heightAt(tileLatDeg(tile.z, tile.y + v), tileLonDeg(tile.z, tile.x + (u + uStep)));
+    const south = input.surface.heightAt(tileLatDeg(tile.z, tile.y + (v + vStep)), tileLonDeg(tile.z, tile.x + u));
     if (east !== null) slopeU = (east - h) / uStep;
     if (south !== null) slopeV = (south - h) / vStep;
   }
-  return sampleTileSurface(tile, u, v, h, slopeU, slopeV);
+  return sampleTileSurface(tile, u, v, h, slopeU, slopeV, out);
 }
 
 /**
@@ -477,6 +479,8 @@ interface TileSurface {
   tile: TileId;
   /** Lattice points' centre, east and south heights, as `heightsAt` answered them, and their samples once taken. */
   lattice: Map<number, LatticePoint>;
+  /** Lattice points' centre-only heights cached during position-only bisection probes. */
+  centreHeights: Map<number, number>;
   /** The grid's hull positions, low then high at each point, at the heights they were taken at. */
   hull: {
     low: number; high: number; positions: Vec3[];
@@ -509,7 +513,7 @@ function tileSurface(surface: ImagerySurface, tile: TileId, key = tileKey(tile))
     if (changed) {
       if (changed.length > 0) for (const [kept, entry] of cached.tiles) {
         if (!changed.some(other => tilesTouch(entry.tile, other))) continue;
-        cached.points -= entry.lattice.size;
+        cached.points -= entry.lattice.size + entry.centreHeights.size;
         cached.tiles.delete(kept);
         lastTileSurface = null;
       }
@@ -520,7 +524,7 @@ function tileSurface(surface: ImagerySurface, tile: TileId, key = tileKey(tile))
   // The same record still holds the last entry under its key: only the deletions above take one out.
   if (lastTileSurface && lastTileSurface.entry.owner === cached && lastTileSurface.key === key) return lastTileSurface.entry;
   let entry = cached.tiles.get(key);
-  if (!entry) cached.tiles.set(key, entry = { tile: { z: tile.z, x: tile.x, y: tile.y }, lattice: new Map(), hull: null, owner: cached });
+  if (!entry) cached.tiles.set(key, entry = { tile: { z: tile.z, x: tile.x, y: tile.y }, lattice: new Map(), centreHeights: new Map(), hull: null, owner: cached });
   lastTileSurface = { key, entry };
   return entry;
 }
@@ -530,6 +534,76 @@ function latticeIndex(u: number, v: number): number {
   const column = u * LATTICE, row = v * LATTICE;
   return Number.isInteger(column) && Number.isInteger(row) && column >= 0 && column <= LATTICE && row >= 0 && row <= LATTICE
     ? row * (LATTICE + 1) + column : -1;
+}
+
+const bisectCoordsScratch = new Float64Array(8);
+const bisectPositionsScratch: Vec3[] = [
+  { x: 0, y: 0, z: 0 },
+  { x: 0, y: 0, z: 0 },
+  { x: 0, y: 0, z: 0 },
+  { x: 0, y: 0, z: 0 },
+];
+const bisectSlotsScratch = new Int32Array(4);
+const bisectLatticeScratch = new Int32Array(4);
+
+/**
+ * ECEF positions at `points` (up to 4) written into `out`, querying only centre
+ * heights (not east/south slopes) and reusing/caching lattice heights when present.
+ */
+function surfacePositions(
+  input: Pick<ImagerySelectionInput, "surface">,
+  tile: TileId,
+  points: ReadonlyArray<{ u: number; v: number }>,
+  fallbackHeight: number,
+  out: Vec3[],
+  key?: string,
+): void {
+  const surface = input.surface, count = points.length;
+  if (!surface.heightsAt) {
+    for (let i = 0; i < count; i++) {
+      const { u, v } = points[i];
+      const latDeg = tileLatDeg(tile.z, tile.y + v), lonDeg = tileLonDeg(tile.z, tile.x + u);
+      const height = surface.heightAt(latDeg, lonDeg);
+      tileSurfacePosition(tile, u, v, height ?? fallbackHeight, out[i]);
+    }
+    return;
+  }
+  const known = tileSurface(surface, tile, key);
+  let asked = 0;
+  for (let i = 0; i < count; i++) {
+    const { u, v } = points[i];
+    const idx = known ? latticeIndex(u, v) : -1;
+    bisectLatticeScratch[i] = idx;
+    let cachedH: number | undefined;
+    if (idx >= 0) {
+      const full = known!.lattice.get(idx);
+      cachedH = full ? full.probes[0] : known!.centreHeights.get(idx);
+    }
+    if (cachedH !== undefined) {
+      bisectSlotsScratch[i] = -1;
+      tileSurfacePosition(tile, u, v, Number.isNaN(cachedH) ? fallbackHeight : cachedH, out[i]);
+    } else {
+      bisectSlotsScratch[i] = asked;
+      bisectCoordsScratch[asked * 2] = tileLatDeg(tile.z, tile.y + v);
+      bisectCoordsScratch[asked * 2 + 1] = tileLonDeg(tile.z, tile.x + u);
+      asked++;
+    }
+  }
+  if (asked > 0) {
+    const heights = surface.heightsAt(bisectCoordsScratch.subarray(0, asked * 2));
+    if (heights.length !== asked) throw new Error("Imagery height batch has the wrong length");
+    for (let i = 0; i < count; i++) {
+      const slot = bisectSlotsScratch[i];
+      if (slot < 0) continue;
+      const h = heights[slot];
+      const idx = bisectLatticeScratch[i];
+      if (known && idx >= 0 && !known.centreHeights.has(idx)) {
+        known.centreHeights.set(idx, h);
+        known.owner.points += 1;
+      }
+      tileSurfacePosition(tile, points[i].u, points[i].v, Number.isNaN(h) ? fallbackHeight : h, out[i]);
+    }
+  }
 }
 
 /** A point's centre, east and south probes as lat/lon pairs, from `at` in `coordinates`. */
@@ -543,28 +617,45 @@ function writeProbes(coordinates: Float64Array, at: number, tile: TileId, u: num
   coordinates[at + 4] = tileLatDeg(tile.z, tile.y + (v + vStep)); coordinates[at + 5] = lonDeg;
 }
 
+function emptySurfaceSample(): SurfaceSample {
+  return { position: { x: 0, y: 0, z: 0 }, du: { x: 0, y: 0, z: 0 }, dv: { x: 0, y: 0, z: 0 }, latDeg: 0, lonDeg: 0 };
+}
+
+let sampleLatticeScratch = new Int32Array(16);
+let sampleSlotsScratch = new Int32Array(16);
+let sampleCoordsScratch = new Float64Array(16 * 6);
+
 /** A sample from a point's centre, east and south heights, at `at` in `heights`. */
-function probedSample(tile: TileId, u: number, v: number, heights: Float64Array, at: number, fallbackHeight: number): SurfaceSample {
+function probedSample(tile: TileId, u: number, v: number, heights: Float64Array, at: number, fallbackHeight: number, out?: SurfaceSample): SurfaceSample {
   const height = heights[at], east = heights[at + 1], south = heights[at + 2];
   const known = !Number.isNaN(height), h = known ? height : fallbackHeight;
   const uStep = u + SLOPE_STEP <= 1 ? SLOPE_STEP : -SLOPE_STEP;
   const vStep = v + SLOPE_STEP <= 1 ? SLOPE_STEP : -SLOPE_STEP;
   return sampleTileSurface(tile, u, v, h, known && !Number.isNaN(east) ? (east - h) / uStep : 0,
-    known && !Number.isNaN(south) ? (south - h) / vStep : 0);
+    known && !Number.isNaN(south) ? (south - h) / vStep : 0, out);
 }
 
 /** All centre/east/south probes cross the height-query seam as one contiguous
  * batch. The complete scalar path remains the reference for other surfaces. */
 function surfaceSamples(input: Pick<ImagerySelectionInput, "surface">, tile: TileId,
-  points: ReadonlyArray<{ u: number; v: number }>, fallbackHeight: number, key?: string): SurfaceSample[] {
+  points: ReadonlyArray<{ u: number; v: number }>, fallbackHeight: number, key?: string,
+  out?: SurfaceSample[], scratchPool?: SurfaceSample[]): SurfaceSample[] {
   const surface = input.surface, count = points.length;
-  const samples = new Array<SurfaceSample>(count);
+  const samples = out ?? new Array<SurfaceSample>(count);
+  samples.length = count;
+  if (scratchPool) {
+    while (scratchPool.length < count) scratchPool.push(emptySurfaceSample());
+  }
   if (!surface.heightsAt) {
-    for (let i = 0; i < count; i++) samples[i] = surfaceSample(input, tile, points[i].u, points[i].v, fallbackHeight);
+    for (let i = 0; i < count; i++) samples[i] = surfaceSample(input, tile, points[i].u, points[i].v, fallbackHeight, scratchPool ? scratchPool[i] : undefined);
     return samples;
   }
+  if (sampleLatticeScratch.length < count) {
+    sampleLatticeScratch = new Int32Array(count);
+    sampleSlotsScratch = new Int32Array(count);
+  }
   // Lattice points known at this revision are not asked for again.
-  const lattice = new Array<number>(count);
+  const lattice = sampleLatticeScratch;
   let onLattice = false;
   for (let i = 0; i < count; i++) if ((lattice[i] = latticeIndex(points[i].u, points[i].v)) >= 0) onLattice = true;
   const known = onLattice ? tileSurface(surface, tile, key) : null;
@@ -580,12 +671,13 @@ function surfaceSamples(input: Pick<ImagerySelectionInput, "surface">, tile: Til
     }
     if (ready === count) return samples;
   }
-  const slots = new Array<number>(count);
+  const slots = sampleSlotsScratch;
   let asked = 0;
   for (let i = 0; i < count; i++) slots[i] = !known || lattice[i] < 0 || !known.lattice.has(lattice[i]) ? asked++ : -1;
   let heights: Float64Array | null = null;
   if (asked > 0) {
-    const coordinates = new Float64Array(asked * 6);
+    if (sampleCoordsScratch.length < asked * 6) sampleCoordsScratch = new Float64Array(asked * 6);
+    const coordinates = sampleCoordsScratch.subarray(0, asked * 6);
     for (let i = 0; i < count; i++) if (slots[i] >= 0) writeProbes(coordinates, slots[i] * 6, tile, points[i].u, points[i].v);
     heights = surface.heightsAt(coordinates);
     if (heights.length !== asked * 3) throw new Error("Imagery height batch has the wrong length");
@@ -597,7 +689,7 @@ function surfaceSamples(input: Pick<ImagerySelectionInput, "surface">, tile: Til
   }
   for (let i = 0; i < count; i++) {
     const { u, v } = points[i], index = lattice[i];
-    if (!known || index < 0) { samples[i] = probedSample(tile, u, v, heights!, slots[i] * 3, fallbackHeight); continue; }
+    if (!known || index < 0) { samples[i] = probedSample(tile, u, v, heights!, slots[i] * 3, fallbackHeight, scratchPool ? scratchPool[i] : undefined); continue; }
     // A known height's sample does not depend on the fallback.
     const point = known.lattice.get(index)!;
     if (!point.sample || Number.isNaN(point.probes[0]) && !Object.is(point.fallback, fallbackHeight)) {
@@ -642,6 +734,9 @@ function refineContext(point: ImageryRefinePoint): RefineContext {
  * pixels per image pixel. Where a height is unknown the surface is taken at
  * `fallbackHeight`.
  */
+const footprintSamplesOut: SurfaceSample[] = [];
+const footprintSamplePool: SurfaceSample[] = [];
+
 function footprintFrom(
   input: Pick<ImagerySelectionInput, "surface" | "source">,
   tile: TileId,
@@ -651,7 +746,9 @@ function footprintFrom(
 ): { nearest: number; worst: number } {
   let nearest = Infinity;
   let worst = 0;
-  for (const sample of surfaceSamples(input, tile, points, fallbackHeight)) {
+  const samples = surfaceSamples(input, tile, points, fallbackHeight, undefined, footprintSamplesOut, footprintSamplePool);
+  for (let i = 0; i < samples.length; i++) {
+    const sample = samples[i];
     const d = Math.hypot(sample.position.x - point.position.x, sample.position.y - point.position.y, sample.position.z - point.position.z);
     nearest = Math.min(nearest, d);
     const pixelMeters = Math.max(
@@ -862,48 +959,80 @@ interface MeasuredPoint extends Clip {
   inside: boolean;
 }
 
+const evalNearestScratch = { u: 0, v: 0 };
+const evalHullPoints: Array<{ u: number; v: number }> = [...GRID_POINTS, evalNearestScratch];
+const evalHullScratch: Vec3[] = Array.from({ length: 20 }, () => ({ x: 0, y: 0, z: 0 }));
+const evalHull: Vec3[] = new Array<Vec3>(20);
+const evalBasisScratch: TileSurfaceBasis = { primeVertical: 0, sinLat: 0, cosLat: 0, sinLon: 0, cosLon: 0 };
+const evalPositionScratch: Vec3 = { x: 0, y: 0, z: 0 };
+const evalHullSamplesOut: SurfaceSample[] = [];
+const evalHullSamplePool: SurfaceSample[] = [];
+const evalBisectSamplesOut: SurfaceSample[] = [];
+const evalBisectSamplePool: SurfaceSample[] = [];
+const evalRaySamplesOut: SurfaceSample[] = [];
+const evalRaySamplePool: SurfaceSample[] = [];
+const evalMeasured: MeasuredPoint[] = Array.from({ length: 10 }, () => ({
+  u: 0, v: 0, surface: emptySurfaceSample(), x: 0, y: 0, z: 0, w: 0, inside: false,
+}));
+const evalMeasure: SurfaceSample[] = [];
+const evalOutsides: MeasuredPoint[] = [];
+const evalBisectLo = new Float64Array(4);
+const evalBisectHi = new Float64Array(4);
+const evalBisectMids = new Float64Array(4);
+const evalBisectProbesAll: Array<{ u: number; v: number }> = [
+  { u: 0, v: 0 }, { u: 0, v: 0 }, { u: 0, v: 0 }, { u: 0, v: 0 },
+];
+const evalBisectProbesActive: Array<{ u: number; v: number }> = [];
+const evalScreenX = new Float64Array(9);
+const evalScreenY = new Float64Array(9);
+const evalScreenValid = new Uint8Array(9);
+
 function evaluateView(job: ViewMeasurementContext, tile: TileId, bounds = job.input.surface.boundsFor(tile)): Evaluated {
   const { input } = job;
   const { view, source } = input;
   job.nodes += 1;
   const result = unmeasured(tile, outsideCoverage(source, tile));
   const span = tileAngularSpan(tile);
-  const nearest = nearestLocal(tile, job.camera);
+  const nearest = nearestLocal(tile, job.camera, evalNearestScratch);
   const m = view.ecefToClip;
 
   // Hull: a 3x3 grid and the nearest point, at the lowest height and at the
   // highest lifted by the curvature between grid points.
-  const hullPoints = [...GRID_POINTS, nearest];
+  const hullPoints = evalHullPoints;
   const lift = sagittaMeters(span / 2);
   let allOutside = 0b11111;
   let anyAboveHorizon = false;
-  const hull: Array<{ x: number; y: number; z: number }> = [];
+  const hull = evalHull;
   // The grid's positions depend only on the tile and the two heights.
   const low = bounds.min, high = bounds.max + lift;
   const grid = tileSurface(input.surface, tile, result.key);
   if (grid && !(grid.hull && Object.is(grid.hull.low, low) && Object.is(grid.hull.high, high))) {
-    grid.hull = { low, high, positions: GRID_POINTS.flatMap(point => {
-      const basis = tileSurfaceBasis(tile, point.u, point.v);
-      return [positionOnTileBasis(basis, low), positionOnTileBasis(basis, high)];
-    }) };
+    const positions = new Array<Vec3>(18);
+    for (let i = 0; i < 9; i++) {
+      const basis = tileSurfaceBasis(tile, GRID_POINTS[i].u, GRID_POINTS[i].v, evalBasisScratch);
+      positions[i * 2] = positionOnTileBasis(basis, low);
+      positions[i * 2 + 1] = positionOnTileBasis(basis, high);
+    }
+    grid.hull = { low, high, positions };
   }
   // Each point's position is `sampleTileSurface`'s, from one basis for both heights.
   const kept = grid?.hull?.positions;
   // A nearest corner is already one of the grid's exact low/high points.
   const nearestCorner = (nearest.u === 0 || nearest.u === 1) && (nearest.v === 0 || nearest.v === 1)
     ? nearest.v * 6 + nearest.u * 2 : -1;
-  for (let i = 0; i < hullPoints.length; i++) {
+  for (let i = 0; i < 10; i++) {
     const keptIndex = i < 9 ? i : nearestCorner;
-    const basis = kept && keptIndex >= 0 ? null : tileSurfaceBasis(tile, hullPoints[i].u, hullPoints[i].v);
+    const basis = kept && keptIndex >= 0 ? null : tileSurfaceBasis(tile, hullPoints[i].u, hullPoints[i].v, evalBasisScratch);
     for (let j = 0; j < 2; j++) {
-      const position = basis ? positionOnTileBasis(basis, j === 0 ? low : high) : kept![keptIndex * 2 + j];
-      hull.push(position);
+      const idx = i * 2 + j;
+      const position = basis ? positionOnTileBasis(basis, j === 0 ? low : high, evalHullScratch[idx]) : kept![keptIndex * 2 + j];
+      hull[idx] = position;
       // A point inside every plane leaves nothing for the others to clear.
       if (allOutside !== 0) allOutside &= clipOutcode(view, m, position);
     }
   }
   if (allOutside !== 0) return result;
-  for (const position of hull) if (!isBelowHorizon(view.camera, position)) { anyAboveHorizon = true; break; }
+  for (let i = 0; i < 20; i++) if (!isBelowHorizon(view.camera, hull[i])) { anyAboveHorizon = true; break; }
   // A tile wider than the visible cap could hide its visible part between
   // samples, so only small tiles are rejected point by point. Any tile is
   // rejected when its whole bounding sphere is behind the globe.
@@ -917,24 +1046,25 @@ function evaluateView(job: ViewMeasurementContext, tile: TileId, bounds = job.in
 
   const selectionWidth = job.cartographic ? view.logicalWidth : view.renderWidth;
   const selectionHeight = job.cartographic ? view.logicalHeight : view.renderHeight;
-  const surfaces = surfaceSamples(input, tile, hullPoints, bounds.max, result.key);
+  const surfaces = surfaceSamples(input, tile, hullPoints, bounds.max, result.key, evalHullSamplesOut, evalHullSamplePool);
   // Each point is its own clip point, `toClip` of its surface position; the first inside one is where bisection starts.
-  const measured = new Array<MeasuredPoint>(hullPoints.length);
-  const measure: SurfaceSample[] = [];
-  const outsides: MeasuredPoint[] = [];
+  const measured = evalMeasured;
+  const measure = evalMeasure;
+  measure.length = 0;
+  const outsides = evalOutsides;
+  outsides.length = 0;
   let from: MeasuredPoint | null = null;
-  for (let i = 0; i < hullPoints.length; i++) {
+  for (let i = 0; i < 10; i++) {
     const surface = surfaces[i], p = surface.position;
-    const sample: MeasuredPoint = {
-      u: hullPoints[i].u, v: hullPoints[i].v, surface,
-      x: p.x * m[0] + p.y * m[4] + p.z * m[8] + m[12],
-      y: p.x * m[1] + p.y * m[5] + p.z * m[9] + m[13],
-      z: p.x * m[2] + p.y * m[6] + p.z * m[10] + m[14],
-      w: p.x * m[3] + p.y * m[7] + p.z * m[11] + m[15],
-      inside: false,
-    };
+    const sample = measured[i];
+    sample.u = hullPoints[i].u;
+    sample.v = hullPoints[i].v;
+    sample.surface = surface;
+    sample.x = p.x * m[0] + p.y * m[4] + p.z * m[8] + m[12];
+    sample.y = p.x * m[1] + p.y * m[5] + p.z * m[9] + m[13];
+    sample.z = p.x * m[2] + p.y * m[6] + p.z * m[10] + m[14];
+    sample.w = p.x * m[3] + p.y * m[7] + p.z * m[11] + m[15];
     sample.inside = outcode(view, sample) === 0;
-    measured[i] = sample;
     if (sample.inside) {
       measure.push(surface);
       from ??= sample;
@@ -953,42 +1083,55 @@ function evaluateView(job: ViewMeasurementContext, tile: TileId, bounds = job.in
   if (from && !refine && outsides.length > 0) {
     // Each outside sample bisects on its own; their probes go to the surface together, a step at a time.
     const start = from, count = outsides.length;
-    const lo = [0, 0, 0, 0], hi = [1, 1, 1, 1], mids = [0, 0, 0, 0];
-    // The surface reads only the probes' u and v, so one set of probes serves every step.
-    const probes = outsides.map(() => ({ u: 0, v: 0 }));
-    const toward = (fractions: number[]) => {
-      for (let k = 0; k < count; k++) {
-        const outside = outsides[k];
-        probes[k].u = start.u + (outside.u - start.u) * fractions[k];
-        probes[k].v = start.v + (outside.v - start.v) * fractions[k];
-      }
-      return probes;
-    };
+    evalBisectProbesActive.length = count;
+    for (let k = 0; k < count; k++) {
+      evalBisectLo[k] = 0;
+      evalBisectHi[k] = 1;
+      evalBisectMids[k] = 0;
+      evalBisectProbesActive[k] = evalBisectProbesAll[k];
+    }
     for (let i = 0; i < 5; i++) {
-      for (let k = 0; k < count; k++) mids[k] = (lo[k] + hi[k]) / 2;
-      const samples = surfaceSamples(input, tile, toward(mids), bounds.max, result.key);
       for (let k = 0; k < count; k++) {
-        if (clipOutcode(view, m, samples[k].position) === 0) lo[k] = mids[k]; else hi[k] = mids[k];
+        const mid = (evalBisectLo[k] + evalBisectHi[k]) / 2;
+        evalBisectMids[k] = mid;
+        const outside = outsides[k];
+        evalBisectProbesAll[k].u = start.u + (outside.u - start.u) * mid;
+        evalBisectProbesAll[k].v = start.v + (outside.v - start.v) * mid;
+      }
+      surfacePositions(input, tile, evalBisectProbesActive, bounds.max, bisectPositionsScratch, result.key);
+      for (let k = 0; k < count; k++) {
+        if (clipOutcode(view, m, bisectPositionsScratch[k]) === 0) evalBisectLo[k] = evalBisectMids[k]; else evalBisectHi[k] = evalBisectMids[k];
       }
     }
-    measure.push(...surfaceSamples(input, tile, toward(lo), bounds.max, result.key));
+    for (let k = 0; k < count; k++) {
+      const outside = outsides[k];
+      evalBisectProbesAll[k].u = start.u + (outside.u - start.u) * evalBisectLo[k];
+      evalBisectProbesAll[k].v = start.v + (outside.v - start.v) * evalBisectLo[k];
+    }
+    const edgeSamples = surfaceSamples(input, tile, evalBisectProbesActive, bounds.max, result.key, evalBisectSamplesOut, evalBisectSamplePool);
+    for (let k = 0; k < edgeSamples.length; k++) measure.push(edgeSamples[k]);
   }
   if (measure.length === 0) {
     // No sample of the actual surface is in view. Loose height bounds can make
     // a tile look visible while its surface is not; test a hull at the heights
     // actually sampled before deciding it straddles the view.
     const heights = surfaceHeights(input.surface, tile, hullPoints, result.key);
-    if (heights.every(height => height !== null)) {
-      const known = heights as number[];
-      const low = Math.min(...known), high = Math.max(...known);
-      const margin = Math.max(100, (high - low) * 0.5);
+    let allKnown = true;
+    let hLow = Infinity, hHigh = -Infinity;
+    for (let i = 0; i < heights.length; i++) {
+      const h = heights[i];
+      if (h === null) { allKnown = false; break; }
+      if (h < hLow) hLow = h;
+      if (h > hHigh) hHigh = h;
+    }
+    if (allKnown) {
+      const margin = Math.max(100, (hHigh - hLow) * 0.5);
+      const loH = hLow - margin, hiH = hHigh + margin + lift;
       let outside = 0b11111;
-      const positionScratch = { x: 0, y: 0, z: 0 };
-      for (const point of hullPoints) {
-        const basis = tileSurfaceBasis(tile, point.u, point.v);
-        for (const height of [low - margin, high + margin + lift]) {
-          outside &= clipOutcode(view, m, positionOnTileBasis(basis, height, positionScratch));
-        }
+      for (let i = 0; i < 10; i++) {
+        const basis = tileSurfaceBasis(tile, hullPoints[i].u, hullPoints[i].v, evalBasisScratch);
+        outside &= clipOutcode(view, m, positionOnTileBasis(basis, loH, evalPositionScratch));
+        outside &= clipOutcode(view, m, positionOnTileBasis(basis, hiH, evalPositionScratch));
       }
       if (outside !== 0) {
         result.visible = false;
@@ -1002,9 +1145,13 @@ function evaluateView(job: ViewMeasurementContext, tile: TileId, bounds = job.in
         const at = lonLatToTileXY(point.lonDeg, point.latDeg, tile.z);
         return { u: at.x - tile.x, v: at.y - tile.y };
       });
-      if (rays.length > 0) measure.push(...surfaceSamples(input, tile, rays, bounds.max, result.key));
+      if (rays.length > 0) {
+        const raySamples = surfaceSamples(input, tile, rays, bounds.max, result.key, evalRaySamplesOut, evalRaySamplePool);
+        for (let k = 0; k < raySamples.length; k++) measure.push(raySamples[k]);
+      }
       if (measure.length === 0) {
-        for (const sample of measured) {
+        for (let i = 0; i < 10; i++) {
+          const sample = measured[i];
           if ((outcode(view, sample) & 16) === 0) measure.push(sample.surface);
         }
       }
@@ -1026,7 +1173,8 @@ function evaluateView(job: ViewMeasurementContext, tile: TileId, bounds = job.in
       result.screenArea = view.renderWidth * view.renderHeight;
       return result;
     }
-    for (const sample of measure) {
+    for (let i = 0; i < measure.length; i++) {
+      const sample = measure[i];
       const selection = projectedPixelFootprint(view, sample, source.tileWidth, source.tileHeight, selectionWidth, selectionHeight);
       const physical = job.cartographic
         ? projectedPixelFootprint(view, sample, source.tileWidth, source.tileHeight, view.renderWidth, view.renderHeight)
@@ -1037,20 +1185,32 @@ function evaluateView(job: ViewMeasurementContext, tile: TileId, bounds = job.in
   }
 
   // Screen area from the grid's four quads with vertices kept in the viewport.
-  const screen = measured.slice(0, 9).map(sample => toScreen(view, sample, view.renderWidth, view.renderHeight));
-  const clampX = (value: number) => Math.max(0, Math.min(view.renderWidth, value));
-  const clampY = (value: number) => Math.max(0, Math.min(view.renderHeight, value));
+  const rw = view.renderWidth, rh = view.renderHeight;
+  for (let i = 0; i < 9; i++) {
+    const clip = measured[i];
+    if (nearDistance(view, clip) < 0 || clip.w <= 0) {
+      evalScreenValid[i] = 0;
+    } else {
+      evalScreenValid[i] = 1;
+      const sx = ((clip.x / clip.w + 1) / 2) * rw;
+      const sy = ((1 - clip.y / clip.w) / 2) * rh;
+      evalScreenX[i] = Math.max(0, Math.min(rw, sx));
+      evalScreenY[i] = Math.max(0, Math.min(rh, sy));
+    }
+  }
   let behind = false;
-  for (const quad of QUADS) {
-    if (screen[quad[0]] === null || screen[quad[1]] === null || screen[quad[2]] === null || screen[quad[3]] === null) {
+  for (let q = 0; q < 4; q++) {
+    const quad = QUADS[q];
+    const q0 = quad[0], q1 = quad[1], q2 = quad[2], q3 = quad[3];
+    if (!evalScreenValid[q0] || !evalScreenValid[q1] || !evalScreenValid[q2] || !evalScreenValid[q3]) {
       behind = true;
       continue;
     }
     let twice = 0;
-    for (let i = 0; i < 4; i++) {
-      const p = screen[quad[i]]!, q = screen[quad[(i + 1) % 4]]!;
-      twice += clampX(p.x) * clampY(q.y) - clampX(q.x) * clampY(p.y);
-    }
+    twice += evalScreenX[q0] * evalScreenY[q1] - evalScreenX[q1] * evalScreenY[q0];
+    twice += evalScreenX[q1] * evalScreenY[q2] - evalScreenX[q2] * evalScreenY[q1];
+    twice += evalScreenX[q2] * evalScreenY[q3] - evalScreenX[q3] * evalScreenY[q2];
+    twice += evalScreenX[q3] * evalScreenY[q0] - evalScreenX[q0] * evalScreenY[q3];
     result.screenArea += Math.abs(twice) / 2;
   }
   if (behind) {
@@ -1058,7 +1218,7 @@ function evaluateView(job: ViewMeasurementContext, tile: TileId, bounds = job.in
     // as when the tile lies around the camera. The screen rays that land in
     // the tile say how much of the view it fills.
     const share = raysWithin().length / SCREEN_GROUND_RAYS;
-    result.screenArea = Math.max(result.screenArea, share * view.renderWidth * view.renderHeight);
+    result.screenArea = Math.max(result.screenArea, share * rw * rh);
   }
   return result;
 }

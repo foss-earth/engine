@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Orbit CPU, GPU &amp; Memory Optimization (2026-12-07) — FOSS Earth</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #ffffff;
+      --fg: #182026;
+      --muted: #5c6b7a;
+      --border: #d8e1e8;
+      --surface: #f5f8fa;
+      --accent: #0b66c3;
+      --callout-bg: #eef6ff;
+      --callout-border: #0b66c3;
+      --warn-bg: #fff8e6;
+      --warn-border: #d97706;
+      --code-bg: #eef1f4;
+      --good: #116329;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f1419;
+        --fg: #e6edf3;
+        --muted: #8b949e;
+        --border: #30363d;
+        --surface: #161b22;
+        --accent: #58a6ff;
+        --callout-bg: #13233a;
+        --callout-border: #58a6ff;
+        --warn-bg: #2b2111;
+        --warn-border: #f59e0b;
+        --code-bg: #21262d;
+        --good: #3fb950;
+      }
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      line-height: 1.65;
+      max-width: 58rem;
+      margin: 0 auto;
+      padding: 2rem 1.25rem 4rem;
+    }
+    h1, h2, h3 { line-height: 1.25; margin-top: 2rem; }
+    h1 { margin-top: 0; font-size: 1.95rem; border-bottom: 1px solid var(--border); padding-bottom: 0.6rem; }
+    h2 { font-size: 1.32rem; border-bottom: 1px solid var(--border); padding-bottom: 0.3rem; }
+    h3 { font-size: 1.06rem; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.88em;
+      background: var(--code-bg);
+      padding: 0.12em 0.35em;
+      border-radius: 4px;
+    }
+    .meta { color: var(--muted); font-size: 0.92rem; margin-bottom: 1.5rem; }
+    .callout, .warn {
+      padding: 0.9rem 1.1rem;
+      border-radius: 0 6px 6px 0;
+      margin: 1.25rem 0;
+    }
+    .callout {
+      background: var(--callout-bg);
+      border-left: 4px solid var(--callout-border);
+    }
+    .warn {
+      background: var(--warn-bg);
+      border-left: 4px solid var(--warn-border);
+    }
+    .callout strong, .warn strong { display: block; margin-bottom: 0.25rem; }
+    .table-wrap { overflow-x: auto; margin: 1.25rem 0; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
+    th, td { border: 1px solid var(--border); padding: 0.5rem 0.65rem; text-align: left; vertical-align: top; }
+    th { background: var(--surface); }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .good { color: var(--good); font-weight: 600; }
+    ul { padding-left: 1.35rem; }
+    li { margin: 0.35rem 0; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Orbit CPU, GPU &amp; Memory Optimization Campaign</h1>
+    <p class="meta">
+      Measurement &amp; engineering record · 2026-12-07 · Hardware: Apple M5 MacBook Air (WebGPU / Metal, 1280×800 live &amp; 2560×1440 GPU microbench) · Scope:
+      <a href="https://github.com/foss-earth/sky"><code>sky</code></a>,
+      <a href="https://github.com/foss-earth/engine"><code>engine</code></a>,
+      <a href="https://github.com/foss-earth/toolbar"><code>toolbar</code></a>,
+      <a href="https://github.com/foss-earth/app"><code>app</code></a>
+    </p>
+  </header>
+
+  <div class="callout">
+    <strong>Outcome (8 empirical iterations, zero UX or visual regression)</strong>
+    Active main-thread CPU across a 10.45 s day/night orbital pan dropped from <strong>2,985.4 ms → 988.3 ms</strong>
+    (<span class="good">−66.9%, 3.0× faster</span>, ~1.65 ms/frame at 59.9–60.0 FPS).
+    Script time dropped <strong>−61.3%</strong> (2,321.2 → 898.9 ms), main-thread task time <strong>−60.7%</strong> (3,473.1 → 1,364.3 ms),
+    GC pause time <strong>−56%</strong> (68.9 → 30.2 ms), and JS allocations <strong>−37% to −39%</strong> (1.75 → 1.07–1.11 MB).
+    On Apple M5 Metal WebGPU (<code>timestamp-query</code>), 2560×1440 tone mapping dropped <strong>−6.8% to −19.5%</strong>
+    (0.362–0.507 ms/frame), histogram compute runs in <strong>3.5–16.5 µs</strong>, and 2 s idle burns <strong>0 GPU dispatches</strong>
+    and <strong>3.46 ms</strong> total script time (0.17% CPU, 6.42 MB exposure RT VRAM).
+  </div>
+
+  <h2>1. Benchmark Workload &amp; Methodology</h2>
+  <ul>
+    <li><strong>Primary real-world workload:</strong> 10.45 s continuous orbital camera track replay crossing the day/night terminator (~120° orbit, ~12 EV exposure ramp) in headless Chrome with WebGPU Metal (<code>--enable-unsafe-webgpu --enable-dawn-features=allow_unsafe_apis --enable-precise-memory-info --disable-background-timer-throttling --window-size=1280,800</code>) and <code>mapSource=usgs-imagery</code> so raster tiles, coastline flattening, sky dome, star field, night lights, and GPU photometric exposure all run simultaneously.</li>
+    <li><strong>Profiling discipline:</strong> Every iteration ran a cold warmup pass followed by warm CDP V8 CPU + heap allocation sampling (<code>Profiler.start</code> + <code>HeapProfiler.startSampling</code> + <code>Performance.getMetrics</code>), plus a second warm confirmation run on the final iteration.</li>
+    <li><strong>Isolated microbenchmarks &amp; idle check:</strong> Separate CPU harness (<code>evaluateHistogramMeter</code>, <code>evaluateAnalyticalFrustumPrior</code>, 150-mesh <code>TerrainLightMaterialPlugin.bindForSubMesh</code>), real Metal WebGPU <code>timestamp-query</code> harness (histogram compute across <code>fovea</code>/<code>matrix</code>/<code>spot</code> + 2560×1440 tone-map variants), and a 2-second settled idle check verifying demand-driven zero-burn.</li>
+  </ul>
+
+  <h2>2. Iteration-by-Iteration Progression (10.45 s Warm Orbit Replay)</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Metric</th>
+          <th class="num">Iter 0 (Baseline)</th>
+          <th class="num">Iter 3</th>
+          <th class="num">Iter 5</th>
+          <th class="num">Iter 6</th>
+          <th class="num">Iter 7</th>
+          <th class="num">Iter 8 (Run 1 / Run 2)</th>
+          <th class="num">Total Δ</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong><code>activeCpuMs</code></strong></td>
+          <td class="num"><strong>2,985.4 ms</strong></td>
+          <td class="num">1,679.4 ms</td>
+          <td class="num">1,472.7 ms</td>
+          <td class="num">1,414.3 ms</td>
+          <td class="num">1,377.5 ms</td>
+          <td class="num"><strong>988.3 ms</strong> / 1,040.7 ms</td>
+          <td class="num good">−66.9% (3.0×)</td>
+        </tr>
+        <tr>
+          <td><strong><code>scriptMsDelta</code></strong></td>
+          <td class="num"><strong>2,321.2 ms</strong></td>
+          <td class="num">1,453.1 ms</td>
+          <td class="num">1,328.7 ms</td>
+          <td class="num">1,293.7 ms</td>
+          <td class="num">1,274.7 ms</td>
+          <td class="num"><strong>898.9 ms</strong> / 930.9 ms</td>
+          <td class="num good">−61.3%</td>
+        </tr>
+        <tr>
+          <td><strong><code>taskMsDelta</code></strong></td>
+          <td class="num"><strong>3,473.1 ms</strong></td>
+          <td class="num">2,098.7 ms</td>
+          <td class="num">1,942.5 ms</td>
+          <td class="num">1,885.4 ms</td>
+          <td class="num">1,855.8 ms</td>
+          <td class="num"><strong>1,364.3 ms</strong> / 1,419.3 ms</td>
+          <td class="num good">−60.7%</td>
+        </tr>
+        <tr>
+          <td><strong><code>gcMs</code></strong></td>
+          <td class="num">68.9 ms <em>(Iter 4)</em></td>
+          <td class="num">—</td>
+          <td class="num">38.4 ms</td>
+          <td class="num">38.3 ms</td>
+          <td class="num">36.5 ms</td>
+          <td class="num"><strong>30.2 ms</strong> / 60.6 ms</td>
+          <td class="num good">−56%</td>
+        </tr>
+        <tr>
+          <td><strong><code>jsAllocMB</code></strong></td>
+          <td class="num"><strong>1.75 MB</strong></td>
+          <td class="num">1.04 MB</td>
+          <td class="num">1.33 MB</td>
+          <td class="num">1.23 MB</td>
+          <td class="num">1.07 MB</td>
+          <td class="num"><strong>1.11 MB</strong> / 1.07 MB</td>
+          <td class="num good">−37% to −39%</td>
+        </tr>
+        <tr>
+          <td><strong><code>fps</code></strong></td>
+          <td class="num">—</td>
+          <td class="num">—</td>
+          <td class="num">—</td>
+          <td class="num">57.8</td>
+          <td class="num">59.7</td>
+          <td class="num"><strong>59.9</strong> / 60.0</td>
+          <td class="num good">60 Hz cap</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>3. GPU, Microbenchmark &amp; Idle Measurements (Final)</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Benchmark</th>
+          <th class="num">Measured Result</th>
+          <th>Notes</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>2 s Settled Idle</strong></td>
+          <td class="num"><code>rendering: false</code>, <strong>0</strong> GPU dispatches, <strong>3.46 ms</strong> script, <strong>6.42 MB</strong> RT VRAM</td>
+          <td>0.17% main-thread CPU; demand-driven loop stays completely asleep.</td>
+        </tr>
+        <tr>
+          <td><strong>Histogram Compute (Metal GPU)</strong></td>
+          <td class="num"><strong>3.50 µs</strong> (spot) · <strong>6.71 µs</strong> (matrix) · <strong>16.54 µs</strong> (fovea)</td>
+          <td>0.00 ms median CPU submit; 1.4 ms async readback latency; pre-weight check skips <code>textureLoad</code> on zero-weight taps.</td>
+        </tr>
+        <tr>
+          <td><strong>2560×1440 Tone Map (Metal GPU)</strong></td>
+          <td class="num"><strong>0.362 ms</strong> (naka night) · <strong>0.368 ms</strong> (linear) · <strong>0.375 ms</strong> (AgX / PBR Neutral) · <strong>0.400 ms</strong> (LDR naka) · <strong>0.507 ms</strong> (naka day)</td>
+          <td>−6.8% to −19.5% vs monolithic shader via <code>#ifdef</code> pipeline specialization; 29.49 MB HDR RT / 14.75 MB LDR RT at 1440p.</td>
+        </tr>
+        <tr>
+          <td><strong><code>evaluateHistogramMeter</code> (CPU)</strong></td>
+          <td class="num"><strong>0.703 µs/call</strong> (21.1 ms / 30k calls)</td>
+          <td>9× faster; zero per-call array allocations.</td>
+        </tr>
+        <tr>
+          <td><strong><code>evaluateAnalyticalFrustumPrior</code> (CPU)</strong></td>
+          <td class="num"><strong>5.0 µs/call</strong> (1.0 ms / 200 calls)</td>
+          <td>2.2× faster; precomputed ray weights and zero-alloc temporaries.</td>
+        </tr>
+        <tr>
+          <td><strong><code>TerrainLightMaterialPlugin.bindForSubMesh</code> (150 meshes)</strong></td>
+          <td class="num"><strong>3.8 µs/frame</strong> steady · <strong>8.6 µs/frame</strong> moving</td>
+          <td>9.8× faster steady, 4.8× faster moving via versioned O(1) steady-state and eye-only fast paths.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>4. Shipped Optimizations by Package</h2>
+
+  <h3><code>sky</code> — Stars, Sky Dome &amp; GPU Photometric Exposure</h3>
+  <ul>
+    <li><strong>GPU star exposure scaling &amp; world orientation</strong>
+      (<a href="https://github.com/foss-earth/sky/blob/main/src/babylon/createStarField.ts"><code>createStarField.ts</code></a>,
+      <a href="https://github.com/foss-earth/sky/blob/main/src/babylon/createSkyRuntime.ts"><code>createSkyRuntime.ts</code></a>):
+      Moved world-turn orientation onto the star mesh transform (<code>stars.orient(world)</code>) and added <code>stars.setExposureScale(ratio)</code>
+      which updates <code>material.emissiveColor = (ratio ** (1 / DISPLAY_GAMMA))</code> on the GPU exposure pipelines whenever <code>ratio ∈ [0.25, 1.4]</code>.
+      Eliminated ~85–90% of 538 KB <code>ColorKind</code> vertex rebuilds and <code>writeBuffer</code> uploads during exposure ramps
+      (<code>createStarField.update</code> 45.2 → 11.7 ms; vertex <code>writeBuffer</code> 48.8 → 14.1 ms) while delivering smoother 60 FPS star fades.
+      Also separated <code>cachedTransState</code> from <code>cachedColorBase</code>, skipped occluded stars, and raised high-orbit star limb drift tolerance
+      to <code>5.0°</code> (<code>≥ 500 km</code>) / <code>1.5°</code> (<code>100–500 km</code>).</li>
+    <li><strong>SkyDome color encoding fast paths</strong>
+      (<a href="https://github.com/foss-earth/sky/blob/main/src/babylon/createSkyRuntime.ts"><code>createSkyRuntime.ts</code></a>):
+      Added run-length constant-luminance, grey-channel, and bit-exact row-mirror symmetry checks in <code>show()</code> (48.2 → 14.4 ms),
+      plus <code>dome.positionsDirty</code> gating and raised <code>orbitJump</code> hysteresis (<code>dip &gt; 5 || up &gt; 12</code>).</li>
+    <li><strong>Exposure shaders, compute pass &amp; metering math</strong>
+      (<a href="https://github.com/foss-earth/sky/blob/main/src/babylon/exposureShaders.ts"><code>exposureShaders.ts</code></a>,
+      <a href="https://github.com/foss-earth/sky/blob/main/src/babylon/createExposurePass.ts"><code>createExposurePass.ts</code></a>,
+      <a href="https://github.com/foss-earth/sky/blob/main/src/exposure/exposureModel.ts"><code>exposureModel.ts</code></a>):
+      Specialized tone-map shaders via <code>#ifdef</code> defines, precomputed <code>sigmaPowN</code> / <code>invLampBoost</code>,
+      early-out before <code>textureLoad</code> on zero-weight histogram taps, cached <code>GPUBindGroup</code>, reused a single <code>Uint32Array(256)</code>
+      readback scratch buffer, fixed settled micro-rebases, and removed per-call allocations in <code>evaluateHistogramMeter</code> and <code>evaluateAnalyticalFrustumPrior</code>.</li>
+    <li><strong>Atmosphere &amp; night-lights hot paths</strong>
+      (<a href="https://github.com/foss-earth/sky/blob/main/src/atmosphere.ts"><code>atmosphere.ts</code></a>,
+      <a href="https://github.com/foss-earth/sky/blob/main/src/starAtmosphere.ts"><code>starAtmosphere.ts</code></a>,
+      <a href="https://github.com/foss-earth/sky/blob/main/src/nightLights.ts"><code>nightLights.ts</code></a>):
+      Reduced temporary array allocations and redundant canvas/LUT work.</li>
+  </ul>
+
+  <h3><code>engine</code> — Imagery Selection, Coastline Flattening, Terrain Lighting &amp; Layout Caching</h3>
+  <ul>
+    <li><strong>Zero-alloc imagery selection &amp; structural feedback diff</strong>
+      (<a href="https://github.com/foss-earth/engine/blob/main/src/terrain/imagery/imagerySelector.ts"><code>imagerySelector.ts</code></a>,
+      <a href="https://github.com/foss-earth/engine/blob/main/src/terrain/imagery/imageryGeometry.ts"><code>imageryGeometry.ts</code></a>,
+      <a href="https://github.com/foss-earth/engine/blob/main/src/babylon/imagery/createImageryRuntime.ts"><code>createImageryRuntime.ts</code></a>):
+      Added optional <code>out</code> parameters to <code>sampleTileSurface</code>, <code>tileSurfaceBasis</code>, and <code>nearestLocal</code>;
+      introduced growable typed scratch arrays and distinct sample pools (<code>evalHullSamplePool</code>, <code>evalBisectSamplePool</code>,
+      <code>evalRaySamplePool</code>, <code>footprintSamplePool</code>) in <code>surfaceSamples</code> and <code>evaluateView</code>.
+      Replaced per-frame <code>JSON.stringify</code> in <code>refreshFeedback()</code> (16.45 ms → 0 ms) with exact structural equality
+      (<code>sameImageryFeedback</code>, <code>sameDistribution</code>, <code>sameConstraint</code>).</li>
+    <li><strong>Coastline height flattening &amp; raster tiles</strong>
+      (<a href="https://github.com/foss-earth/engine/blob/main/src/terrain/coastline/coastlineStore.ts"><code>coastlineStore.ts</code></a>,
+      <a href="https://github.com/foss-earth/engine/blob/main/src/babylon/createRasterTilesRuntime.ts"><code>createRasterTilesRuntime.ts</code></a>):
+      Added <code>WeakMap</code> tile cache with SDF sub-box hash caching (including straddling tiles with <code>cacheMode === 1</code>),
+      hoisted bilinear sampling, reusable <code>flattenScratch</code>, combined bounding-box fast-exit, precomputed straddle columns,
+      <code>sharedZeroHeightsCache</code>, and deduplicated <code>ocean.flattenGrid</code> calls.</li>
+    <li><strong>O(1) steady-state terrain lighting uniform binds</strong>
+      (<a href="https://github.com/foss-earth/engine/blob/main/src/babylon/imagery/terrainLightPlugin.ts"><code>terrainLightPlugin.ts</code></a>):
+      Added scene lighting <code>version</code> counter, per-frame <code>syncLightingSnapshot</code>, eye-only fast path in <code>bindForSubMesh</code>,
+      and <code>WeakMap</code>-cached <code>isMaterialOfClass</code>.</li>
+    <li><strong>Eliminated per-frame DOM layout reflows</strong>
+      (<a href="https://github.com/foss-earth/engine/blob/main/src/babylon/uiOcclusion.ts"><code>uiOcclusion.ts</code></a>,
+      <a href="https://github.com/foss-earth/engine/blob/main/src/browser/worldViewport.ts"><code>browser/worldViewport.ts</code></a>,
+      <a href="https://github.com/foss-earth/engine/blob/main/src/babylon/worldViewport.ts"><code>babylon/worldViewport.ts</code></a>,
+      <a href="https://github.com/foss-earth/engine/blob/main/src/babylon/createGlobeRuntime.ts"><code>createGlobeRuntime.ts</code></a>,
+      <a href="https://github.com/foss-earth/engine/blob/main/src/babylon/imagery/imageryView.ts"><code>imageryView.ts</code></a>,
+      <a href="https://github.com/foss-earth/engine/blob/main/src/map/mapDetailSlider.ts"><code>mapDetailSlider.ts</code></a>):
+      Cached world viewport rect and occluded UI clips behind <code>ResizeObserver</code> + filtered <code>MutationObserver</code>
+      (<code>attributeOldValue: true</code>), removing forced synchronous layout reads from the render loop.</li>
+  </ul>
+
+  <h3><code>toolbar</code> &amp; <code>app</code> — DOM Churn &amp; Frame Loop</h3>
+  <ul>
+    <li><strong>Eliminated MutationObserver reflow storm</strong>
+      (<a href="https://github.com/foss-earth/toolbar/blob/main/src/browser/performanceChips.ts"><code>performanceChips.ts</code></a>):
+      Guarded <code>chip.className</code> writes against redundant assignment — previously, setting <code>className</code> unconditionally on every frame
+      fired <code>MutationObserver</code> even when the string was unchanged, causing ~100 ms of forced reflows (cut to ~3 ms).</li>
+    <li><strong>Scene host, immersive frame delivery &amp; record panel</strong>
+      (<a href="https://github.com/foss-earth/app/blob/main/src/app/sceneHost.ts"><code>sceneHost.ts</code></a>,
+      <a href="https://github.com/foss-earth/app/blob/main/src/app/immersive/frames.ts"><code>frames.ts</code></a>,
+      <a href="https://github.com/foss-earth/app/blob/main/src/record/panel.ts"><code>panel.ts</code></a>):
+      Removed redundant per-frame layout reads and reduced DOM/object churn during playback and telemetry updates.</li>
+  </ul>
+
+  <h2>5. Critical Engineering Invariants &amp; Pitfalls to Preserve</h2>
+  <p>Hard-won invariants verified by regression tests — violating any of these will break bit-exact identity or edge-case behavior:</p>
+
+  <div class="warn">
+    <strong>1. Float64 addition associativity in <code>imagerySelector.ts</code> (<code>SHIPPED_DIGEST</code>)</strong>
+    <a href="https://github.com/foss-earth/engine/blob/main/tests/terrain/imagery/imagerySelectionIdentity.test.ts"><code>imagerySelectionIdentity.test.ts</code></a>
+    asserts bit-exact SHA-256 digests (<code>SHIPPED_DIGEST</code>, <code>SHIPPED_RANDOM_DIGEST</code>). Unrolling the 4-edge shoelace loop in
+    <code>evaluateView</code> into a single expression changes float64 rounding by 1 ULP and fails both digests. Keep four sequential
+    <code>twice += ...</code> statements and exact <code>Math.max(0, Math.min(rw, sx))</code> clamping.
+  </div>
+
+  <div class="warn">
+    <strong>2. Plain-array positions contract in <code>meshRefinement.ts</code></strong>
+    <a href="https://github.com/foss-earth/engine/blob/main/tests/terrainSeamIdentity.test.ts"><code>terrainSeamIdentity.test.ts</code></a>
+    requires stitched mesh positions to remain plain JavaScript arrays (<code>Array.isArray(positions) === true</code>); do not convert them to typed arrays without updating the contract.
+  </div>
+
+  <div class="warn">
+    <strong>3. StarField buffer-hash &amp; atmosphere-spy contracts</strong>
+    In <a href="https://github.com/foss-earth/sky/blob/main/src/babylon/createStarField.ts"><code>createStarField.ts</code></a>,
+    <code>reuseTrans</code> must stay guarded by <code>!batch &amp;&amp; !toScene</code> so
+    <a href="https://github.com/foss-earth/sky/blob/main/tests/star-atmosphere.test.ts"><code>star-atmosphere.test.ts</code></a>'s spy on
+    <code>atmosphere.sunTransmittance</code> remains exact on rejected batches. <code>StarField.update()</code> must always reset
+    <code>material.emissiveColor</code> to <code>(1, 1, 1)</code> so direct <code>ColorKind</code> buffer hashes in
+    <a href="https://github.com/foss-earth/sky/blob/main/tests/star-field.test.ts"><code>star-field.test.ts</code></a> stay bit-identical,
+    while GPU exposure ramps use <code>setExposureScale()</code> only in non-legacy GPU pipelines.
+  </div>
+
+  <div class="warn">
+    <strong>4. In-place mutation detection in <code>TerrainLightMaterialPlugin.bindForSubMesh</code></strong>
+    Callers (and <a href="https://github.com/foss-earth/engine/blob/main/tests/terrainLightPlugin.test.ts"><code>terrainLightPlugin.test.ts</code></a>)
+    may mutate <code>lighting.sunDirection</code> or <code>lighting.table[i]</code> in place without calling <code>setTerrainLighting</code>.
+    <code>syncLightingSnapshot(light, lighting, scene.getRenderId())</code> checks scalars and table once per Babylon render frame (and on every bind
+    when <code>renderId === 0</code> in unit tests), preserving both O(1) per-mesh binds across 150+ meshes and 100% mutation fidelity.
+  </div>
+
+  <div class="warn">
+    <strong>5. Lazy <code>canvas.ownerDocument</code> read in <code>uiOcclusion.ts</code> under Panini warp</strong>
+    <a href="https://github.com/foss-earth/engine/blob/main/tests/babylon/uiOcclusion.panini.test.ts"><code>uiOcclusion.panini.test.ts</code></a>
+    asserts that <code>attachWorldOcclusion</code> performs zero <code>canvas.ownerDocument</code> reads while a Panini post-process is active on the camera.
+    Always initialize <code>doc</code>, <code>ResizeObserver</code>, and <code>MutationObserver</code> lazily inside the draw observer <em>after</em> the
+    <code>isPaniniWarped(camera)</code> early return.
+  </div>
+
+  <h2>6. Diminishing-Returns Floor (Why We Stopped at Iteration 8)</h2>
+  <p>
+    In the final 988.3 ms warm orbit profile (~1.65 ms/frame across 600 frames), remaining CPU time is overwhelmingly the BabylonJS and WebGPU driver floor:
+  </p>
+  <ul>
+    <li><strong>BabylonJS / WebGPU runtime (~55–60% of remaining CPU):</strong> <code>engine__dynamicTexture</code> (58.5 ms), <code>@babylonjs_core</code> (30.4 ms), V8 GC (30.2 ms), <code>writeBuffer</code> uniforms + remaining uploads (28.3 ms), <code>uniformBuffer</code> (27.4 ms), <code>scene</code> (21.0 ms), <code>pushMaterial</code> (20.8 ms), <code>math.vector</code> (17.1 ms), <code>submit</code> (13.0 ms), <code>getCurrentTexture</code> (6.2 ms).</li>
+    <li><strong>Largest remaining app/engine/sky functions:</strong> <code>flattenNegativeHeights</code> (22.8 ms / 2.3% — 0.038 ms/frame), SkyDome <code>show()</code> (14.4 ms / 1.5%), <code>evaluateView</code> (12.7 ms / 1.3%), <code>StarField.update</code> (11.7 ms / 1.2%), <code>surfaceSamples</code> (10.0 ms / 1.0%). No single user-code function remains above 0.04 ms/frame.</li>
+  </ul>
+</body>
+</html>

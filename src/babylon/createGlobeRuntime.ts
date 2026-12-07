@@ -604,6 +604,7 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
   };
   const coastlineRuntime: CoastlineRuntime = createCoastlineRuntime(scene, {
     oceanDataBaseUrl: options.oceanDataBaseUrl,
+    createSdfRunner: options.mapPorts.createCoastlineSdfRunner ? () => options.mapPorts.createCoastlineSdfRunner?.() ?? null : undefined,
     onDownloadBytes: downloadMeter.addBytes,
     nowMs: clock.nowMs,
     onChange: () => {
@@ -799,23 +800,29 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
   const overlayCamera = new Camera("globe-overlay-camera", Vector3.Zero(), scene);
   overlayCamera.layerMask = OVERLAY_LAYER_MASK;
   let overlayMainCamera: Camera | null = null;
+  const overlayActiveCameras: [Camera, Camera] = [overlayCamera, overlayCamera];
+  const overlayIdentityView = Matrix.Identity();
+  (overlayCamera as unknown as { _getViewMatrix: () => Matrix })._getViewMatrix = () =>
+    overlayMainCamera ? overlayMainCamera.getViewMatrix() : overlayIdentityView;
   const overlayBeforeRender = scene.onBeforeRenderObservable.add(() => {
     if (disposed) return;
     const mainCam = scene.activeCamera;
     if (!mainCam || mainCam === overlayCamera || mainCam.cameraRigMode !== 0 || presentationMaskBefore !== null) {
-      if (scene.activeCameras && scene.activeCameras.includes(overlayCamera)) scene.activeCameras = null;
+      if (scene.activeCameras && (scene.activeCameras === overlayActiveCameras || scene.activeCameras.includes(overlayCamera))) scene.activeCameras = null;
       overlayMainCamera = null;
       return;
     }
     let hasOverlayMesh = false;
-    for (const mesh of scene.meshes) {
+    const meshes = scene.meshes;
+    for (let i = 0; i < meshes.length; i++) {
+      const mesh = meshes[i];
       if ((mesh.layerMask & OVERLAY_LAYER_MASK) !== 0 && mesh.isEnabled() && mesh.isVisible) {
         hasOverlayMesh = true;
         break;
       }
     }
     if (!hasOverlayMesh) {
-      if (scene.activeCameras && scene.activeCameras.includes(overlayCamera)) scene.activeCameras = null;
+      if (scene.activeCameras && (scene.activeCameras === overlayActiveCameras || scene.activeCameras.includes(overlayCamera))) scene.activeCameras = null;
       overlayMainCamera = null;
       return;
     }
@@ -829,9 +836,10 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     overlayCamera.viewport.y = mainCam.viewport.y;
     overlayCamera.viewport.width = mainCam.viewport.width;
     overlayCamera.viewport.height = mainCam.viewport.height;
-    (overlayCamera as unknown as { _getViewMatrix: () => Matrix })._getViewMatrix = () => mainCam.getViewMatrix();
     overlayCamera.freezeProjectionMatrix(mainCam.getProjectionMatrix());
-    scene.activeCameras = [mainCam, overlayCamera];
+    overlayActiveCameras[0] = mainCam;
+    overlayActiveCameras[1] = overlayCamera;
+    if (scene.activeCameras !== overlayActiveCameras) scene.activeCameras = overlayActiveCameras;
   });
   const overlayAfterRender = scene.onAfterRenderObservable.add(() => {
     if (overlayMainCamera && scene.activeCamera === overlayCamera) {
@@ -1174,7 +1182,9 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
       const started = profiler.clock();
       updateTerrainPreparationCamera();
       profiler.add("map/camera", started);
+      const coastlineStarted = profiler.clock();
       syncCoastlineViewAndShader();
+      profiler.add("map/coastline", coastlineStarted);
       syncWorldOverlayViewAndShader();
       pumpMaps(workNow);
       adoptRasterCoverage();
@@ -1206,7 +1216,10 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     }
     updateTerrainPreparationCamera();
     profiler.add("map/camera", started);
+    // Window moves, coastline rasterization and field adoption; the distance transform itself runs in the worker when the host supplies one.
+    started = profiler.clock();
     syncCoastlineViewAndShader();
+    profiler.add("map/coastline", started);
     syncWorldOverlayViewAndShader();
     // This host frame's work pass updated the maps already when it asked for this frame.
     if (pumpedAt !== frameNow) pumpMaps(frameNow);

@@ -146,9 +146,13 @@ export function createMapDetailSlider(options: MapDetailSliderOptions): MapDetai
   let painted = "";
   const barNodes: SVGRectElement[] = [];
   let resizeFrame = 0;
+  let cachedRailWidth: number | null = null;
   const railWidth = (): number => {
+    if (cachedRailWidth !== null) return cachedRailWidth;
     const width = rail.getBoundingClientRect().width;
-    return width > 0 ? width : 41;
+    const resolved = width > 0 ? width : 41;
+    if (typeof ResizeObserver !== "undefined" && width > 0) cachedRailWidth = resolved;
+    return resolved;
   };
   const paintDistribution = (presentation: "distribution" | "marker", layout: DetailBinLayout | null, width: number): void => {
     if (presentation !== "distribution" || !layout || layout.bars.every(bar => bar.height === 0)) {
@@ -320,7 +324,9 @@ export function createMapDetailSlider(options: MapDetailSliderOptions): MapDetai
     shown = undefined;
     update();
   });
-  const resize = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => {
+  const resize = typeof ResizeObserver === "undefined" ? null : new ResizeObserver((entries) => {
+    const w = entries[entries.length - 1]?.contentRect?.width;
+    cachedRailWidth = typeof w === "number" && w > 0 ? w : null;
     if (resizeFrame) return;
     resizeFrame = requestAnimationFrame(() => {
       resizeFrame = 0;

@@ -28,6 +28,7 @@ import {
   sampleSdfRange,
   type CoastlineSdfGrid,
 } from "./coastlineSdf.js";
+import type { CoastlineSdfJob, CoastlineSdfJobResult, CoastlineSdfRunner } from "./coastlineSdfJob.js";
 import {
   getGlobalCoastlineTiles,
   GLOBAL_COASTLINE_TILES_PER_AXIS,
@@ -191,8 +192,8 @@ export type CoastlineFetch = (
 ) => Promise<CoastlineFetchResponse>;
 
 export interface CoastlineStoreOptions {
-  /** Custom fetch implementation (defaults to `globalThis.fetch`). */
-  fetch?: CoastlineFetch;
+  /** Custom fetch implementation (defaults to `globalThis.fetch`); `null` keeps the store offline. */
+  fetch?: CoastlineFetch | null;
   /**
    * Optional base URL of a static `foss-earth/ocean-data` deployment (e.g. GitHub Pages)
    * serving `index.bin`, `coast/z{z}/{sx}/{sy}.fodc`, and `bathy/z{z}/{sx}/{sy}.fodb`.
@@ -213,6 +214,12 @@ export interface CoastlineStoreOptions {
   onChange?: () => void;
   /** Optional byte accounting callback for download meter. */
   onDownloadBytes?: (bytes: number) => void;
+  /**
+   * Optional host-supplied runner (a worker) for the distance transforms, created
+   * on first use. Without one, or after it fails, the store computes them on the
+   * calling thread. With one, reads return the previous field until the new one arrives.
+   */
+  createSdfRunner?: () => CoastlineSdfRunner | null;
 }
 
 export interface CoastlineStore {
@@ -544,7 +551,8 @@ function createAbortHandle(): AbortHandle | null {
 }
 
 export function createCoastlineStore(options: CoastlineStoreOptions = {}): CoastlineStore {
-  const fetchFn: CoastlineFetch | null = options.fetch ?? (typeof globalThis.fetch === "function" ? (globalThis.fetch.bind(globalThis) as unknown as CoastlineFetch) : null);
+  const fetchFn: CoastlineFetch | null = options.fetch === null ? null
+    : options.fetch ?? (typeof globalThis.fetch === "function" ? (globalThis.fetch.bind(globalThis) as unknown as CoastlineFetch) : null);
   const maxInFlight = Math.max(1, options.maxInFlight ?? 6);
   const nowMs = options.nowMs ?? defaultNowMs;
   const offline = options.offline === true || fetchFn === null;
@@ -590,6 +598,9 @@ export function createCoastlineStore(options: CoastlineStoreOptions = {}): Coast
   // with 64-texel border halo so coastlines up to 64 texels outside propagate cleanly).
   let activeWindow: CoastlineDetailWindow | null = null;
   let detailSdf: CoastlineSdfGrid | null = null;
+  // The window `detailSdf` and the depth grid were built for: `activeWindow`,
+  // except while a worker computes the field for a newer window.
+  let detailSdfWindow: CoastlineDetailWindow | null = null;
   let detailRevision = 0;
   let detailDepthValid = false;
   let detailDepthRevision = 0;
@@ -607,11 +618,71 @@ export function createCoastlineStore(options: CoastlineStoreOptions = {}): Coast
   let lastInlandKey = "";
   let lastInlandResult = false;
   const classifyTileCache = new Map<string, CoastlineTileKind>();
+  interface FlattenHeightsCacheEntry {
+    z: number;
+    x: number;
+    y: number;
+    size: number;
+    mode: 0 | 1 | 2;
+    sdf: CoastlineSdfGrid | null;
+    globalRev: number;
+    detailRev: number;
+    boxH1: number;
+    boxH2: number;
+    hasBoxHash: boolean;
+    winZoom: number;
+    winX0: number;
+    winY0: number;
+    winTiles: number;
+    result: Float32Array | null;
+  }
+  let flattenScratch = new Float32Array(0);
+  let straddleColInDetail = new Uint8Array(0);
+  let straddleColDFx = new Float64Array(0);
+  const flattenHeightsCache = new WeakMap<Float32Array, FlattenHeightsCacheEntry>();
+  const sdfHashF32 = new Float32Array(1);
+  const sdfHashU32 = new Uint32Array(sdfHashF32.buffer);
+  const hashSdfSubBox = (
+    sdf: CoastlineSdfGrid,
+    su0: number,
+    su1: number,
+    sv0: number,
+    sv1: number,
+    wrapX: boolean,
+  ): [number, number] | null => {
+    const { width, height, distTexels } = sdf;
+    const xMin = Math.floor(su0 * width - 0.5);
+    const xMax = Math.floor(su1 * width - 0.5) + 1;
+    const yMin = Math.max(0, Math.min(height - 1, Math.floor(sv0 * height - 0.5)));
+    const yMax = Math.max(0, Math.min(height - 1, Math.floor(sv1 * height - 0.5) + 1));
+    const spanX = wrapX ? (xMax - xMin + 1) : (Math.min(width - 1, xMax) - Math.max(0, xMin) + 1);
+    const spanY = yMax - yMin + 1;
+    if (spanX * spanY > 4096) return null;
+    let h1 = 2166136261 >>> 0;
+    let h2 = 335903614 >>> 0;
+    const wMask = (width & (width - 1)) === 0 ? width - 1 : -1;
+    const sx0 = wrapX ? xMin : Math.max(0, xMin);
+    const sx1 = wrapX ? xMax : Math.min(width - 1, xMax);
+    for (let y = yMin; y <= yMax; y++) {
+      const row = y * width;
+      for (let x = sx0; x <= sx1; x++) {
+        const cx = wrapX
+          ? (wMask >= 0 ? (x & wMask) : ((x % width) + width) % width)
+          : x;
+        sdfHashF32[0] = distTexels[row + cx];
+        const bits = sdfHashU32[0];
+        h1 = Math.imul(h1 ^ bits, 16777619) >>> 0;
+        h2 = Math.imul(h2 ^ (bits + y * 131 + cx), 2246822519) >>> 0;
+      }
+    }
+    return [h1, h2];
+  };
   let classifyCacheRev = -1;
   let classifyCacheBuffer = -1;
   let classifyCacheDepth = -1;
 
-  const detailPaddedOccupancy = new Uint8Array(DETAIL_PADDED_SIZE * DETAIL_PADDED_SIZE);
+  // Allocated on first rebuild; while a worker job runs it is transferred away.
+  let detailPaddedOccupancy: Uint8Array | null = null;
   const detailDepthGrid = new Uint8Array(COASTLINE_DEPTH_TEXTURE_SIZE * COASTLINE_DEPTH_TEXTURE_SIZE);
   const detailDepthValidGrid = new Uint8Array(COASTLINE_DEPTH_TEXTURE_SIZE * COASTLINE_DEPTH_TEXTURE_SIZE);
   // 16x16 block summary for fast O(blocks) sampleMinDepthMeters queries.
@@ -622,6 +693,13 @@ export function createCoastlineStore(options: CoastlineStoreOptions = {}): Coast
   const haloTileScratch = new Uint8Array(tilePxPerSlot * tilePxPerSlot);
   const z4StampScratch = new Uint8Array(32 * 32);
   const z6StampScratch = new Uint8Array(8 * 8);
+
+  // Off-thread distance transforms: one job in flight, runner created on first use.
+  let sdfRunner: CoastlineSdfRunner | null = null;
+  let sdfRunnerFailed = !options.createSdfRunner;
+  let sdfJob: { id: number; target: "global" | "detail"; window: CoastlineDetailWindow | null } | null = null;
+  let nextSdfJobId = 0;
+  let spareGlobalOccupancy: Uint8Array | null = null;
 
   const applyFodiToOccupancy = (occ: Uint8Array, idx: OceanDataIndex): boolean => {
     const size = COASTLINE_SDF_TEXTURE_SIZE;
@@ -687,11 +765,73 @@ export function createCoastlineStore(options: CoastlineStoreOptions = {}): Coast
     return changed;
   };
 
+  /** The runner, created on first use; `null` means compute on this thread. */
+  const sdfRunnerPort = (): CoastlineSdfRunner | null => {
+    if (sdfRunner || sdfRunnerFailed || disposed) return sdfRunner;
+    try {
+      // A host at its worker budget returns null; ask again at the next rebuild.
+      sdfRunner = options.createSdfRunner?.() ?? null;
+    } catch {
+      sdfRunner = null;
+    }
+    return sdfRunner;
+  };
+
+  const postSdfJob = (
+    runner: CoastlineSdfRunner,
+    target: "global" | "detail",
+    window: CoastlineDetailWindow | null,
+    job: CoastlineSdfJob,
+  ): void => {
+    nextSdfJobId += 1;
+    const id = nextSdfJobId;
+    sdfJob = { id, target, window };
+    let result: Promise<CoastlineSdfJobResult>;
+    try {
+      result = runner.run(job);
+    } catch {
+      failSdfRunner();
+      return;
+    }
+    result.then(
+      done => handleSdfResult(id, done),
+      () => { if (sdfJob?.id === id) failSdfRunner(); },
+    );
+  };
+
+  /** Copies the global occupancy for a worker job; the live grid keeps receiving stamps meanwhile. */
+  const postGlobalSdfJob = (runner: CoastlineSdfRunner, occ: Uint8Array): void => {
+    const copy = spareGlobalOccupancy && spareGlobalOccupancy.length === occ.length ? spareGlobalOccupancy : new Uint8Array(occ.length);
+    spareGlobalOccupancy = null;
+    copy.set(occ);
+    globalDirty = false;
+    postSdfJob(runner, "global", null, {
+      occupancy: copy,
+      fullWidth: COASTLINE_SDF_TEXTURE_SIZE,
+      fullHeight: COASTLINE_SDF_TEXTURE_SIZE,
+      padX: 0,
+      padY: 0,
+      outWidth: COASTLINE_SDF_TEXTURE_SIZE,
+      outHeight: COASTLINE_SDF_TEXTURE_SIZE,
+      wrapX: true,
+    });
+  };
+
   const ensureGlobal = (): { occupancy: Uint8Array; sdf: CoastlineSdfGrid } => {
     const occ = ensureGlobalOccupancy();
-    if (globalDirty || !globalSdf) {
+    if (!globalSdf) {
+      // The first field is needed now, so it is always computed here.
       globalSdf = computeCoastlineSdf(occ, COASTLINE_SDF_TEXTURE_SIZE, COASTLINE_SDF_TEXTURE_SIZE, true);
       globalDirty = false;
+    } else if (globalDirty) {
+      const runner = sdfRunnerPort();
+      if (!runner) {
+        globalSdf = computeCoastlineSdf(occ, COASTLINE_SDF_TEXTURE_SIZE, COASTLINE_SDF_TEXTURE_SIZE, true);
+        globalDirty = false;
+      } else if (!sdfJob) {
+        postGlobalSdfJob(runner, occ);
+      }
+      // Otherwise the reply to the job in flight posts this one.
     }
     return { occupancy: occ, sdf: globalSdf };
   };
@@ -1003,7 +1143,102 @@ export function createCoastlineStore(options: CoastlineStoreOptions = {}): Coast
     return false;
   };
 
-  const rebuildDetailSdf = (win: CoastlineDetailWindow): void => {
+  /** Publishes a detail field; a field for a new window brings the depth grid with it. */
+  const publishDetailSdf = (win: CoastlineDetailWindow, sdf: CoastlineSdfGrid): void => {
+    const moved = detailSdfWindow !== win;
+    detailSdf = sdf;
+    detailSdfWindow = win;
+    detailRevision += 1;
+    revision += 1;
+    if (moved) rebuildDetailDepth(win);
+  };
+
+  /**
+   * Rebuilds the detail field for `win`. Returns true when the field was
+   * published now, false when a worker job was posted or is still running.
+   */
+  const rebuildDetailSdf = (win: CoastlineDetailWindow): boolean => {
+    const runner = sdfRunnerPort();
+    if (runner && sdfJob) {
+      // The reply to the job in flight posts this rebuild.
+      pendingDetailSdfRebuild = true;
+      return false;
+    }
+    pendingDetailSdfRebuild = false;
+    const occupancy = detailPaddedOccupancy ?? new Uint8Array(DETAIL_PADDED_SIZE * DETAIL_PADDED_SIZE);
+    detailPaddedOccupancy = occupancy;
+    populateDetailOccupancy(win, occupancy);
+    const job: CoastlineSdfJob = {
+      occupancy,
+      fullWidth: DETAIL_PADDED_SIZE,
+      fullHeight: DETAIL_PADDED_SIZE,
+      padX: COASTLINE_SDF_MAX_TEXELS,
+      padY: COASTLINE_SDF_MAX_TEXELS,
+      outWidth: COASTLINE_SDF_TEXTURE_SIZE,
+      outHeight: COASTLINE_SDF_TEXTURE_SIZE,
+      wrapX: false,
+    };
+    if (runner) {
+      detailPaddedOccupancy = null;
+      postSdfJob(runner, "detail", win, job);
+      // A post that failed fell back to this thread and flagged the rebuild again.
+      return false;
+    }
+    publishDetailSdf(win, computeCoastlineSdfCropped(
+      job.occupancy, job.fullWidth, job.fullHeight, job.padX, job.padY, job.outWidth, job.outHeight, job.wrapX,
+    ));
+    return true;
+  };
+
+  const handleSdfResult = (id: number, result: CoastlineSdfJobResult): void => {
+    const job = sdfJob;
+    if (!job || job.id !== id) return;
+    sdfJob = null;
+    if (disposed) return;
+    let changed = false;
+    if (job.target === "global") {
+      if (result.occupancy.length === COASTLINE_SDF_TEXTURE_SIZE * COASTLINE_SDF_TEXTURE_SIZE) spareGlobalOccupancy = result.occupancy;
+      globalSdf = result.grid;
+      globalRevision += 1;
+      revision += 1;
+      changed = true;
+    } else {
+      if (result.occupancy.length === DETAIL_PADDED_SIZE * DETAIL_PADDED_SIZE) detailPaddedOccupancy ??= result.occupancy;
+      // A window that closed while the job ran (orbit, inland) has nothing to show.
+      if (activeWindow && job.window) {
+        publishDetailSdf(job.window, result.grid);
+        changed = true;
+      }
+    }
+    // Start what became due while this job ran.
+    if (activeWindow && pendingDetailSdfRebuild) rebuildDetailSdf(activeWindow);
+    else if (globalDirty && globalSdf) ensureGlobal();
+    if (changed) options.onChange?.();
+  };
+
+  /** Stops using the runner; the lost job is redone on this thread. */
+  const failSdfRunner = (): void => {
+    sdfRunnerFailed = true;
+    const runner = sdfRunner;
+    sdfRunner = null;
+    const job = sdfJob;
+    sdfJob = null;
+    try {
+      runner?.dispose();
+    } catch {
+      // Ignore host worker teardown errors.
+    }
+    if (!job || disposed) return;
+    if (job.target === "global") {
+      globalDirty = true;
+      // Readers uploaded the old field at the current revision; make them read again.
+      globalRevision += 1;
+      revision += 1;
+    }
+    scheduleDetailFlush(job.target === "detail" && activeWindow !== null, false, true);
+  };
+
+  const populateDetailOccupancy = (win: CoastlineDetailWindow, detailPaddedOccupancy: Uint8Array): void => {
     const globalOcc = ensureGlobalOccupancy();
     const pad = COASTLINE_SDF_MAX_TEXELS;
     const fullSize = DETAIL_PADDED_SIZE;
@@ -1061,20 +1296,6 @@ export function createCoastlineStore(options: CoastlineStoreOptions = {}): Coast
         }
       }
     }
-
-    detailSdf = computeCoastlineSdfCropped(
-      detailPaddedOccupancy,
-      fullSize,
-      fullSize,
-      pad,
-      pad,
-      COASTLINE_SDF_TEXTURE_SIZE,
-      COASTLINE_SDF_TEXTURE_SIZE,
-      false,
-    );
-    pendingDetailSdfRebuild = false;
-    detailRevision += 1;
-    revision += 1;
   };
 
   /** Executes any coalesced detail SDF / depth rebuilds immediately (sync on read, or microtask batch). */
@@ -1087,13 +1308,13 @@ export function createCoastlineStore(options: CoastlineStoreOptions = {}): Coast
     }
     let changed = pendingChangeNotify;
     if (activeWindow && pendingDetailSdfRebuild) {
-      rebuildDetailSdf(activeWindow);
-      changed = true;
+      if (rebuildDetailSdf(activeWindow)) changed = true;
     } else {
       pendingDetailSdfRebuild = false;
     }
-    if (activeWindow && pendingDetailDepthRebuild) {
-      if (rebuildDetailDepth(activeWindow)) changed = true;
+    // The depth grid follows the published field's window.
+    if (activeWindow && detailSdfWindow && pendingDetailDepthRebuild) {
+      if (rebuildDetailDepth(detailSdfWindow)) changed = true;
     } else {
       pendingDetailDepthRebuild = false;
     }
@@ -1699,12 +1920,12 @@ export function createCoastlineStore(options: CoastlineStoreOptions = {}): Coast
    * rectangle `[u0, u1] x [v0, v1]`, or returns `null` when no bathymetry/index is loaded.
    */
   const sampleMinDepthMeters = (u0: number, u1: number, v0: number, v1: number): number | null => {
-    if (activeWindow && detailDepthValid) {
-      const n = 2 ** activeWindow.zoom;
-      const winSpan = activeWindow.tiles / n;
-      const winV0 = activeWindow.y0 / n;
+    if (detailSdfWindow && detailDepthValid) {
+      const n = 2 ** detailSdfWindow.zoom;
+      const winSpan = detailSdfWindow.tiles / n;
+      const winV0 = detailSdfWindow.y0 / n;
       const winV1 = winV0 + winSpan;
-      const winU0 = activeWindow.x0 / n;
+      const winU0 = detailSdfWindow.x0 / n;
       const uSpan = Math.max(0, u1 - u0);
       let relU0 = ((u0 - winU0) % 1 + 1) % 1;
       if (relU0 > 1 - 1e-9) relU0 = 0;
@@ -1817,6 +2038,7 @@ export function createCoastlineStore(options: CoastlineStoreOptions = {}): Coast
         if (activeWindow !== null) {
           activeWindow = null;
           detailSdf = null;
+          detailSdfWindow = null;
           detailDepthValid = false;
           pendingDetailSdfRebuild = false;
           pendingDetailDepthRebuild = false;
@@ -1874,6 +2096,7 @@ export function createCoastlineStore(options: CoastlineStoreOptions = {}): Coast
         if (activeWindow !== null) {
           activeWindow = null;
           detailSdf = null;
+          detailSdfWindow = null;
           detailDepthValid = false;
           pendingDetailSdfRebuild = false;
           pendingDetailDepthRebuild = false;
@@ -1894,8 +2117,8 @@ export function createCoastlineStore(options: CoastlineStoreOptions = {}): Coast
           metersPerTexelAtEquator: metersPerTexelAtEquator(targetZoom, tiles),
         };
         fetchesSettledForWindow = false;
+        // Publishing the field also rebuilds the depth grid for the new window.
         rebuildDetailSdf(activeWindow);
-        rebuildDetailDepth(activeWindow);
         options.onChange?.();
       }
 
@@ -1924,14 +2147,14 @@ export function createCoastlineStore(options: CoastlineStoreOptions = {}): Coast
         return "ocean";
       };
 
-      if (activeWindow && detailSdf) {
-        const n = 2 ** activeWindow.zoom;
-        const winSpan = activeWindow.tiles / n;
-        const winV0 = activeWindow.y0 / n;
+      if (detailSdfWindow && detailSdf) {
+        const n = 2 ** detailSdfWindow.zoom;
+        const winSpan = detailSdfWindow.tiles / n;
+        const winV0 = detailSdfWindow.y0 / n;
         const winV1 = winV0 + winSpan;
         const fadeMargin = (COASTLINE_DETAIL_FADE_TEXELS / COASTLINE_SDF_TEXTURE_SIZE) * winSpan;
 
-        const winU0 = activeWindow.x0 / n;
+        const winU0 = detailSdfWindow.x0 / n;
         const uSpan = Math.max(0, u1 - u0);
         let relU0 = ((u0 - winU0) % 1 + 1) % 1;
         if (relU0 > 1 - 1e-9) relU0 = 0;
@@ -1954,7 +2177,7 @@ export function createCoastlineStore(options: CoastlineStoreOptions = {}): Coast
           const dv0 = (v0 - winV0) / winSpan;
           const dv1 = (v1 - winV0) / winSpan;
           const range = sampleSdfRange(detailSdf, du0, du1, dv0, dv1, false);
-          const dMetersEq = activeWindow.metersPerTexelAtEquator;
+          const dMetersEq = detailSdfWindow.metersPerTexelAtEquator;
           const minDistMeters = clampSdfTexels(range.minTexels) * dMetersEq * minCosLat;
           const maxDistMeters = clampSdfTexels(range.maxTexels) * dMetersEq * maxCosLat;
           const safetyMeters = 1.5 * dMetersEq * maxCosLat;
@@ -1994,7 +2217,7 @@ export function createCoastlineStore(options: CoastlineStoreOptions = {}): Coast
               if (r2.maxTexels > dMaxTexels) dMaxTexels = r2.maxTexels;
             }
           }
-          const dMetersEq = activeWindow.metersPerTexelAtEquator;
+          const dMetersEq = detailSdfWindow.metersPerTexelAtEquator;
           const dMinMeters = clampSdfTexels(dMinTexels) * dMetersEq * minCosLat;
           const dMaxMeters = clampSdfTexels(dMaxTexels) * dMetersEq * maxCosLat;
           const dSafety = 1.5 * dMetersEq * maxCosLat;
@@ -2044,11 +2267,11 @@ export function createCoastlineStore(options: CoastlineStoreOptions = {}): Coast
     isOceanPoint(u, v) {
       if (disposed) return false;
       if (pendingDetailSdfRebuild) flushPendingDetail(false);
-      if (activeWindow && detailSdf) {
-        const n = 2 ** activeWindow.zoom;
-        const winSpan = activeWindow.tiles / n;
-        const winV0 = activeWindow.y0 / n;
-        const winU0 = activeWindow.x0 / n;
+      if (detailSdfWindow && detailSdf) {
+        const n = 2 ** detailSdfWindow.zoom;
+        const winSpan = detailSdfWindow.tiles / n;
+        const winV0 = detailSdfWindow.y0 / n;
+        const winU0 = detailSdfWindow.x0 / n;
         let relU = ((u - winU0) % 1 + 1) % 1;
         if (relU > 1 - 1e-9) relU = 0;
         const du = relU / winSpan;
@@ -2070,6 +2293,151 @@ export function createCoastlineStore(options: CoastlineStoreOptions = {}): Coast
       const v0 = y * invN;
       const v1 = (y + 1) * invN;
 
+      let useDetail = false;
+      let overlapsDetail = false;
+      let winSpan = 0;
+      let winV0 = 0;
+      let relU0 = 0;
+      let relU1 = 0;
+      if (detailSdfWindow && detailSdf) {
+        const wn = 2 ** detailSdfWindow.zoom;
+        winSpan = detailSdfWindow.tiles / wn;
+        winV0 = detailSdfWindow.y0 / wn;
+        const winU0 = detailSdfWindow.x0 / wn;
+        relU0 = ((u0 - winU0) % 1 + 1) % 1;
+        if (relU0 > 1 - 1e-9) relU0 = 0;
+        relU1 = relU0 + (u1 - u0);
+        if (v0 >= winV0 && v1 <= winV0 + winSpan && relU0 >= 0 && relU1 <= winSpan) {
+          useDetail = true;
+          overlapsDetail = true;
+        } else if (v1 > winV0 && v0 < winV0 + winSpan && (relU0 < winSpan || relU1 > 1)) {
+          overlapsDetail = true;
+        }
+      }
+
+      const gSdf = useDetail ? null : ensureGlobal().sdf;
+      const cacheMode: 0 | 1 | 2 = useDetail ? 2 : overlapsDetail ? 1 : 0;
+      const primarySdf: CoastlineSdfGrid | null = useDetail ? detailSdf! : (!overlapsDetail ? gSdf! : null);
+      const gRev = useDetail ? -1 : globalRevision;
+      const dRev = overlapsDetail ? detailRevision : -1;
+      const cached = flattenHeightsCache.get(heights);
+      let curBoxH1 = 0;
+      let curBoxH2 = 0;
+      let curHasBoxHash = false;
+      const curWinZoom = detailSdfWindow ? detailSdfWindow.zoom : -1;
+      const curWinX0 = detailSdfWindow ? detailSdfWindow.x0 : -1;
+      const curWinY0 = detailSdfWindow ? detailSdfWindow.y0 : -1;
+      const curWinTiles = detailSdfWindow ? detailSdfWindow.tiles : -1;
+      const computeBoxHash = (): void => {
+        if (curHasBoxHash) return;
+        let h: [number, number] | null = null;
+        if (primarySdf) {
+          h = useDetail
+            ? hashSdfSubBox(primarySdf, relU0 / winSpan, relU1 / winSpan, (v0 - winV0) / winSpan, (v1 - winV0) / winSpan, false)
+            : hashSdfSubBox(primarySdf, u0, u1, v0, v1, true);
+        } else if (cacheMode === 1 && detailSdf && relU1 <= 1) {
+          const dU0 = Math.max(0, relU0 / winSpan);
+          const dU1 = Math.min(1, relU1 / winSpan);
+          const dV0 = Math.max(0, (v0 - winV0) / winSpan);
+          const dV1 = Math.min(1, (v1 - winV0) / winSpan);
+          if (dU1 >= dU0 && dV1 >= dV0) {
+            h = hashSdfSubBox(detailSdf, dU0, dU1, dV0, dV1, false);
+          }
+        }
+        if (h) {
+          curBoxH1 = h[0];
+          curBoxH2 = h[1];
+          curHasBoxHash = true;
+        }
+      };
+      if (
+        cached
+        && cached.z === z
+        && cached.x === x
+        && cached.y === y
+        && cached.size === size
+      ) {
+        if (cached.mode === cacheMode) {
+          if (primarySdf && cached.sdf === primarySdf) {
+            return cached.result;
+          }
+          if (cached.globalRev === gRev && cached.detailRev === dRev) {
+            return cached.result;
+          }
+          if (primarySdf && cached.hasBoxHash) {
+            computeBoxHash();
+            if (curHasBoxHash && curBoxH1 === cached.boxH1 && curBoxH2 === cached.boxH2) {
+              cached.sdf = primarySdf;
+              cached.globalRev = gRev;
+              cached.detailRev = dRev;
+              return cached.result;
+            }
+          } else if (
+            cacheMode === 1
+            && cached.globalRev === gRev
+            && cached.hasBoxHash
+            && cached.winZoom === curWinZoom
+            && cached.winX0 === curWinX0
+            && cached.winY0 === curWinY0
+            && cached.winTiles === curWinTiles
+          ) {
+            computeBoxHash();
+            if (curHasBoxHash && curBoxH1 === cached.boxH1 && curBoxH2 === cached.boxH2) {
+              cached.detailRev = dRev;
+              return cached.result;
+            }
+          }
+        }
+      }
+
+      // Reuse a scratch copy when a previous cached result exists so unchanged tiles skip Float32Array/SAB allocation.
+      const allocWorking = (src: Float32Array): Float32Array => {
+        if (cached?.result && cached.result.length === src.length) {
+          if (flattenScratch.length !== src.length) flattenScratch = new Float32Array(src.length);
+          flattenScratch.set(src);
+          return flattenScratch;
+        }
+        return allocCopy(src);
+      };
+
+      const cacheResult = (result: Float32Array | null): Float32Array | null => {
+        let finalResult = result;
+        if (result && cached?.result && cached.result.length === result.length) {
+          let identical = true;
+          const prev = cached.result;
+          for (let i = 0; i < result.length; i++) {
+            if (result[i] !== prev[i]) { identical = false; break; }
+          }
+          if (identical) {
+            finalResult = prev;
+          } else if (result === flattenScratch) {
+            finalResult = allocCopy(result);
+          }
+        } else if (result === flattenScratch) {
+          finalResult = allocCopy(result);
+        }
+        computeBoxHash();
+        flattenHeightsCache.set(heights, {
+          z,
+          x,
+          y,
+          size,
+          mode: cacheMode,
+          sdf: primarySdf,
+          globalRev: gRev,
+          detailRev: dRev,
+          boxH1: curBoxH1,
+          boxH2: curBoxH2,
+          hasBoxHash: curHasBoxHash,
+          winZoom: curWinZoom,
+          winX0: curWinX0,
+          winY0: curWinY0,
+          winTiles: curWinTiles,
+          result: finalResult,
+        });
+        return finalResult;
+      };
+
       // Fast whole-tile SDF bounding check: skip all per-pixel checks for pure land
       // (e.g. inland depressions) or zero all negatives directly for pure ocean.
       let activeSdf: CoastlineSdfGrid;
@@ -2079,144 +2447,308 @@ export function createCoastlineStore(options: CoastlineStoreOptions = {}): Coast
       let suStep: number;
       let svStep: number;
 
-      let useDetail = false;
-      if (activeWindow && detailSdf) {
-        const wn = 2 ** activeWindow.zoom;
-        const winSpan = activeWindow.tiles / wn;
-        const winV0 = activeWindow.y0 / wn;
-        const winU0 = activeWindow.x0 / wn;
-        let relU0 = ((u0 - winU0) % 1 + 1) % 1;
-        if (relU0 > 1 - 1e-9) relU0 = 0;
-        const relU1 = relU0 + (u1 - u0);
-        if (v0 >= winV0 && v1 <= winV0 + winSpan && relU0 >= 0 && relU1 <= winSpan) {
-          useDetail = true;
-          activeSdf = detailSdf;
-          sdfWrapX = false;
-          su0 = relU0 / winSpan;
-          sv0 = (v0 - winV0) / winSpan;
-          suStep = invN / (size * winSpan);
-          svStep = invN / (size * winSpan);
-          const range = sampleSdfRange(detailSdf, su0, relU1 / winSpan, sv0, (v1 - winV0) / winSpan, false);
-          if (range.maxTexels <= 0) return null;
-          if (range.minTexels > 0) {
+      if (useDetail) {
+        activeSdf = detailSdf!;
+        sdfWrapX = false;
+        su0 = relU0 / winSpan;
+        sv0 = (v0 - winV0) / winSpan;
+        suStep = invN / (size * winSpan);
+        svStep = invN / (size * winSpan);
+        const range = sampleSdfRange(activeSdf, su0, relU1 / winSpan, sv0, (v1 - winV0) / winSpan, false);
+        if (range.maxTexels <= 0) return cacheResult(null);
+        if (range.minTexels > 0) {
+          let out: Float32Array | null = null;
+          for (let i = 0; i < heights.length; i++) {
+            if (heights[i] < 0) {
+              if (!out) out = allocWorking(heights);
+              out[i] = 0;
+            }
+          }
+          return cacheResult(out);
+        }
+      } else if (!overlapsDetail) {
+        const range = sampleSdfRange(gSdf!, u0, u1, v0, v1, true);
+        if (range.maxTexels <= 0) return cacheResult(null);
+        if (range.minTexels > 0) {
+          let out: Float32Array | null = null;
+          for (let i = 0; i < heights.length; i++) {
+            if (heights[i] < 0) {
+              if (!out) out = allocWorking(heights);
+              out[i] = 0;
+            }
+          }
+          return cacheResult(out);
+        }
+        activeSdf = gSdf!;
+        sdfWrapX = true;
+        su0 = u0;
+        sv0 = v0;
+        suStep = invN / size;
+        svStep = invN / size;
+      } else {
+        // Straddling detail window border (common at orbital zoom): fast whole-tile range check
+        // + hoisted affine bilinear sampling with precomputed per-column lookup flags.
+        const dSdf = detailSdf!;
+        const gRange = sampleSdfRange(gSdf!, u0, u1, v0, v1, true);
+        if (gRange.maxTexels <= 0 || gRange.minTexels > 0) {
+          // Check overlapping sub-box of detailSdf; if both agree on pure land or pure ocean, skip bilinear loop.
+          const ovV0 = Math.max(v0, winV0);
+          const ovV1 = Math.min(v1, winV0 + winSpan);
+          const ovSu0 = relU0 < winSpan ? relU0 / winSpan : 0;
+          const ovSu1 = relU0 < winSpan ? Math.min(1, relU1 / winSpan) : Math.min(1, (relU1 - 1) / winSpan);
+          const dRange = sampleSdfRange(dSdf, ovSu0, ovSu1, (ovV0 - winV0) / winSpan, (ovV1 - winV0) / winSpan, false);
+          if (gRange.maxTexels <= 0 && dRange.maxTexels <= 0) return cacheResult(null);
+          if (gRange.minTexels > 0 && dRange.minTexels > 0) {
             let out: Float32Array | null = null;
             for (let i = 0; i < heights.length; i++) {
               if (heights[i] < 0) {
-                if (!out) out = allocCopy(heights);
+                if (!out) out = allocWorking(heights);
                 out[i] = 0;
               }
             }
-            return out;
+            return cacheResult(out);
           }
         }
-      }
-
-      if (!useDetail) {
-        // Tile falls outside or straddles the detail window: if completely outside, use globalSdf directly;
-        // if straddling, fall back to per-pixel hoisted check.
-        const gSdf = ensureGlobal().sdf;
-        const overlapsDetail = Boolean(activeWindow && detailSdf) && (() => {
-          const wn = 2 ** activeWindow!.zoom;
-          const winSpan = activeWindow!.tiles / wn;
-          const winV0 = activeWindow!.y0 / wn;
-          const winU0 = activeWindow!.x0 / wn;
-          let relU0 = ((u0 - winU0) % 1 + 1) % 1;
-          if (relU0 > 1 - 1e-9) relU0 = 0;
-          const relU1 = relU0 + (u1 - u0);
-          return v1 > winV0 && v0 < winV0 + winSpan && (relU0 < winSpan || relU1 > 1);
-        })();
-
-        if (!overlapsDetail) {
-          const range = sampleSdfRange(gSdf, u0, u1, v0, v1, true);
-          if (range.maxTexels <= 0) return null;
-          if (range.minTexels > 0) {
-            let out: Float32Array | null = null;
-            for (let i = 0; i < heights.length; i++) {
-              if (heights[i] < 0) {
-                if (!out) out = allocCopy(heights);
-                out[i] = 0;
-              }
-            }
-            return out;
+        const invSize = 1 / size;
+        const stepUV = invN * invSize;
+        const dW = dSdf.width, dH = dSdf.height, dDist = dSdf.distTexels;
+        const dMaxX = dW - 1, dMaxY = dH - 1;
+        const gW = gSdf!.width, gH = gSdf!.height, gDist = gSdf!.distTexels;
+        const gMaxY = gH - 1;
+        const gWMask = (gW & (gW - 1)) === 0 ? gW - 1 : -1;
+        const wn = 2 ** detailSdfWindow!.zoom;
+        const winU0 = detailSdfWindow!.x0 / wn;
+        const winV1 = winV0 + winSpan;
+        const invWinSpan = 1 / winSpan;
+        const gFxStart = (u0 + 0.5 * stepUV) * gW - 0.5;
+        const gFxStep = stepUV * gW;
+        const dScaleX = invWinSpan * dW;
+        // Precompute per-column detail membership once per tile instead of per pixel.
+        if (straddleColInDetail.length < size) {
+          straddleColInDetail = new Uint8Array(size);
+          straddleColDFx = new Float64Array(size);
+        }
+        for (let col = 0; col < size; col++) {
+          const u = u0 + (col + 0.5) * stepUV;
+          let ru = u - winU0;
+          ru = ru - Math.floor(ru);
+          if (ru <= winSpan) {
+            straddleColInDetail[col] = 1;
+            straddleColDFx[col] = ru * dScaleX - 0.5;
+          } else {
+            straddleColInDetail[col] = 0;
           }
-          activeSdf = gSdf;
-          sdfWrapX = true;
-          su0 = u0;
-          sv0 = v0;
-          suStep = invN / size;
-          svStep = invN / size;
-        } else {
-          // Straddling window border (rare): per-pixel isOceanPoint.
-          const invSize = 1 / size;
-          let out: Float32Array | null = null;
-          for (let row = 0; row < size; row++) {
-            const v = (y + (row + 0.5) * invSize) * invN;
-            const rowOff = row * size;
+        }
+        let out: Float32Array | null = null;
+
+        for (let row = 0; row < size; row++) {
+          const v = v0 + (row + 0.5) * stepUV;
+          const inDetailRow = v >= winV0 && v <= winV1;
+          const gFy = v * gH - 0.5;
+          const gY0Raw = Math.floor(gFy);
+          const gTy = gFy - gY0Raw;
+          const gY0 = gY0Raw < 0 ? 0 : gY0Raw > gMaxY ? gMaxY : gY0Raw;
+          const gY1 = gY0Raw + 1 < 0 ? 0 : gY0Raw + 1 > gMaxY ? gMaxY : gY0Raw + 1;
+          const gR0 = gY0 * gW, gR1 = gY1 * gW;
+          const rowOff = row * size;
+
+          if (inDetailRow) {
+            const dFy = (v - winV0) * invWinSpan * dH - 0.5;
+            const dY0Raw = Math.floor(dFy);
+            const dTy = dFy - dY0Raw;
+            const dY0 = dY0Raw < 0 ? 0 : dY0Raw > dMaxY ? dMaxY : dY0Raw;
+            const dY1 = dY0Raw + 1 < 0 ? 0 : dY0Raw + 1 > dMaxY ? dMaxY : dY0Raw + 1;
+            const dR0 = dY0 * dW, dR1 = dY1 * dW;
             for (let col = 0; col < size; col++) {
               const idx = rowOff + col;
               if (heights[idx] < 0) {
-                const u = (x + (col + 0.5) * invSize) * invN;
-                if (this.isOceanPoint(u, v)) {
-                  if (!out) out = allocCopy(heights);
+                let distVal: number;
+                if (straddleColInDetail[col]) {
+                  const dFx = straddleColDFx[col];
+                  const dX0Raw = Math.floor(dFx);
+                  const dTx = dFx - dX0Raw;
+                  const dX0 = dX0Raw < 0 ? 0 : dX0Raw > dMaxX ? dMaxX : dX0Raw;
+                  const dX1 = dX0Raw + 1 < 0 ? 0 : dX0Raw + 1 > dMaxX ? dMaxX : dX0Raw + 1;
+                  const a = dDist[dR0 + dX0], b = dDist[dR0 + dX1];
+                  const c = dDist[dR1 + dX0], d = dDist[dR1 + dX1];
+                  const top = a + (b - a) * dTx;
+                  distVal = top + (c + (d - c) * dTx - top) * dTy;
+                } else {
+                  const gFx = gFxStart + col * gFxStep;
+                  const gX0Raw = Math.floor(gFx);
+                  const gTx = gFx - gX0Raw;
+                  const gX0 = gWMask >= 0 ? (gX0Raw & gWMask) : (((gX0Raw % gW) + gW) % gW);
+                  const gX1 = gWMask >= 0 ? ((gX0Raw + 1) & gWMask) : ((((gX0Raw + 1) % gW) + gW) % gW);
+                  const a = gDist[gR0 + gX0], b = gDist[gR0 + gX1];
+                  const c = gDist[gR1 + gX0], d = gDist[gR1 + gX1];
+                  const top = a + (b - a) * gTx;
+                  distVal = top + (c + (d - c) * gTx - top) * gTy;
+                }
+                if (distVal > 0) {
+                  if (!out) out = allocWorking(heights);
+                  out[idx] = 0;
+                }
+              }
+            }
+          } else if (gWMask >= 0) {
+            for (let col = 0; col < size; col++) {
+              const idx = rowOff + col;
+              if (heights[idx] < 0) {
+                const gFx = gFxStart + col * gFxStep;
+                const gX0Raw = Math.floor(gFx);
+                const gTx = gFx - gX0Raw;
+                const gX0 = gX0Raw & gWMask;
+                const gX1 = (gX0Raw + 1) & gWMask;
+                const a = gDist[gR0 + gX0], b = gDist[gR0 + gX1];
+                const c = gDist[gR1 + gX0], d = gDist[gR1 + gX1];
+                const top = a + (b - a) * gTx;
+                if (top + (c + (d - c) * gTx - top) * gTy > 0) {
+                  if (!out) out = allocWorking(heights);
+                  out[idx] = 0;
+                }
+              }
+            }
+          } else {
+            for (let col = 0; col < size; col++) {
+              const idx = rowOff + col;
+              if (heights[idx] < 0) {
+                const gFx = gFxStart + col * gFxStep;
+                const gX0Raw = Math.floor(gFx);
+                const gTx = gFx - gX0Raw;
+                const gX0 = ((gX0Raw % gW) + gW) % gW;
+                const gX1 = (((gX0Raw + 1) % gW) + gW) % gW;
+                const a = gDist[gR0 + gX0], b = gDist[gR0 + gX1];
+                const c = gDist[gR1 + gX0], d = gDist[gR1 + gX1];
+                const top = a + (b - a) * gTx;
+                if (top + (c + (d - c) * gTx - top) * gTy > 0) {
+                  if (!out) out = allocWorking(heights);
                   out[idx] = 0;
                 }
               }
             }
           }
-          return out;
         }
+        return cacheResult(out);
       }
 
-      // Tight inner loop directly sampling activeSdf.distTexels (no closure/modulo overhead per pixel).
-      const { width, height, distTexels } = activeSdf!;
+      // Tight inner loop directly sampling activeSdf.distTexels (hoisted affine mapping, branch-split wrapX).
+      const { width, height, distTexels } = activeSdf;
+      const fyStart = (sv0 + 0.5 * svStep) * height - 0.5;
+      const fyStep = svStep * height;
+      const fxStart = (su0 + 0.5 * suStep) * width - 0.5;
+      const fxStep = suStep * width;
+      const maxX = width - 1;
+      const maxY = height - 1;
+      const wMask = (width & maxX) === 0 ? maxX : -1;
       let out: Float32Array | null = null;
-      for (let row = 0; row < size; row++) {
-        const fy = (sv0! + (row + 0.5) * svStep!) * height - 0.5;
-        const y0Raw = Math.floor(fy);
-        const ty = fy - y0Raw;
-        const y0 = y0Raw < 0 ? 0 : y0Raw >= height ? height - 1 : y0Raw;
-        const y1 = y0Raw + 1 < 0 ? 0 : y0Raw + 1 >= height ? height - 1 : y0Raw + 1;
-        const r0 = y0 * width;
-        const r1 = y1 * width;
-        const rowOff = row * size;
-        for (let col = 0; col < size; col++) {
-          const idx = rowOff + col;
-          if (heights[idx] < 0) {
-            const fx = (su0! + (col + 0.5) * suStep!) * width - 0.5;
-            const x0Raw = Math.floor(fx);
-            const tx = fx - x0Raw;
-            const x0 = sdfWrapX!
-              ? ((x0Raw % width) + width) % width
-              : (x0Raw < 0 ? 0 : x0Raw >= width ? width - 1 : x0Raw);
-            const x1 = sdfWrapX!
-              ? (((x0Raw + 1) % width) + width) % width
-              : (x0Raw + 1 < 0 ? 0 : x0Raw + 1 >= width ? width - 1 : x0Raw + 1);
-            const a = distTexels[r0 + x0];
-            const b = distTexels[r0 + x1];
-            const c = distTexels[r1 + x0];
-            const d = distTexels[r1 + x1];
-            const top = a + (b - a) * tx;
-            const bot = c + (d - c) * tx;
-            if (top + (bot - top) * ty > 0) {
-              if (!out) out = allocCopy(heights);
-              out[idx] = 0;
+
+      if (sdfWrapX && wMask >= 0) {
+        for (let row = 0; row < size; row++) {
+          const fy = fyStart + row * fyStep;
+          const y0Raw = Math.floor(fy);
+          const ty = fy - y0Raw;
+          const y0 = y0Raw < 0 ? 0 : y0Raw > maxY ? maxY : y0Raw;
+          const y1 = y0Raw + 1 < 0 ? 0 : y0Raw + 1 > maxY ? maxY : y0Raw + 1;
+          const r0 = y0 * width;
+          const r1 = y1 * width;
+          const rowOff = row * size;
+          for (let col = 0; col < size; col++) {
+            const idx = rowOff + col;
+            if (heights[idx] < 0) {
+              const fx = fxStart + col * fxStep;
+              const x0Raw = Math.floor(fx);
+              const tx = fx - x0Raw;
+              const x0 = x0Raw & wMask;
+              const x1 = (x0Raw + 1) & wMask;
+              const a = distTexels[r0 + x0];
+              const b = distTexels[r0 + x1];
+              const c = distTexels[r1 + x0];
+              const d = distTexels[r1 + x1];
+              const top = a + (b - a) * tx;
+              const bot = c + (d - c) * tx;
+              if (top + (bot - top) * ty > 0) {
+                if (!out) out = allocWorking(heights);
+                out[idx] = 0;
+              }
+            }
+          }
+        }
+      } else if (!sdfWrapX) {
+        for (let row = 0; row < size; row++) {
+          const fy = fyStart + row * fyStep;
+          const y0Raw = Math.floor(fy);
+          const ty = fy - y0Raw;
+          const y0 = y0Raw < 0 ? 0 : y0Raw > maxY ? maxY : y0Raw;
+          const y1 = y0Raw + 1 < 0 ? 0 : y0Raw + 1 > maxY ? maxY : y0Raw + 1;
+          const r0 = y0 * width;
+          const r1 = y1 * width;
+          const rowOff = row * size;
+          for (let col = 0; col < size; col++) {
+            const idx = rowOff + col;
+            if (heights[idx] < 0) {
+              const fx = fxStart + col * fxStep;
+              const x0Raw = Math.floor(fx);
+              const tx = fx - x0Raw;
+              const x0 = x0Raw < 0 ? 0 : x0Raw > maxX ? maxX : x0Raw;
+              const x1 = x0Raw + 1 < 0 ? 0 : x0Raw + 1 > maxX ? maxX : x0Raw + 1;
+              const a = distTexels[r0 + x0];
+              const b = distTexels[r0 + x1];
+              const c = distTexels[r1 + x0];
+              const d = distTexels[r1 + x1];
+              const top = a + (b - a) * tx;
+              const bot = c + (d - c) * tx;
+              if (top + (bot - top) * ty > 0) {
+                if (!out) out = allocWorking(heights);
+                out[idx] = 0;
+              }
+            }
+          }
+        }
+      } else {
+        for (let row = 0; row < size; row++) {
+          const fy = fyStart + row * fyStep;
+          const y0Raw = Math.floor(fy);
+          const ty = fy - y0Raw;
+          const y0 = y0Raw < 0 ? 0 : y0Raw > maxY ? maxY : y0Raw;
+          const y1 = y0Raw + 1 < 0 ? 0 : y0Raw + 1 > maxY ? maxY : y0Raw + 1;
+          const r0 = y0 * width;
+          const r1 = y1 * width;
+          const rowOff = row * size;
+          for (let col = 0; col < size; col++) {
+            const idx = rowOff + col;
+            if (heights[idx] < 0) {
+              const fx = fxStart + col * fxStep;
+              const x0Raw = Math.floor(fx);
+              const tx = fx - x0Raw;
+              const x0 = ((x0Raw % width) + width) % width;
+              const x1 = (((x0Raw + 1) % width) + width) % width;
+              const a = distTexels[r0 + x0];
+              const b = distTexels[r0 + x1];
+              const c = distTexels[r1 + x0];
+              const d = distTexels[r1 + x1];
+              const top = a + (b - a) * tx;
+              const bot = c + (d - c) * tx;
+              if (top + (bot - top) * ty > 0) {
+                if (!out) out = allocWorking(heights);
+                out[idx] = 0;
+              }
             }
           }
         }
       }
-      return out;
+      return cacheResult(out);
     },
 
     getGlobalSdf: () => ensureGlobal().sdf,
     getDetailSdf: () => {
       if (pendingDetailSdfRebuild) flushPendingDetail(false);
-      return activeWindow && detailSdf ? { window: activeWindow, sdf: detailSdf } : null;
+      return detailSdfWindow && detailSdf ? { window: detailSdfWindow, sdf: detailSdf } : null;
     },
     getDetailDepth: () => {
       if (pendingDetailDepthRebuild) flushPendingDetail(false);
-      return activeWindow && detailDepthValid
+      return detailSdfWindow && detailDepthValid
         ? {
-            window: activeWindow,
+            window: detailSdfWindow,
             width: COASTLINE_DEPTH_TEXTURE_SIZE,
             height: COASTLINE_DEPTH_TEXTURE_SIZE,
             r8: detailDepthGrid,
@@ -2269,11 +2801,22 @@ export function createCoastlineStore(options: CoastlineStoreOptions = {}): Coast
       abortAllInFlight();
       activeWindow = null;
       detailSdf = null;
+      detailSdfWindow = null;
       detailDepthValid = false;
       pendingDetailSdfRebuild = false;
       pendingDetailDepthRebuild = false;
       pendingChangeNotify = false;
       detailDepthValidGrid.fill(0);
+      sdfJob = null;
+      const runner = sdfRunner;
+      sdfRunner = null;
+      try {
+        runner?.dispose();
+      } catch {
+        // Ignore host worker teardown errors.
+      }
+      detailPaddedOccupancy = null;
+      spareGlobalOccupancy = null;
       oceanIndex = null;
       tileCache.clear();
       bathyCache.clear();

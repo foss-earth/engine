@@ -1,3 +1,4 @@
+import type { CoastlineSdfRunner } from "../terrain/coastline/coastlineSdfJob.js";
 import type { AbstractMesh, Matrix, Scene, TransformNode } from "@babylonjs/core";
 import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
 import type { RendererSelection, BabylonRendererLifecycle, FrameProfileSession } from "@foss-earth/renderer/babylon";
@@ -53,7 +54,11 @@ export interface GlobeVectorPorts {
   /** Optional off-main-thread OpenMapTiles MVT decoder (e.g. Web Worker pool). */
   decodeTile?: VectorTileDecoder;
 }
-export interface GlobeMapPorts { raster: GlobeRasterPorts; google: GlobeGooglePorts; vector?: GlobeVectorPorts; fetchSentinel?: SentinelFetch; setCacheLimits(limits: MapCacheLimits): void }
+export interface GlobeMapPorts {
+  raster: GlobeRasterPorts; google: GlobeGooglePorts; vector?: GlobeVectorPorts; fetchSentinel?: SentinelFetch; setCacheLimits(limits: MapCacheLimits): void;
+  /** Runs coastline distance fields off the page, created on first use. Absent or null: they are computed on the page. */
+  createCoastlineSdfRunner?(): CoastlineSdfRunner | null;
+}
 export interface GlobeExternalCamera {
   /** Borrowed host root, e.g. moved by a generic floating-origin adapter. */
   worldRoot: TransformNode | null;

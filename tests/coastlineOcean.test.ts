@@ -38,6 +38,14 @@ import {
   type CoastlineFetch,
 } from "../src/terrain/coastline/coastlineStore.js";
 import { getGlobalCoastlineTiles } from "../src/terrain/coastline/globalCoastline.js";
+import {
+  createCoastlineSdfWorkerRunner,
+  installCoastlineSdfWorkerKernel,
+  type CoastlineSdfReply,
+  type CoastlineSdfRequest,
+  type CoastlineSdfWorkerPort,
+  type CoastlineSdfWorkerScope,
+} from "../src/browser/coastlineSdfWorker.js";
 import { createCoastlineRuntime } from "../src/babylon/imagery/coastlineTexture.js";
 import {
   getOceanCoastlineState,
@@ -1516,5 +1524,159 @@ describe("Phase 3 red-team regression coverage", () => {
       view.scene.dispose();
       view.engine.dispose();
     }
+  });
+});
+
+describe("coastline distance fields off the page", () => {
+  const tick = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));
+  const islandPbf = buildMvtBuffer([{
+    name: "water",
+    features: [{
+      classValue: "ocean",
+      rings: [
+        [[0, 0], [4096, 0], [4096, 4096], [0, 4096]],
+        [[1500, 1500], [1500, 2500], [2500, 2500], [2500, 1500]],
+      ],
+    }],
+  }]);
+  const halfLandPbf = buildMvtBuffer([{
+    name: "water",
+    features: [{ classValue: "ocean", rings: [[[-64, -64], [2048, -64], [2048, 4160], [-64, 4160]]] }],
+  }]);
+  const fetchMock: CoastlineFetch = async url => ({
+    ok: true,
+    status: 200,
+    arrayBuffer: async () => (url.includes("/71/") ? islandPbf : halfLandPbf),
+    json: async () => ({}),
+  });
+  /** A worker pair joined by structured clones with transfer, as a browser would. */
+  const createWorkerPair = () => {
+    let terminated = false;
+    const port: CoastlineSdfWorkerPort = {
+      onmessage: null,
+      onerror: null,
+      postMessage(request, transfer) {
+        const copy = structuredClone(request, { transfer: transfer as ArrayBuffer[] });
+        setTimeout(() => scope.onmessage?.({ data: copy } as MessageEvent<CoastlineSdfRequest>), 1);
+      },
+      terminate() { terminated = true; },
+    };
+    const scope: CoastlineSdfWorkerScope = {
+      onmessage: null,
+      postMessage(reply, transfer) {
+        const copy = structuredClone(reply, { transfer: transfer as ArrayBuffer[] });
+        setTimeout(() => { if (!terminated) port.onmessage?.({ data: copy } as MessageEvent<CoastlineSdfReply>); }, 1);
+      },
+    };
+    installCoastlineSdfWorkerKernel({ scope });
+    return { port, isTerminated: () => terminated };
+  };
+  const views: Array<[number, number, number]> = [
+    [28.4175, -79.869, 500_000],
+    [28.4175, -79.869, 135_000],
+    [28.4175, -80.6, 1_000],
+    [28.9, -80.4, 1_000],
+  ];
+  /** Byte equality; `toEqual` on 512² typed arrays takes seconds. */
+  const sameBytes = (a: ArrayBufferView | undefined, b: ArrayBufferView | undefined): boolean => {
+    if (!a || !b) return a === b;
+    return Buffer.from(a.buffer, a.byteOffset, a.byteLength).equals(Buffer.from(b.buffer, b.byteOffset, b.byteLength));
+  };
+  const fields = (store: ReturnType<typeof createCoastlineStore>) => {
+    const detail = store.getDetailSdf();
+    return { global: store.getGlobalSdf(), detail, depth: store.getDetailDepth() };
+  };
+
+  it("computes the same global and detail fields with a worker as on the page, at every view", async () => {
+    const page = createCoastlineStore({ fetch: fetchMock, tileUrlTemplate: "https://mock.tiles/{z}/{x}/{y}.pbf", nowMs: () => 1000 });
+    let runs = 0;
+    let globalRuns = 0;
+    let inFlight = 0;
+    let created = 0;
+    const pair = createWorkerPair();
+    const worker = createCoastlineStore({
+      fetch: fetchMock,
+      tileUrlTemplate: "https://mock.tiles/{z}/{x}/{y}.pbf",
+      nowMs: () => 1000,
+      createSdfRunner: () => {
+        created += 1;
+        const inner = createCoastlineSdfWorkerRunner(() => pair.port)!;
+        return {
+          run(job) {
+            runs += 1;
+            if (job.wrapX) globalRuns += 1;
+            inFlight += 1;
+            const result = inner.run(job);
+            result.then(() => { inFlight -= 1; }, () => { inFlight -= 1; });
+            return result;
+          },
+          dispose: () => inner.dispose(),
+        };
+      },
+    });
+    for (const [lat, lon, alt] of views) {
+      page.updateView(lat, lon, alt, 0);
+      worker.updateView(lat, lon, alt, 0);
+      for (let quiet = 0, i = 0; quiet < 3 && i < 400; i++) {
+        await tick(5);
+        fields(page);
+        fields(worker);
+        quiet = inFlight === 0 ? quiet + 1 : 0;
+      }
+      const a = fields(page);
+      const b = fields(worker);
+      expect(sameBytes(b.global.r8, a.global.r8)).toBe(true);
+      expect(sameBytes(b.global.distTexels, a.global.distTexels)).toBe(true);
+      expect(b.detail?.window).toEqual(a.detail?.window);
+      expect(a.detail).not.toBeNull();
+      expect(sameBytes(b.detail?.sdf.r8, a.detail?.sdf.r8)).toBe(true);
+      expect(sameBytes(b.detail?.sdf.distTexels, a.detail?.sdf.distTexels)).toBe(true);
+      expect(sameBytes(b.detail?.sdf.blockMin, a.detail?.sdf.blockMin)).toBe(true);
+      expect(sameBytes(b.detail?.sdf.blockMax, a.detail?.sdf.blockMax)).toBe(true);
+      expect(b.depth?.window).toEqual(a.depth?.window);
+      expect(worker.classifyTile(8, 71, 108, 0)).toBe(page.classifyTile(8, 71, 108, 0));
+    }
+    expect(created).toBe(1);
+    expect(globalRuns).toBeGreaterThan(0);
+    expect(runs).toBeGreaterThan(globalRuns);
+    page.dispose();
+    worker.dispose();
+    expect(pair.isTerminated()).toBe(true);
+  });
+
+  it("starts no worker inland or in orbit, and falls back to the page when the worker fails", async () => {
+    let created = 0;
+    const lazy = createCoastlineStore({
+      fetch: fetchMock,
+      tileUrlTemplate: "https://mock.tiles/{z}/{x}/{y}.pbf",
+      createSdfRunner: () => { created += 1; return null; },
+    });
+    lazy.updateView(28.4175, -79.869, 30_000_000, 0);
+    lazy.updateView(44.977, -93.265, 20_000, 0);
+    await tick(20);
+    lazy.getGlobalSdf();
+    expect(created).toBe(0);
+    lazy.dispose();
+
+    const page = createCoastlineStore({ fetch: fetchMock, tileUrlTemplate: "https://mock.tiles/{z}/{x}/{y}.pbf" });
+    let attempts = 0;
+    const failing = createCoastlineStore({
+      fetch: fetchMock,
+      tileUrlTemplate: "https://mock.tiles/{z}/{x}/{y}.pbf",
+      createSdfRunner: () => ({ run: () => { attempts += 1; return Promise.reject(new Error("worker lost")); }, dispose() {} }),
+    });
+    page.updateView(28.4175, -79.869, 135_000, 0);
+    failing.updateView(28.4175, -79.869, 135_000, 0);
+    for (let i = 0; i < 20; i++) {
+      await tick(5);
+      fields(page);
+      fields(failing);
+    }
+    expect(attempts).toBe(1);
+    expect(fields(page).detail).not.toBeNull();
+    expect(sameBytes(fields(failing).detail?.sdf.r8, fields(page).detail?.sdf.r8)).toBe(true);
+    expect(sameBytes(fields(failing).global.r8, fields(page).global.r8)).toBe(true);
+    page.dispose();
+    failing.dispose();
   });
 });

@@ -60,6 +60,7 @@ render meshes. Consumers that need physical contact use the full surface query.
 - [Build-time height preparation](docs/height-preparation.md): Google-first fixed heights, the USGS fallback, what a height means and the first real run.
 - [Google tiles across a reload](docs/google-tile-reload.md): which requests use the browser cache, why the root is revalidated and a session renewal skips the cache.
 - [Performance notes](docs/performance-notes.md): where the tour's first view spends its time, what was measured and how, and the rules a speedup must keep.
+- [Orbit CPU, GPU & memory optimization (2026-12-07)](docs/performance/2026-12-07/orbit-cpu-gpu-optimization.html): 8-iteration empirical optimization record (−66.9% orbit CPU, 3.0× faster, Metal WebGPU shader &amp; idle measurements) and retained engineering invariants.
 
 ## TypeScript and WebAssembly twins
 

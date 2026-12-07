@@ -413,6 +413,29 @@ function allocHeightsCopy(src: Float32Array): Float32Array {
   return new Float32Array(src);
 }
 
+const sharedZeroHeightsCache = new Map<number, { plain?: Float32Array; shared?: Float32Array }>();
+
+function getZeroHeightsFor(h: Float32Array): Float32Array {
+  const isShared = typeof SharedArrayBuffer !== "undefined" && h.buffer instanceof SharedArrayBuffer;
+  let entry = sharedZeroHeightsCache.get(h.length);
+  if (!entry) {
+    entry = {};
+    sharedZeroHeightsCache.set(h.length, entry);
+  }
+  if (isShared) {
+    if (!entry.shared) {
+      entry.shared = new Float32Array(new SharedArrayBuffer(h.byteLength));
+      heightsHasNegativeCache.set(entry.shared, false);
+    }
+    return entry.shared;
+  }
+  if (!entry.plain) {
+    entry.plain = new Float32Array(h.length);
+    heightsHasNegativeCache.set(entry.plain, false);
+  }
+  return entry.plain;
+}
+
 function flattenSingleCoastlineGrid(
   grid: TerrainGrid,
   forceZero: boolean,
@@ -421,11 +444,7 @@ function flattenSingleCoastlineGrid(
   const h = grid.heights;
   if (!heightsHasNegative(h)) return grid;
   if (forceZero) {
-    const out = typeof SharedArrayBuffer !== "undefined" && h.buffer instanceof SharedArrayBuffer
-      ? new Float32Array(new SharedArrayBuffer(h.byteLength))
-      : new Float32Array(h.length);
-    heightsHasNegativeCache.set(out, false);
-    return { ...grid, heights: out };
+    return { ...grid, heights: getZeroHeightsFor(h) };
   }
   if (coastline.flattenNegativeHeights) {
     const out = coastline.flattenNegativeHeights(h, grid.z, grid.x, grid.y, grid.size, allocHeightsCopy);
@@ -460,14 +479,18 @@ function flattenCoastlinePatch(
   if (mode === "land") return oceanPatch(grid);
   if (!gridHasNegativeHeights(grid)) return grid;
   const flat = flattenSingleCoastlineGrid(grid, mode === "ocean", coastline);
-  if (!grid.neighbors || grid.neighbors.length === 0) return flat;
-  let neighborsChanged = false;
-  const nextNeighbors = grid.neighbors.map(n => {
+  const neighbors = grid.neighbors;
+  if (!neighbors || neighbors.length === 0) return flat;
+  let nextNeighbors: TerrainGrid[] | null = null;
+  for (let i = 0; i < neighbors.length; i++) {
+    const n = neighbors[i];
     const fn = flattenSingleCoastlineGrid(n, false, coastline);
-    if (fn !== n) neighborsChanged = true;
-    return fn;
-  });
-  if (!neighborsChanged) return flat;
+    if (fn !== n) {
+      if (!nextNeighbors) nextNeighbors = neighbors.slice();
+      nextNeighbors[i] = fn;
+    }
+  }
+  if (!nextNeighbors) return flat;
   return { ...flat, neighbors: nextNeighbors };
 }
 
@@ -558,9 +581,16 @@ function createTileRecord(
   };
   let targetSeq = 0;
   let pendingMeshGrid: TerrainGrid | undefined;
-  const applyGrid = (rawGrid: TerrainGrid | undefined, generation: number, force = false): Promise<void> | void => {
+  const applyGrid = (
+    rawGrid: TerrainGrid | undefined,
+    generation: number,
+    force = false,
+    preFlattenedGrid?: TerrainGrid,
+  ): Promise<void> | void => {
     if (record.disposed || record.mesh.isDisposed() || generation !== record.terrainGeneration) return;
-    const grid = rawGrid && ocean?.enabled() ? ocean.flattenGrid(tile, rawGrid) : rawGrid;
+    const grid = preFlattenedGrid !== undefined
+      ? preFlattenedGrid
+      : (rawGrid && ocean?.enabled() ? ocean.flattenGrid(tile, rawGrid) : rawGrid);
     if (!force) {
       // Decoding can finish before either worker result is adopted. A late
       // coarse stand-in must not cancel the finer job that is already queued.
@@ -680,8 +710,9 @@ function createTileRecord(
   record.reapplyOcean = () => {
     if (record.disposed || record.mesh.isDisposed()) return;
     const useOcean = ocean?.enabled() ?? false;
+    let nextDecoded: TerrainGrid | undefined;
     if (record.rawDecodedGrid) {
-      const nextDecoded = useOcean && ocean ? ocean.flattenGrid(tile, record.rawDecodedGrid) : record.rawDecodedGrid;
+      nextDecoded = useOcean && ocean ? ocean.flattenGrid(tile, record.rawDecodedGrid) : record.rawDecodedGrid;
       if (!sameFlattenedGrid(nextDecoded, record.decodedGrid)) {
         record.decodedGrid = nextDecoded;
         onDecoded?.(record);
@@ -691,11 +722,13 @@ function createTileRecord(
     // neither misses an in-flight initial worker nor downgrades a finer job.
     const candidate = record.rawDecodedGrid ?? (record.appliedTerrainGeneration === record.terrainGeneration ? record.rawGrid : undefined);
     if (candidate) {
-      const nextGrid = useOcean && ocean ? ocean.flattenGrid(tile, candidate) : candidate;
+      const nextGrid = candidate === record.rawDecodedGrid && nextDecoded !== undefined
+        ? nextDecoded
+        : (useOcean && ocean ? ocean.flattenGrid(tile, candidate) : candidate);
       const currentGrid = record.cancelPendingMesh ? pendingMeshGrid : record.grid;
       if (!sameFlattenedGrid(nextGrid, currentGrid)) {
         ocean?.updateSea(record, false);
-        void applyGrid(candidate, record.terrainGeneration, true);
+        void applyGrid(candidate, record.terrainGeneration, true, nextGrid);
         return;
       }
     }

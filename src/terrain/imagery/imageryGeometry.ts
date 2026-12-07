@@ -109,6 +109,7 @@ export function sampleTileSurface(
   height: number,
   slopeU = 0,
   slopeV = 0,
+  out?: SurfaceSample,
 ): SurfaceSample {
   const n = 2 ** tile.z;
   const lonDeg = ((tile.x + u) / n) * 360 - 180;
@@ -120,30 +121,34 @@ export function sampleTileSurface(
   const w = Math.sqrt(1 - WGS84_E2 * sinLat * sinLat);
   const primeVertical = WGS84_A / w;
   const meridian = (WGS84_A * (1 - WGS84_E2)) / (w * w * w);
-  const position = {
-    x: (primeVertical + height) * cosLat * cosLon,
-    y: (primeVertical + height) * cosLat * sinLon,
-    z: (primeVertical * (1 - WGS84_E2) + height) * sinLat,
-  };
+  const px = (primeVertical + height) * cosLat * cosLon;
+  const py = (primeVertical + height) * cosLat * sinLon;
+  const pz = (primeVertical * (1 - WGS84_E2) + height) * sinLat;
   // d(lon)/du and d(lat)/dv for Web Mercator tiles, in radians.
   const dLonDu = (2 * Math.PI) / n;
   const dLatDv = (-2 * Math.PI * cosLat) / n;
   const east = (primeVertical + height) * cosLat * dLonDu;
   const north = (meridian + height) * dLatDv;
-  const normal = { x: cosLat * cosLon, y: cosLat * sinLon, z: sinLat };
+  const nx = cosLat * cosLon, ny = cosLat * sinLon, nz = sinLat;
+  const dux = -east * sinLon + nx * slopeU;
+  const duy = east * cosLon + ny * slopeU;
+  const duz = nz * slopeU;
+  const dvx = -north * sinLat * cosLon + nx * slopeV;
+  const dvy = -north * sinLat * sinLon + ny * slopeV;
+  const dvz = north * cosLat + nz * slopeV;
+  const latDeg = lat / DEG;
+  if (out) {
+    out.position.x = px; out.position.y = py; out.position.z = pz;
+    out.du.x = dux; out.du.y = duy; out.du.z = duz;
+    out.dv.x = dvx; out.dv.y = dvy; out.dv.z = dvz;
+    out.latDeg = latDeg; out.lonDeg = lonDeg;
+    return out;
+  }
   return {
-    position,
-    du: {
-      x: -east * sinLon + normal.x * slopeU,
-      y: east * cosLon + normal.y * slopeU,
-      z: normal.z * slopeU,
-    },
-    dv: {
-      x: -north * sinLat * cosLon + normal.x * slopeV,
-      y: -north * sinLat * sinLon + normal.y * slopeV,
-      z: north * cosLat + normal.z * slopeV,
-    },
-    latDeg: lat / DEG,
+    position: { x: px, y: py, z: pz },
+    du: { x: dux, y: duy, z: duz },
+    dv: { x: dvx, y: dvy, z: dvz },
+    latDeg,
     lonDeg,
   };
 }
@@ -161,7 +166,7 @@ export interface TileSurfaceBasis {
 }
 
 /** The height-independent part of `sampleTileSurface`'s position, in its operation order. */
-export function tileSurfaceBasis(tile: TileId, u: number, v: number): TileSurfaceBasis {
+export function tileSurfaceBasis(tile: TileId, u: number, v: number, out?: TileSurfaceBasis): TileSurfaceBasis {
   const n = 2 ** tile.z;
   const lonDeg = ((tile.x + u) / n) * 360 - 180;
   const s = Math.PI * (1 - (2 * (tile.y + v)) / n);
@@ -170,7 +175,16 @@ export function tileSurfaceBasis(tile: TileId, u: number, v: number): TileSurfac
   const sinLat = Math.sin(lat), cosLat = Math.cos(lat);
   const sinLon = Math.sin(lon), cosLon = Math.cos(lon);
   const w = Math.sqrt(1 - WGS84_E2 * sinLat * sinLat);
-  return { primeVertical: WGS84_A / w, sinLat, cosLat, sinLon, cosLon };
+  const primeVertical = WGS84_A / w;
+  if (out) {
+    out.primeVertical = primeVertical;
+    out.sinLat = sinLat;
+    out.cosLat = cosLat;
+    out.sinLon = sinLon;
+    out.cosLon = cosLon;
+    return out;
+  }
+  return { primeVertical, sinLat, cosLat, sinLon, cosLon };
 }
 
 /**
@@ -191,8 +205,10 @@ export function positionOnTileBasis(basis: TileSurfaceBasis, height: number, out
  * Selection reads only the position: the tangents are there for imagery
  * footprints. `out` is filled and returned when the caller does not keep it.
  */
+const tileSurfacePositionBasisScratch: TileSurfaceBasis = { primeVertical: 0, sinLat: 0, cosLat: 0, sinLon: 0, cosLon: 0 };
+
 export function tileSurfacePosition(tile: TileId, u: number, v: number, height: number, out?: Vec3): Vec3 {
-  return positionOnTileBasis(tileSurfaceBasis(tile, u, v), height, out);
+  return positionOnTileBasis(tileSurfaceBasis(tile, u, v, tileSurfacePositionBasisScratch), height, out);
 }
 
 /**

@@ -14,13 +14,17 @@ export type WorldViewportSource = () => WorldViewportRect | null;
 /** A canvas, or the part of one a port passes for heights alone. */
 type CanvasBox = Pick<HTMLCanvasElement, "clientHeight"> & Partial<Pick<HTMLCanvasElement, "clientWidth">>;
 
-interface Entry { source: WorldViewportSource | null; drawn: WorldViewportRect | null }
+interface Entry {
+  source: WorldViewportSource | null;
+  drawn: WorldViewportRect | null;
+  canvasSize: { width: number; height: number } | null;
+}
 const entries = new WeakMap<object, Entry>();
 
 function entryOf(canvas: object): Entry {
   let entry = entries.get(canvas);
   if (!entry) {
-    entry = { source: null, drawn: null };
+    entry = { source: null, drawn: null, canvasSize: null };
     entries.set(canvas, entry);
   }
   return entry;
@@ -39,8 +43,8 @@ export function setWorldViewportSource(canvas: HTMLCanvasElement, source: WorldV
 }
 
 /** The rectangle the source asks for, inside the canvas box; the whole box without a source. */
-export function requestedWorldViewport(canvas: CanvasBox): WorldViewportRect {
-  const width = Math.max(0, canvas.clientWidth ?? 0), height = Math.max(0, canvas.clientHeight);
+export function requestedWorldViewport(canvas: CanvasBox, knownWidth?: number, knownHeight?: number): WorldViewportRect {
+  const width = Math.max(0, knownWidth ?? canvas.clientWidth ?? 0), height = Math.max(0, knownHeight ?? canvas.clientHeight);
   const asked = entries.get(canvas)?.source?.() ?? null;
   if (!asked || ![asked.x, asked.y, asked.width, asked.height].every(Number.isFinite)) return { x: 0, y: 0, width, height };
   const left = Math.min(Math.max(asked.x, 0), width), top = Math.min(Math.max(asked.y, 0), height);
@@ -50,8 +54,29 @@ export function requestedWorldViewport(canvas: CanvasBox): WorldViewportRect {
 }
 
 /** Records what a frame drew, so input until the next frame uses the same rectangle. */
-export function commitWorldViewport(canvas: HTMLCanvasElement, drawn: WorldViewportRect | null): void {
-  entryOf(canvas).drawn = drawn;
+export function commitWorldViewport(
+  canvas: HTMLCanvasElement,
+  drawn: WorldViewportRect | null,
+  canvasWidth?: number,
+  canvasHeight?: number,
+): void {
+  const entry = entryOf(canvas);
+  entry.drawn = drawn;
+  if (drawn && canvasWidth !== undefined && canvasHeight !== undefined && canvasWidth > 0 && canvasHeight > 0) {
+    if (entry.canvasSize) {
+      entry.canvasSize.width = canvasWidth;
+      entry.canvasSize.height = canvasHeight;
+    } else {
+      entry.canvasSize = { width: canvasWidth, height: canvasHeight };
+    }
+  } else if (!drawn) {
+    entry.canvasSize = null;
+  }
+}
+
+/** Last committed CSS canvas box size, or null when no frame has committed it yet. */
+export function committedCanvasSize(canvas: object): { width: number; height: number } | null {
+  return entries.get(canvas)?.canvasSize ?? null;
 }
 
 /** Where the world was last drawn, or where it is asked for before a frame draws it. */

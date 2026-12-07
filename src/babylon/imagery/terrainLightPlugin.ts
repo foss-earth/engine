@@ -96,6 +96,10 @@ export interface TerrainLighting {
   aerial?: TerrainAerialPerspective | null;
   /** When true, applies invertible Naka-Rushton LDR encoding for the 8-bit `ldr-gpu` exposure pipeline. */
   ldrEncode?: boolean;
+  /** When true (`hdr-gpu` Path 1A), preserve unclipped display-encoded HDR RGB (> 1.0) on PBR terrain materials past Babylon's `applyImageProcessing` saturate clamp. */
+  hdrUnclamped?: boolean;
+  /** When true (GPU exposure pipelines with boosted night lights), encode lamp luminance share in output alpha [0.6, 1.0] so the histogram recovers unboosted physical radiance. */
+  encodeLampShareAlpha?: boolean;
 }
 export interface TerrainNightLighting {
   /** Unit vectors in the scene along the Earth's x, y and z axes, which place a pixel on the map. */
@@ -138,12 +142,20 @@ export const TERRAIN_LOCAL_LIGHTS_MAX = 4;
  * `getClassName()`. It stands for `instanceof` with the PBR classes, which imported here would bring all of
  * Babylon's PBR material code into the page's startup, though only glTF models (3D Tiles, loaded later) use it.
  */
+const materialClassCache = new WeakMap<object, Set<string>>();
 export function isMaterialOfClass(material: Material, className: string): boolean {
-  for (let proto: unknown = Object.getPrototypeOf(material); proto && proto !== Object.prototype; proto = Object.getPrototypeOf(proto)) {
-    const own = Object.getOwnPropertyDescriptor(proto, "getClassName")?.value as ((this: Material) => string) | undefined;
-    if (own?.call(material) === className) return true;
+  const proto = Object.getPrototypeOf(material) as object | null;
+  if (!proto) return false;
+  let names = materialClassCache.get(proto);
+  if (!names) {
+    names = new Set<string>();
+    for (let p: unknown = proto; p && p !== Object.prototype; p = Object.getPrototypeOf(p)) {
+      const own = Object.getOwnPropertyDescriptor(p, "getClassName")?.value as ((this: Material) => string) | undefined;
+      if (own) names.add(own.call(material));
+    }
+    materialClassCache.set(proto, names);
   }
-  return false;
+  return names.has(className);
 }
 
 /** Host scope owns one scene-light registry; sky table math is injected, never imported. */
@@ -161,6 +173,10 @@ class TerrainLightDefines extends MaterialDefines {
   TERRAIN_AERIAL_PERSPECTIVE = false;
   /** Invertible Naka-Rushton LDR encoding for the 8-bit `ldr-gpu` exposure pipeline. */
   TERRAIN_LDR_ENCODE = false;
+  /** Preserves unclipped display-encoded HDR output on PBR terrain materials in `hdr-gpu` past `applyImageProcessing`. */
+  TERRAIN_HDR_UNCLAMPED = false;
+  /** Encodes boosted night-light luminance share in alpha [0.6, 1.0] for physical GPU metering. */
+  TERRAIN_LAMP_ALPHA = false;
 }
 
 
@@ -215,11 +231,18 @@ const FINE_INTERVALS = (GROUND_LIGHT_TABLE.fineToDeg - GROUND_LIGHT_TABLE.fromDe
  * the same one; a standard material scales its display-encoded colour by the
  * factor's encoding, a PBR material its linear albedo by the factor.
  */
+const SNAP_SCALAR_COUNT = 62;
+
 interface SceneTerrainLight {
   lighting: TerrainLighting | null;
   local: TerrainLocalLight[];
   nightMap: TerrainNightLightMap | null;
   plugins: Set<TerrainLightMaterialPlugin>;
+  version: number;
+  checkedRenderId: number;
+  snapLighting: TerrainLighting | null;
+  snapScalars: Float64Array;
+  snapTable: Float32Array;
 }
 
 const SCENE_LIGHTS = new WeakMap<Scene, SceneTerrainLight>();
@@ -227,10 +250,87 @@ const SCENE_LIGHTS = new WeakMap<Scene, SceneTerrainLight>();
 function sceneLight(scene: Scene): SceneTerrainLight {
   let light = SCENE_LIGHTS.get(scene);
   if (!light) {
-    light = { lighting: null, local: [], nightMap: null, plugins: new Set() };
+    light = {
+      lighting: null, local: [], nightMap: null, plugins: new Set(), version: 0,
+      checkedRenderId: -1, snapLighting: null,
+      snapScalars: new Float64Array(SNAP_SCALAR_COUNT).fill(NaN),
+      snapTable: new Float32Array(0),
+    };
     SCENE_LIGHTS.set(scene, light);
   }
   return light;
+}
+
+/**
+ * Verifies once per Babylon render frame (or on every bind when `renderId === 0`,
+ * as in unit tests) whether any field or table entry on the active `TerrainLighting`
+ * object was mutated in place without calling `setTerrainLighting`.
+ */
+function syncLightingSnapshot(light: SceneTerrainLight, lighting: TerrainLighting, renderId: number): void {
+  if (renderId > 0 && light.checkedRenderId === renderId && light.snapLighting === lighting) return;
+  const s = light.snapScalars;
+  let dirty = light.snapLighting !== lighting;
+  let k = 0;
+  const check = (v: number): void => {
+    if (!Object.is(s[k], v)) {
+      s[k] = v;
+      dirty = true;
+    }
+    k++;
+  };
+  check(lighting.centre[0]); check(lighting.centre[1]); check(lighting.centre[2]);
+  check(lighting.sunDirection[0]); check(lighting.sunDirection[1]); check(lighting.sunDirection[2]);
+  check(lighting.moonDirection[0]); check(lighting.moonDirection[1]); check(lighting.moonDirection[2]);
+  check(lighting.sunScale[0]); check(lighting.sunScale[1]); check(lighting.sunScale[2]);
+  check(lighting.moonScale[0]); check(lighting.moonScale[1]); check(lighting.moonScale[2]);
+  check(lighting.ambient[0]); check(lighting.ambient[1]); check(lighting.ambient[2]);
+  const sl = lighting.surfaceLit;
+  if (sl) {
+    check(sl.directDirection[0]); check(sl.directDirection[1]); check(sl.directDirection[2]); check(sl.localLightScale);
+    check(sl.directColor[0]); check(sl.directColor[1]); check(sl.directColor[2]);
+    check(sl.skyColor[0]); check(sl.skyColor[1]); check(sl.skyColor[2]);
+    check(sl.groundColor[0]); check(sl.groundColor[1]); check(sl.groundColor[2]);
+  } else {
+    for (let i = 0; i < 13; i++) check(NaN);
+  }
+  const ae = lighting.aerial;
+  if (ae) {
+    check(ae.eyePosition[0]); check(ae.eyePosition[1]); check(ae.eyePosition[2]); check(ae.eyeRadiusMeters ?? ae.params[0]);
+    check(ae.eyeUp[0]); check(ae.eyeUp[1]); check(ae.eyeUp[2]);
+    check(ae.sunDirection[0]); check(ae.sunDirection[1]); check(ae.sunDirection[2]);
+    check(ae.params[0]); check(ae.params[1]); check(ae.params[2]); check(ae.params[3]);
+  } else {
+    for (let i = 0; i < 14; i++) check(NaN);
+  }
+  const ni = lighting.night;
+  if (ni) {
+    check(ni.axes[0][0]); check(ni.axes[0][1]); check(ni.axes[0][2]);
+    check(ni.axes[1][0]); check(ni.axes[1][1]); check(ni.axes[1][2]);
+    check(ni.axes[2][0]); check(ni.axes[2][1]); check(ni.axes[2][2]);
+    check(ni.light[0]); check(ni.light[1]); check(ni.light[2]); check(ni.floor);
+    check(ni.picture[0]); check(ni.picture[1]); check(ni.picture[2]); check(ni.switchSine ?? LAMPS_ALWAYS_ON);
+  } else {
+    for (let i = 0; i < 17; i++) check(NaN);
+  }
+  const tbl = lighting.table;
+  if (light.snapTable.length !== tbl.length) {
+    light.snapTable = new Float32Array(tbl);
+    dirty = true;
+  } else {
+    const snapT = light.snapTable;
+    for (let i = 0; i < tbl.length; i++) {
+      if (!Object.is(snapT[i], tbl[i])) {
+        snapT.set(tbl);
+        dirty = true;
+        break;
+      }
+    }
+  }
+  if (dirty) {
+    light.snapLighting = lighting;
+    light.version += 1;
+  }
+  light.checkedRenderId = renderId;
 }
 
 const PLUGIN_NAME = "TerrainLight";
@@ -253,13 +353,18 @@ function setTerrainLighting(scene: Scene, lighting: TerrainLighting | null): boo
   const hadSurfaceLit = Boolean(previous?.surfaceLit);
   const hadAerial = Boolean(previous?.aerial);
   const hadLdrEncode = Boolean(previous?.ldrEncode);
+  const hadHdrUnclamped = Boolean(previous?.hdrUnclamped);
+  const hadLampAlpha = Boolean(previous?.encodeLampShareAlpha);
   light.lighting = lighting;
+  light.version += 1;
   if ((previous === null) !== (lighting === null)
     || (previous && lighting && previous.perPoint !== lighting.perPoint)
     || hadNight !== hasNightLights(light)
     || hadSurfaceLit !== Boolean(lighting?.surfaceLit)
     || hadAerial !== Boolean(lighting?.aerial)
-    || hadLdrEncode !== Boolean(lighting?.ldrEncode)) {
+    || hadLdrEncode !== Boolean(lighting?.ldrEncode)
+    || hadHdrUnclamped !== Boolean(lighting?.hdrUnclamped)
+    || hadLampAlpha !== Boolean(lighting?.encodeLampShareAlpha)) {
     for (const plugin of light.plugins) plugin.markAllDefinesAsDirty();
   }
   return true;
@@ -277,6 +382,7 @@ function setTerrainNightLightMap(scene: Scene, map: TerrainNightLightMap | null)
     && previous.x === map.x && previous.y === map.y && previous.tiles === map.tiles)) return false;
   const hadNight = hasNightLights(light);
   light.nightMap = map;
+  light.version += 1;
   if (hadNight !== hasNightLights(light)) for (const plugin of light.plugins) plugin.markAllDefinesAsDirty();
   return true;
 }
@@ -297,6 +403,7 @@ function setTerrainLocalLights(scene: Scene, lights: readonly TerrainLocalLight[
   const next = lights.slice(0, TERRAIN_LOCAL_LIGHTS_MAX).map(local => ({ ...local, cosInner: Math.max(local.cosInner, local.cosOuter + BEAM_EDGE_COSINE) }));
   if (next.length === 0 && light.local.length === 0) return false;
   light.local = next;
+  light.version += 1;
   return true;
 }
 
@@ -750,7 +857,7 @@ vec3 terrainLightAt(vec3 positionW) {
   return light;
 }
 #ifdef TERRAIN_LIGHT_LIT
-vec3 terrainSurfaceLocalLight(vec3 positionW, vec3 normalW) {
+vec3 terrainSurfaceLocalLight(vec3 positionW, vec3 surfNormal) {
   vec3 acc = vec3(0.0);
   for (int i = 0; i < ${TERRAIN_LOCAL_LIGHTS_MAX}; i++) {
     if (float(i) >= terrainLightAmbient.w) break;
@@ -758,7 +865,7 @@ vec3 terrainSurfaceLocalLight(vec3 positionW, vec3 normalW) {
     float squared = max(dot(toLight, toLight), 1.0);
     vec3 l = toLight * inversesqrt(squared);
     float spot = smoothstep(terrainLocalDirection[i].w, terrainLocalFactor[i].w, -dot(l, terrainLocalDirection[i].xyz));
-    acc += terrainLocalFactor[i].rgb * (spot * max(dot(normalW, l), 0.0) / squared);
+    acc += terrainLocalFactor[i].rgb * (spot * max(dot(surfNormal, l), 0.0) / squared);
   }
   return acc * terrainSurfaceDirectDir.w;
 }
@@ -866,6 +973,10 @@ interface TerrainUniformWrite {
   effect: object | null;
   float4: Map<string, [number, number, number, number]>;
   arrays: Map<string, Float32Array>;
+  lastVersion: number;
+  lastEyeX: number;
+  lastEyeY: number;
+  lastEyeZ: number;
 }
 
 const TERRAIN_UNIFORM_WRITES = new WeakMap<UniformBuffer, TerrainUniformWrite>();
@@ -879,7 +990,7 @@ function uniformWrite(buffer: UniformBuffer): TerrainUniformWrite {
   const effect = boundEffect(buffer);
   const existing = TERRAIN_UNIFORM_WRITES.get(buffer);
   if (existing && existing.effect === effect) return existing;
-  const write: TerrainUniformWrite = { effect, float4: new Map(), arrays: new Map() };
+  const write: TerrainUniformWrite = { effect, float4: new Map(), arrays: new Map(), lastVersion: -1, lastEyeX: NaN, lastEyeY: NaN, lastEyeZ: NaN };
   TERRAIN_UNIFORM_WRITES.set(buffer, write);
   return write;
 }
@@ -953,12 +1064,14 @@ class TerrainLightMaterialPlugin extends MaterialPluginBase {
   override prepareDefines(defines: TerrainLightDefines): void {
     const lighting = this.light.lighting;
     const litPbr = this.linearColour && !isUnlitMaterial(this._material);
-    defines.TERRAIN_LIGHT = lighting !== null && (!litPbr || Boolean(lighting.surfaceLit) || Boolean(lighting.aerial) || Boolean(lighting.ldrEncode));
+    defines.TERRAIN_LIGHT = lighting !== null && (!litPbr || Boolean(lighting.surfaceLit) || Boolean(lighting.aerial) || Boolean(lighting.ldrEncode) || Boolean(lighting.hdrUnclamped));
     defines.TERRAIN_LIGHT_PER_POINT = !litPbr && (lighting?.perPoint ?? false);
     defines.TERRAIN_NIGHT_LIGHTS = !litPbr && !(defines as { TERRAIN_OCEAN?: boolean }).TERRAIN_OCEAN && hasNightLights(this.light);
     defines.TERRAIN_LIGHT_LIT = litPbr && Boolean(lighting?.surfaceLit);
     defines.TERRAIN_AERIAL_PERSPECTIVE = defines.TERRAIN_LIGHT && Boolean(lighting?.aerial);
     defines.TERRAIN_LDR_ENCODE = defines.TERRAIN_LIGHT && Boolean(lighting?.ldrEncode);
+    defines.TERRAIN_HDR_UNCLAMPED = defines.TERRAIN_LIGHT && !defines.TERRAIN_LDR_ENCODE && this.linearColour && Boolean(lighting?.hdrUnclamped);
+    defines.TERRAIN_LAMP_ALPHA = defines.TERRAIN_NIGHT_LIGHTS && Boolean(lighting?.encodeLampShareAlpha);
   }
 
   override getSamplers(samplers: string[]): void {
@@ -977,18 +1090,50 @@ class TerrainLightMaterialPlugin extends MaterialPluginBase {
   }
 
   override bindForSubMesh(uniformBuffer: UniformBuffer): void {
-    const lighting = this.light.lighting;
+    const light = this.light;
+    const lighting = light.lighting;
     if (!lighting) return;
+    const scene = this._material.getScene();
+    syncLightingSnapshot(light, lighting, scene.getRenderId());
     const cached = uniformWrite(uniformBuffer);
-    const vec = (name: string, value: Vec3 | Readonly<Rgb>): void => writeFloat4(uniformBuffer, cached, name, value[0], value[1], value[2], 0);
     // With large-world rendering a shader's positions are relative to the eye: places are given the same way, as Babylon's own lights are.
-    const eye = this._material.getScene().floatingOriginOffset;
-    vec("terrainLightCentre", [lighting.centre[0] - eye.x, lighting.centre[1] - eye.y, lighting.centre[2] - eye.z]);
-    vec("terrainLightSun", lighting.sunDirection);
-    vec("terrainLightMoon", lighting.moonDirection);
-    vec("terrainLightSunScale", lighting.sunScale);
-    vec("terrainLightMoonScale", lighting.moonScale);
-    const local = this.light.local;
+    const eye = scene.floatingOriginOffset;
+    const ex = eye.x, ey = eye.y, ez = eye.z;
+    const aerial = lighting.aerial;
+    const night = lighting.night;
+    const map = light.nightMap;
+    // Fast O(1) steady-state path: when neither the scene lighting version nor the floating origin changed
+    // since this uniform buffer/effect was last written, only rebind sampler textures.
+    if (cached.lastVersion === light.version) {
+      if (!Object.is(cached.lastEyeX, ex) || !Object.is(cached.lastEyeY, ey) || !Object.is(cached.lastEyeZ, ez)) {
+        writeFloat4(uniformBuffer, cached, "terrainLightCentre", lighting.centre[0] - ex, lighting.centre[1] - ey, lighting.centre[2] - ez, 0);
+        if (aerial) {
+          writeFloat4(uniformBuffer, cached, "terrainAerialEye", aerial.eyePosition[0] - ex, aerial.eyePosition[1] - ey, aerial.eyePosition[2] - ez, aerial.eyeRadiusMeters ?? aerial.params[0]);
+        }
+        const local = light.local;
+        if (local.length > 0) {
+          const { position } = this.localArrays;
+          for (let index = 0; index < local.length; index++) {
+            const lamp = local[index];
+            const at = index * 4;
+            position[at] = lamp.position[0] - ex; position[at + 1] = lamp.position[1] - ey; position[at + 2] = lamp.position[2] - ez;
+          }
+          writeFloatArray(uniformBuffer, cached, "terrainLocalPosition", position);
+        }
+        cached.lastEyeX = ex;
+        cached.lastEyeY = ey;
+        cached.lastEyeZ = ez;
+      }
+      if (aerial) uniformBuffer.setTexture("terrainAerialLut", aerial.lutTexture);
+      if (night && map) uniformBuffer.setTexture("terrainNightMap", map.texture);
+      return;
+    }
+    writeFloat4(uniformBuffer, cached, "terrainLightCentre", lighting.centre[0] - ex, lighting.centre[1] - ey, lighting.centre[2] - ez, 0);
+    writeFloat4(uniformBuffer, cached, "terrainLightSun", lighting.sunDirection[0], lighting.sunDirection[1], lighting.sunDirection[2], 0);
+    writeFloat4(uniformBuffer, cached, "terrainLightMoon", lighting.moonDirection[0], lighting.moonDirection[1], lighting.moonDirection[2], 0);
+    writeFloat4(uniformBuffer, cached, "terrainLightSunScale", lighting.sunScale[0], lighting.sunScale[1], lighting.sunScale[2], 0);
+    writeFloat4(uniformBuffer, cached, "terrainLightMoonScale", lighting.moonScale[0], lighting.moonScale[1], lighting.moonScale[2], 0);
+    const local = light.local;
     writeFloat4(uniformBuffer, cached, "terrainLightAmbient", lighting.ambient[0], lighting.ambient[1], lighting.ambient[2], local.length);
     writeFloatArray(uniformBuffer, cached, "terrainLightTable", lighting.table);
     // The shader reads only the local lights the ambient's w counts: entries past them are left as they were, and none are written without any.
@@ -997,7 +1142,7 @@ class TerrainLightMaterialPlugin extends MaterialPluginBase {
       for (let index = 0; index < local.length; index++) {
         const lamp = local[index];
         const at = index * 4;
-        position[at] = lamp.position[0] - eye.x; position[at + 1] = lamp.position[1] - eye.y; position[at + 2] = lamp.position[2] - eye.z;
+        position[at] = lamp.position[0] - ex; position[at + 1] = lamp.position[1] - ey; position[at + 2] = lamp.position[2] - ez;
         direction[at] = lamp.direction[0]; direction[at + 1] = lamp.direction[1]; direction[at + 2] = lamp.direction[2]; direction[at + 3] = lamp.cosOuter;
         factor[at] = lamp.factor[0]; factor[at + 1] = lamp.factor[1]; factor[at + 2] = lamp.factor[2]; factor[at + 3] = lamp.cosInner;
       }
@@ -1008,31 +1153,30 @@ class TerrainLightMaterialPlugin extends MaterialPluginBase {
     const surfaceLit = lighting.surfaceLit;
     if (surfaceLit) {
       writeFloat4(uniformBuffer, cached, "terrainSurfaceDirectDir", surfaceLit.directDirection[0], surfaceLit.directDirection[1], surfaceLit.directDirection[2], surfaceLit.localLightScale);
-      vec("terrainSurfaceDirect", surfaceLit.directColor);
-      vec("terrainSurfaceSky", surfaceLit.skyColor);
-      vec("terrainSurfaceGround", surfaceLit.groundColor);
+      writeFloat4(uniformBuffer, cached, "terrainSurfaceDirect", surfaceLit.directColor[0], surfaceLit.directColor[1], surfaceLit.directColor[2], 0);
+      writeFloat4(uniformBuffer, cached, "terrainSurfaceSky", surfaceLit.skyColor[0], surfaceLit.skyColor[1], surfaceLit.skyColor[2], 0);
+      writeFloat4(uniformBuffer, cached, "terrainSurfaceGround", surfaceLit.groundColor[0], surfaceLit.groundColor[1], surfaceLit.groundColor[2], 0);
     }
-    const aerial = lighting.aerial;
     if (aerial) {
-      const eyeX = aerial.eyePosition[0] - eye.x;
-      const eyeY = aerial.eyePosition[1] - eye.y;
-      const eyeZ = aerial.eyePosition[2] - eye.z;
-      writeFloat4(uniformBuffer, cached, "terrainAerialEye", eyeX, eyeY, eyeZ, aerial.eyeRadiusMeters ?? aerial.params[0]);
-      vec("terrainAerialUp", aerial.eyeUp);
-      vec("terrainAerialSunDir", aerial.sunDirection);
+      writeFloat4(uniformBuffer, cached, "terrainAerialEye", aerial.eyePosition[0] - ex, aerial.eyePosition[1] - ey, aerial.eyePosition[2] - ez, aerial.eyeRadiusMeters ?? aerial.params[0]);
+      writeFloat4(uniformBuffer, cached, "terrainAerialUp", aerial.eyeUp[0], aerial.eyeUp[1], aerial.eyeUp[2], 0);
+      writeFloat4(uniformBuffer, cached, "terrainAerialSunDir", aerial.sunDirection[0], aerial.sunDirection[1], aerial.sunDirection[2], 0);
       writeFloat4(uniformBuffer, cached, "terrainAerialParams", aerial.params[0], aerial.params[1], aerial.params[2], aerial.params[3]);
       uniformBuffer.setTexture("terrainAerialLut", aerial.lutTexture);
     }
-    const night = lighting.night;
-    const map = this.light.nightMap;
-    if (!night || !map) return;
-    vec("terrainNightAxisX", night.axes[0]);
-    vec("terrainNightAxisY", night.axes[1]);
-    vec("terrainNightAxisZ", night.axes[2]);
-    writeFloat4(uniformBuffer, cached, "terrainNightWindow", map.x, map.y, 2 ** map.zoom, map.tiles);
-    writeFloat4(uniformBuffer, cached, "terrainNightLight", night.light[0], night.light[1], night.light[2], night.floor);
-    writeFloat4(uniformBuffer, cached, "terrainNightPicture", night.picture[0], night.picture[1], night.picture[2], night.switchSine ?? LAMPS_ALWAYS_ON);
-    uniformBuffer.setTexture("terrainNightMap", map.texture);
+    if (night && map) {
+      writeFloat4(uniformBuffer, cached, "terrainNightAxisX", night.axes[0][0], night.axes[0][1], night.axes[0][2], 0);
+      writeFloat4(uniformBuffer, cached, "terrainNightAxisY", night.axes[1][0], night.axes[1][1], night.axes[1][2], 0);
+      writeFloat4(uniformBuffer, cached, "terrainNightAxisZ", night.axes[2][0], night.axes[2][1], night.axes[2][2], 0);
+      writeFloat4(uniformBuffer, cached, "terrainNightWindow", map.x, map.y, 2 ** map.zoom, map.tiles);
+      writeFloat4(uniformBuffer, cached, "terrainNightLight", night.light[0], night.light[1], night.light[2], night.floor);
+      writeFloat4(uniformBuffer, cached, "terrainNightPicture", night.picture[0], night.picture[1], night.picture[2], night.switchSine ?? LAMPS_ALWAYS_ON);
+      uniformBuffer.setTexture("terrainNightMap", map.texture);
+    }
+    cached.lastVersion = light.version;
+    cached.lastEyeX = ex;
+    cached.lastEyeY = ey;
+    cached.lastEyeZ = ez;
   }
 
   override getCustomCode(shaderType: string, shaderLanguage: ShaderLanguage = ShaderLanguage.GLSL): { [pointName: string]: string } | null {
@@ -1125,10 +1269,24 @@ class TerrainLightMaterialPlugin extends MaterialPluginBase {
 #endif`;
       return {
         ...definitions,
+        CUSTOM_FRAGMENT_MAIN_BEGIN: `#ifdef TERRAIN_LIGHT
+#ifdef TERRAIN_LAMP_ALPHA
+${wgsl ? `var terrainLampShare: f32 = 0.0;` : `float terrainLampShare = 0.0;`}
+#endif
+#ifdef TERRAIN_HDR_UNCLAMPED
+${wgsl ? `var terrainHdrLinear: vec3f = vec3f(0.0);` : `vec3 terrainHdrLinear = vec3(0.0);`}
+#endif
+#endif`,
         CUSTOM_FRAGMENT_BEFORE_LIGHTS: `#if defined(TERRAIN_LIGHT) && !defined(TERRAIN_LIGHT_LIT)
 #ifdef TERRAIN_NIGHT_LIGHTS
 ${night}
+#ifdef TERRAIN_LAMP_ALPHA
+${wgsl
+    ? `{ let tPhys = surfaceAlbedo * ${at}; let tLamp = surfaceAlbedo * (terrainNight * ${u}terrainNightLight.rgb) + ${shown}; let tTot = tPhys + tLamp; let tTotL = dot(tTot, vec3f(0.2126, 0.7152, 0.0722)); terrainLampShare = select(0.0, clamp(dot(tLamp, vec3f(0.2126, 0.7152, 0.0722)) / tTotL, 0.0, 1.0), tTotL > 1e-7); surfaceAlbedo = tTot; }`
+    : `{ vec3 tPhys = surfaceAlbedo * ${at}; vec3 tLamp = surfaceAlbedo * (terrainNight * ${u}terrainNightLight.rgb) + ${shown}; vec3 tTot = tPhys + tLamp; float tTotL = dot(tTot, vec3(0.2126, 0.7152, 0.0722)); terrainLampShare = tTotL > 1e-7 ? clamp(dot(tLamp, vec3(0.2126, 0.7152, 0.0722)) / tTotL, 0.0, 1.0) : 0.0; surfaceAlbedo = tTot; }`}
+#else
 surfaceAlbedo = surfaceAlbedo * ${lit} + ${shown};
+#endif
 #else
 ${wgsl ? `surfaceAlbedo = surfaceAlbedo * ${at};` : `surfaceAlbedo *= ${at};`}
 #endif
@@ -1136,14 +1294,49 @@ ${wgsl ? `surfaceAlbedo = surfaceAlbedo * ${at};` : `surfaceAlbedo *= ${at};`}
         CUSTOM_FRAGMENT_BEFORE_FINALCOLORCOMPOSITION: litPbrCode,
         CUSTOM_FRAGMENT_BEFORE_FOG: `#ifdef TERRAIN_LIGHT
 #ifdef TERRAIN_AERIAL_PERSPECTIVE
+#ifdef TERRAIN_LAMP_ALPHA
+${wgsl
+    ? `{ let tPreL = dot(max(finalColor.rgb, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722)); let tPost = terrainApplyAerial(finalColor.rgb, ${position}); let tPostL = dot(max(tPost, vec3f(0.0)), vec3f(0.2126, 0.7152, 0.0722)); terrainLampShare = terrainLampShare * select(1.0, clamp(tPreL / tPostL, 0.0, 1.0), tPostL > 1e-7); finalColor = vec4f(tPost, finalColor.a); }`
+    : `{ float tPreL = dot(max(finalColor.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)); vec3 tPost = terrainApplyAerial(finalColor.rgb, ${position}); float tPostL = dot(max(tPost, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)); terrainLampShare *= tPostL > 1e-7 ? clamp(tPreL / tPostL, 0.0, 1.0) : 1.0; finalColor.rgb = tPost; }`}
+#else
 ${wgsl
     ? `finalColor = vec4f(terrainApplyAerial(finalColor.rgb, ${position}), finalColor.a);`
     : `finalColor.rgb = terrainApplyAerial(finalColor.rgb, ${position});`}
+#endif
 #endif
 #ifdef TERRAIN_LDR_ENCODE
 ${wgsl
     ? `{ let ldrLin = max(finalColor.rgb, vec3f(0.0)); let ldrPow = pow(ldrLin, vec3f(0.85)); finalColor = vec4f(ldrPow / (ldrPow + vec3f(0.554784736)), finalColor.a); }`
     : `{ vec3 ldrLin = max(finalColor.rgb, vec3(0.0)); vec3 ldrPow = pow(ldrLin, vec3(0.85)); finalColor.rgb = ldrPow / (ldrPow + vec3(0.554784736)); }`}
+#endif
+#ifdef TERRAIN_HDR_UNCLAMPED
+${wgsl
+    ? `terrainHdrLinear = max(finalColor.rgb, vec3f(0.0));`
+    : `terrainHdrLinear = max(finalColor.rgb, vec3(0.0));`}
+#endif
+#ifdef TERRAIN_LAMP_ALPHA
+${wgsl
+    ? `if (finalColor.a >= 0.99 && terrainLampShare > 0.0) { finalColor = vec4f(finalColor.rgb, 1.0 - 0.4 * terrainLampShare); }`
+    : `if (finalColor.a >= 0.99 && terrainLampShare > 0.0) { finalColor.a = 1.0 - 0.4 * terrainLampShare; }`}
+#endif
+#endif`,
+        CUSTOM_FRAGMENT_BEFORE_FRAGCOLOR: `#ifdef TERRAIN_LIGHT
+#if defined(TERRAIN_HDR_UNCLAMPED) && !defined(IMAGEPROCESSINGPOSTPROCESS)
+${wgsl
+    ? `{ let tHdrEnc = select(vec3f(0.0), pow(max(terrainHdrLinear, vec3f(1e-30)), vec3f(${inverse})), terrainHdrLinear > vec3f(0.0));
+#ifdef PREMULTIPLYALPHA
+finalColor = vec4f(tHdrEnc * finalColor.a, finalColor.a);
+#else
+finalColor = vec4f(tHdrEnc, finalColor.a);
+#endif
+}`
+    : `{ vec3 tHdrEnc = mix(vec3(0.0), pow(max(terrainHdrLinear, vec3(1e-30)), vec3(${inverse})), step(vec3(1e-30), terrainHdrLinear));
+#ifdef PREMULTIPLYALPHA
+finalColor.rgb = tHdrEnc * finalColor.a;
+#else
+finalColor.rgb = tHdrEnc;
+#endif
+}`}
 #endif
 #endif`,
       };
@@ -1151,12 +1344,23 @@ ${wgsl
     // The standard material holds colour display-encoded, and decodes it before exposure: a sum is made of decoded colour.
     return {
       ...definitions,
+      CUSTOM_FRAGMENT_MAIN_BEGIN: `#ifdef TERRAIN_LIGHT
+#ifdef TERRAIN_LAMP_ALPHA
+${wgsl ? `var terrainLampShare: f32 = 0.0;` : `float terrainLampShare = 0.0;`}
+#endif
+#endif`,
       CUSTOM_FRAGMENT_UPDATE_DIFFUSE: `#ifdef TERRAIN_LIGHT
 #ifdef TERRAIN_NIGHT_LIGHTS
 ${night}
+#ifdef TERRAIN_LAMP_ALPHA
+${wgsl
+    ? `{ let tAlbedo = pow(max(baseColor.rgb, vec3f(0.0)), vec3f(${gamma})); let tPhys = tAlbedo * ${at}; let tLamp = tAlbedo * (terrainNight * ${u}terrainNightLight.rgb) + ${shown}; let tTot = tPhys + tLamp; let tTotL = dot(tTot, vec3f(0.2126, 0.7152, 0.0722)); terrainLampShare = select(0.0, clamp(dot(tLamp, vec3f(0.2126, 0.7152, 0.0722)) / tTotL, 0.0, 1.0), tTotL > 1e-7); baseColor = vec4f(pow(max(tTot, vec3f(0.0)), vec3f(${inverse})), baseColor.a); }`
+    : `{ vec3 tAlbedo = pow(max(baseColor.rgb, vec3(0.0)), vec3(${gamma})); vec3 tPhys = tAlbedo * ${at}; vec3 tLamp = tAlbedo * (terrainNight * ${u}terrainNightLight.rgb) + ${shown}; vec3 tTot = tPhys + tLamp; float tTotL = dot(tTot, vec3(0.2126, 0.7152, 0.0722)); terrainLampShare = tTotL > 1e-7 ? clamp(dot(tLamp, vec3(0.2126, 0.7152, 0.0722)) / tTotL, 0.0, 1.0) : 0.0; baseColor.rgb = pow(max(tTot, vec3(0.0)), vec3(${inverse})); }`}
+#else
 ${wgsl
     ? `baseColor = vec4f(pow(pow(baseColor.rgb, vec3f(${gamma})) * ${lit} + ${shown}, vec3f(${inverse})), baseColor.a);`
     : `baseColor.rgb = pow(pow(baseColor.rgb, vec3(${gamma})) * ${lit} + ${shown}, vec3(${inverse}));`}
+#endif
 #else
 ${wgsl
     ? `baseColor = vec4f(baseColor.rgb * pow(${at}, vec3f(${inverse})), baseColor.a);`
@@ -1165,14 +1369,25 @@ ${wgsl
 #endif`,
       CUSTOM_FRAGMENT_BEFORE_FOG: `#ifdef TERRAIN_LIGHT
 #ifdef TERRAIN_AERIAL_PERSPECTIVE
+#ifdef TERRAIN_LAMP_ALPHA
+${wgsl
+    ? `{ let tPre = pow(max(color.rgb, vec3f(0.0)), vec3f(${gamma})); let tPreL = dot(tPre, vec3f(0.2126, 0.7152, 0.0722)); let tPost = max(terrainApplyAerial(tPre, ${position}), vec3f(0.0)); let tPostL = dot(tPost, vec3f(0.2126, 0.7152, 0.0722)); terrainLampShare = terrainLampShare * select(1.0, clamp(tPreL / tPostL, 0.0, 1.0), tPostL > 1e-7); color = vec4f(pow(tPost, vec3f(${inverse})), color.a); }`
+    : `{ vec3 tPre = pow(max(color.rgb, vec3(0.0)), vec3(${gamma})); float tPreL = dot(tPre, vec3(0.2126, 0.7152, 0.0722)); vec3 tPost = max(terrainApplyAerial(tPre, ${position}), vec3(0.0)); float tPostL = dot(tPost, vec3(0.2126, 0.7152, 0.0722)); terrainLampShare *= tPostL > 1e-7 ? clamp(tPreL / tPostL, 0.0, 1.0) : 1.0; color.rgb = pow(tPost, vec3(${inverse})); }`}
+#else
 ${wgsl
     ? `color = vec4f(pow(max(terrainApplyAerial(pow(max(color.rgb, vec3f(0.0)), vec3f(${gamma})), ${position}), vec3f(0.0)), vec3f(${inverse})), color.a);`
     : `color.rgb = pow(max(terrainApplyAerial(pow(max(color.rgb, vec3(0.0)), vec3(${gamma})), ${position}), vec3(0.0)), vec3(${inverse}));`}
+#endif
 #endif
 #ifdef TERRAIN_LDR_ENCODE
 ${wgsl
     ? `{ let ldrLin = pow(max(color.rgb, vec3f(0.0)), vec3f(${gamma})); let ldrPow = pow(ldrLin, vec3f(0.85)); color = vec4f(pow(ldrPow / (ldrPow + vec3f(0.554784736)), vec3f(${inverse})), color.a); }`
     : `{ vec3 ldrLin = pow(max(color.rgb, vec3(0.0)), vec3(${gamma})); vec3 ldrPow = pow(ldrLin, vec3(0.85)); color.rgb = pow(ldrPow / (ldrPow + vec3(0.554784736)), vec3(${inverse})); }`}
+#endif
+#ifdef TERRAIN_LAMP_ALPHA
+${wgsl
+    ? `if (color.a >= 0.99 && terrainLampShare > 0.0) { color = vec4f(color.rgb, 1.0 - 0.4 * terrainLampShare); }`
+    : `if (color.a >= 0.99 && terrainLampShare > 0.0) { color.a = 1.0 - 0.4 * terrainLampShare; }`}
 #endif
 #endif`,
     };

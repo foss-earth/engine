@@ -1,4 +1,5 @@
 import { Matrix, Vector3, type Scene, type TransformNode } from "@babylonjs/core";
+import { committedCanvasSize } from "../../browser/worldViewport.js";
 import { multiplyMatrices, type ImageryView } from "../../terrain/imagery/imageryGeometry.js";
 
 const worldToEcef = new Matrix();
@@ -29,8 +30,11 @@ export function readImageryView(scene: Scene, worldRoot: TransformNode | null): 
     Vector3.TransformCoordinatesToRef(eye, worldToEcef, eye);
   }
   const canvas = engine.getRenderingCanvas();
-  const logicalWidth = canvas?.clientWidth ? canvas.clientWidth * camera.viewport.width : renderWidth;
-  const logicalHeight = canvas?.clientHeight ? canvas.clientHeight * camera.viewport.height : renderHeight;
+  const knownCanvas = canvas ? committedCanvasSize(canvas) : null;
+  const cssWidth = knownCanvas ? knownCanvas.width : canvas?.clientWidth ?? 0;
+  const cssHeight = knownCanvas ? knownCanvas.height : canvas?.clientHeight ?? 0;
+  const logicalWidth = cssWidth > 0 ? cssWidth * camera.viewport.width : renderWidth;
+  const logicalHeight = cssHeight > 0 ? cssHeight * camera.viewport.height : renderHeight;
   const halfZ = engine.isNDCHalfZRange;
   const reverse = engine.useReverseDepthBuffer;
   // Inside the near plane: z >= -w (WebGL), z >= 0 (WebGPU), z <= w (reversed depth).

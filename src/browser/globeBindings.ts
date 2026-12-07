@@ -21,6 +21,7 @@ import { createTerrainDecodeWorkers } from "./terrainDecodeWorkers.js";
 import type { TerrainDecodeWorkerPort } from "./terrainDecodeWorkerProtocol.js";
 import type { TerrainMeshWorkerPort } from "./terrainMeshWorkerProtocol.js";
 import type { HeightBatchWorkerPort } from "./terrainHeightBatchProtocol.js";
+import { createCoastlineSdfWorkerRunner, type CoastlineSdfWorkerPort } from "./coastlineSdfWorker.js";
 import { createVectorDecodeWorkers } from "./vectorDecodeWorkers.js";
 import type { VectorDecodeWorkerPort } from "./vectorDecodeWorkerProtocol.js";
 import { createBoundedAtlasImageryLoader, type BoundedAtlasImageryLoaderOptions } from "./boundedAtlasImageryLoader.js";
@@ -70,6 +71,8 @@ export interface BrowserGlobeBindingOptions {
   createVectorDecodeWorker?(): VectorDecodeWorkerPort | null;
   /** The most vector MVT decode workers at once. 0 or absent: vector tiles decode on the page. */
   vectorDecodeWorkers?(): number;
+  /** A worker running installCoastlineSdfWorkerKernel. Absent or null: coastline distance fields are computed on the page. */
+  createCoastlineWorker?(): CoastlineSdfWorkerPort | null;
   createCanvas(width: number, height: number): HTMLCanvasElement | OffscreenCanvas;
   decode(bytes: Uint8Array, mimeType: "image/jpeg" | "image/png"): Promise<ImageBitmap>;
   onError(error: unknown): void;
@@ -169,6 +172,7 @@ export function createBrowserGlobeBindings(options: BrowserGlobeBindingOptions) 
     const mapPorts: GlobeMapPorts = {
       setCacheLimits: limits => cache.setLimits(limits),
       fetchSentinel: (url, init) => realm.window.fetch(url, init as RequestInit | undefined),
+      createCoastlineSdfRunner: options.createCoastlineWorker ? () => createCoastlineSdfWorkerRunner(() => options.createCoastlineWorker?.() ?? null) : undefined,
       raster: {
         attachTerrainLighting: material => lighting.createMaterialPlugin(material),
         asyncMapTextures: {

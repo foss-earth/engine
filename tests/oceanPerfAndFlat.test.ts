@@ -4,9 +4,8 @@ import { MAP_SOURCE_PARAMETERS } from "../src/settings/catalogue/map.js";
 import {
   attachOceanSurfacePlugin,
   setOceanCoastlineState,
-  type OceanCoastlineShaderState,
 } from "../src/babylon/imagery/oceanSurfacePlugin.js";
-import { createCoastlineRuntime } from "../src/babylon/imagery/coastlineTexture.js";
+import { createCoastlineRuntime, type OceanCoastlineShaderState } from "../src/babylon/imagery/coastlineTexture.js";
 import {
   computeCoastlineSdf,
   computeCoastlineSdfCropped,
@@ -64,7 +63,7 @@ describe("Flat ocean mode (map.ocean = \"flat\") and performance optimizations",
     expect(spec).toBeDefined();
     expect(spec?.kind).toBe("choice");
     if (spec?.kind === "choice") {
-      expect(spec.choices.map(c => c.id)).toEqual(["surface", "flat", "off"]);
+      expect(spec.choices?.map(c => c.id)).toEqual(["surface", "flat", "off"]);
       expect(spec.default).toBe("surface");
     }
   });

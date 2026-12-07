@@ -46,6 +46,7 @@ export * from "./browser/terrainMeshWorkerProtocol.js";
 export * from "./browser/terrainMeshWorkerKernel.js";
 export * from "./browser/terrainMeshWorkers.js";
 export * from "./browser/terrainHeightBatchProtocol.js";
+export * from "./browser/coastlineSdfWorker.js";
 export * from "./browser/terrainHeightBatchKernel.js";
 export * from "./browser/terrainHeightBatches.js";
 export * from "./browser/vectorDecodeWorkerProtocol.js";
