@@ -23,7 +23,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 0 9px 0 6px;
+  padding: 0 calc(9px * var(--ui-padding-scale, 1)) 0 calc(6px * var(--ui-padding-scale, 1));
   border: 0;
   border-radius: 7px 0 0 7px;
   background: none;
@@ -48,7 +48,7 @@
 .map-source-hud__credit {
   display: inline-flex;
   align-items: center;
-  padding: 0 6px;
+  padding: 0 calc(6px * var(--ui-padding-scale, 1));
   border-radius: 0 7px 7px 0;
   color: rgba(147, 197, 253, 0.92);
   text-decoration: none;
@@ -106,7 +106,7 @@
 .foss-earth-map-source__warning {
   flex-basis: 100%;
   box-sizing: border-box;
-  padding: 5px 8px;
+  padding: calc(5px * var(--ui-padding-scale, 1)) calc(8px * var(--ui-padding-scale, 1));
   border: 1px solid rgba(251, 191, 36, 0.45);
   border-radius: 8px;
   background: rgba(69, 39, 9, 0.45);
@@ -461,7 +461,7 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
   display: grid;
   flex-basis: 100%;
   gap: 2px;
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
 }
 
 .map-detail-panel__range[hidden],
@@ -484,7 +484,7 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
   display: inline-block;
   box-sizing: border-box;
   max-width: 100%;
-  padding: 2px 6px;
+  padding: calc(2px * var(--ui-padding-scale, 1)) calc(6px * var(--ui-padding-scale, 1));
   border: 1px solid rgba(148, 163, 184, 0.28);
   border-radius: 8px;
   background: rgba(148, 163, 184, 0.06);
@@ -495,7 +495,7 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
   display: inline-block;
   box-sizing: border-box;
   min-width: calc(var(--widget-chars, 4) * 1ch + 8px);
-  padding: 0 4px;
+  padding: 0 calc(4px * var(--ui-padding-scale, 1));
   border: 1px solid rgba(148, 163, 184, 0.32);
   border-radius: 5px;
   background: rgba(15, 23, 42, 0.28);
@@ -540,7 +540,7 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
 }
 
 .map-detail-panel__scale {
-  font-size: 11px;
+  font-size: calc(11px * var(--ui-font-scale, 1));
   opacity: 0.6;
 }
 
@@ -558,7 +558,7 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
   display: flex;
   flex-wrap: wrap;
   gap: 2px 12px;
-  font-size: 11px;
+  font-size: calc(11px * var(--ui-font-scale, 1));
 }
 
 .map-detail-panel__markers[hidden] {
@@ -588,7 +588,7 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 16px;
+  padding: calc(16px * var(--ui-padding-scale, 1));
 }
 
 .modal-overlay[hidden] {
@@ -600,11 +600,11 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
   color: rgba(239, 246, 255, 0.95);
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 14px;
-  padding: 24px 28px;
+  padding: calc(24px * var(--ui-padding-scale, 1)) calc(28px * var(--ui-padding-scale, 1));
   max-width: 480px;
   width: 100%;
   box-shadow: 0 16px 48px rgba(0, 0, 0, 0.5);
-  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-family: var(--ui-font, system-ui, sans-serif);
   display: grid;
   gap: 14px;
 }
@@ -618,7 +618,7 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
 
 .modal-title {
   margin: 0;
-  font-size: 18px;
+  font-size: calc(18px * var(--ui-font-scale, 1));
   font-weight: 700;
   color: inherit;
 }
@@ -628,11 +628,11 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
   appearance: none;
   border: 1px solid rgba(255, 255, 255, 0.25);
   border-radius: 999px;
-  padding: 7px 18px;
+  padding: calc(7px * var(--ui-padding-scale, 1)) calc(18px * var(--ui-padding-scale, 1));
   background: rgba(59, 130, 246, 0.15);
   color: inherit;
   font-family: inherit;
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-font-scale, 1));
   font-weight: 600;
   cursor: pointer;
 }
@@ -659,20 +659,20 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
 
 .retired-source-modal__summary {
   margin: 0;
-  font-size: 14px;
+  font-size: calc(14px * var(--ui-font-scale, 1));
   line-height: 1.5;
 }
 
 .retired-source-modal__details {
   margin: 0;
-  padding: 10px 12px;
+  padding: calc(10px * var(--ui-padding-scale, 1)) calc(12px * var(--ui-padding-scale, 1));
   border-radius: 8px;
   background: rgba(15, 23, 42, 0.45);
   border: 1px solid rgba(255, 255, 255, 0.1);
   display: grid;
   grid-template-columns: auto 1fr;
   gap: 6px 12px;
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
   line-height: 1.45;
 }
 
@@ -729,7 +729,7 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
 .foss-earth-layers-panel {
   display: grid;
   gap: 10px;
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-font-scale, 1));
   line-height: 1.35;
 }
 
@@ -741,7 +741,7 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
 }
 
 .foss-earth-layers-presets__label {
-  font-size: 11px;
+  font-size: calc(11px * var(--ui-font-scale, 1));
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
@@ -753,11 +753,11 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
   appearance: none;
   border: 1px solid rgba(148, 163, 184, 0.3);
   border-radius: 999px;
-  padding: 4px 10px;
+  padding: calc(4px * var(--ui-padding-scale, 1)) calc(10px * var(--ui-padding-scale, 1));
   background: rgba(148, 163, 184, 0.08);
   color: inherit;
   font: inherit;
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
   font-weight: 500;
   cursor: pointer;
   transition: background-color 120ms ease, border-color 120ms ease;
@@ -806,7 +806,7 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 8px;
+  padding: calc(6px * var(--ui-padding-scale, 1)) calc(8px * var(--ui-padding-scale, 1));
 }
 
 .foss-earth-layer-provider__header {
@@ -822,7 +822,7 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
 .foss-earth-layer-provider__body {
   display: grid;
   gap: 2px;
-  padding: 4px 6px 6px 10px;
+  padding: calc(4px * var(--ui-padding-scale, 1)) calc(6px * var(--ui-padding-scale, 1)) calc(6px * var(--ui-padding-scale, 1)) calc(10px * var(--ui-padding-scale, 1));
 }
 
 .foss-earth-layer-provider__body[hidden],
@@ -834,13 +834,13 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
 }
 
 .foss-earth-layer-group__header {
-  padding: 4px 4px;
+  padding: calc(4px * var(--ui-padding-scale, 1)) calc(4px * var(--ui-padding-scale, 1));
 }
 
 .foss-earth-layer-group__body {
   display: grid;
   gap: 1px;
-  padding-left: 18px;
+  padding-left: calc(18px * var(--ui-padding-scale, 1));
   border-left: 1px solid rgba(148, 163, 184, 0.18);
   margin-left: 9px;
 }
@@ -861,7 +861,7 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 11px;
+  font-size: calc(11px * var(--ui-font-scale, 1));
   opacity: 0.72;
   cursor: pointer;
   flex: none;
@@ -908,9 +908,9 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
 }
 
 .foss-earth-layer-count {
-  font-size: 11px;
+  font-size: calc(11px * var(--ui-font-scale, 1));
   font-variant-numeric: tabular-nums;
-  padding: 1px 6px;
+  padding: calc(1px * var(--ui-padding-scale, 1)) calc(6px * var(--ui-padding-scale, 1));
   border-radius: 999px;
   background: rgba(148, 163, 184, 0.14);
   opacity: 0.72;
@@ -929,7 +929,7 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
 }
 
 .foss-earth-layer-credit {
-  font-size: 11px;
+  font-size: calc(11px * var(--ui-font-scale, 1));
   color: rgba(147, 197, 253, 0.9);
   text-decoration: none;
   flex: none;
@@ -948,7 +948,7 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 3px 4px;
+  padding: calc(3px * var(--ui-padding-scale, 1)) calc(4px * var(--ui-padding-scale, 1));
   border-radius: 6px;
 }
 
@@ -957,8 +957,8 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
 }
 
 .foss-earth-layer-row.is-indented {
-  padding-left: 22px;
-  font-size: 12px;
+  padding-left: calc(22px * var(--ui-padding-scale, 1));
+  font-size: calc(12px * var(--ui-font-scale, 1));
   opacity: 0.92;
 }
 
@@ -978,10 +978,10 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
 }
 
 .foss-earth-layer-badge {
-  font-size: 10px;
+  font-size: calc(10px * var(--ui-font-scale, 1));
   font-weight: 600;
   letter-spacing: 0.03em;
-  padding: 1px 5px;
+  padding: calc(1px * var(--ui-padding-scale, 1)) calc(5px * var(--ui-padding-scale, 1));
   border-radius: 4px;
   background: rgba(148, 163, 184, 0.18);
   opacity: 0.8;
@@ -1002,13 +1002,13 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
   background: transparent;
   color: inherit;
   font: inherit;
-  font-size: 11px;
-  padding: 2px 7px;
+  font-size: calc(11px * var(--ui-font-scale, 1));
+  padding: calc(2px * var(--ui-padding-scale, 1)) calc(7px * var(--ui-padding-scale, 1));
   cursor: pointer;
 }
 
 .foss-earth-layers-segmented.is-compact .foss-earth-layers-segmented__btn {
-  padding: 1px 6px;
+  padding: calc(1px * var(--ui-padding-scale, 1)) calc(6px * var(--ui-padding-scale, 1));
 }
 
 .foss-earth-layers-segmented__btn + .foss-earth-layers-segmented__btn {
@@ -1026,7 +1026,7 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
 
 .foss-earth-layer-options {
   margin-top: 4px;
-  padding-top: 4px;
+  padding-top: calc(4px * var(--ui-padding-scale, 1));
   border-top: 1px solid rgba(148, 163, 184, 0.14);
 }
 
@@ -1036,10 +1036,10 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
   background: transparent;
   color: inherit;
   font: inherit;
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
   font-weight: 500;
   opacity: 0.78;
-  padding: 3px 4px;
+  padding: calc(3px * var(--ui-padding-scale, 1)) calc(4px * var(--ui-padding-scale, 1));
   cursor: pointer;
   border-radius: 4px;
 }
@@ -1052,7 +1052,7 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
 .foss-earth-layer-options__body {
   display: grid;
   gap: 6px;
-  padding: 6px 4px 2px 14px;
+  padding: calc(6px * var(--ui-padding-scale, 1)) calc(4px * var(--ui-padding-scale, 1)) calc(2px * var(--ui-padding-scale, 1)) calc(14px * var(--ui-padding-scale, 1));
 }
 
 .foss-earth-layer-option-row {
@@ -1060,7 +1060,7 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
 }
 
 .foss-earth-layer-option-row__label {
@@ -1080,7 +1080,7 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
 }
 
 .foss-earth-layer-slider__value {
-  font-size: 11px;
+  font-size: calc(11px * var(--ui-font-scale, 1));
   font-variant-numeric: tabular-nums;
   min-width: 34px;
   text-align: right;
@@ -1094,7 +1094,7 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
   border: 1px solid rgba(148, 163, 184, 0.24);
   border-radius: 10px;
   background: rgba(15, 23, 42, 0.16);
-  padding: 4px 6px;
+  padding: calc(4px * var(--ui-padding-scale, 1)) calc(6px * var(--ui-padding-scale, 1));
   box-sizing: border-box;
 }
 
@@ -1106,10 +1106,10 @@ html[data-world-edges="flush"] .map-source-hud :is(.map-source-hud__provider, .m
 .foss-earth-regional-basemaps__summary {
   cursor: pointer;
   user-select: none;
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
   font-weight: 600;
   opacity: 0.86;
-  padding: 2px 4px;
+  padding: calc(2px * var(--ui-padding-scale, 1)) calc(4px * var(--ui-padding-scale, 1));
   list-style: none;
   display: flex;
   align-items: center;

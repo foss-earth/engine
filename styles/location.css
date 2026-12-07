@@ -6,8 +6,8 @@
   display: grid;
   gap: 6px;
   min-width: 0;
-  padding: 6px;
-  font: 12px/1.4 system-ui, sans-serif;
+  padding: calc(6px * var(--ui-padding-scale, 1));
+  font: calc(12px * var(--ui-font-scale, 1))/1.4 var(--ui-font, system-ui, sans-serif);
 }
 
 .foss-earth-location-panel form {
@@ -39,7 +39,7 @@
 }
 
 .foss-earth-location-panel :is(input, select) {
-  padding: 4px 6px;
+  padding: calc(4px * var(--ui-padding-scale, 1)) calc(6px * var(--ui-padding-scale, 1));
 }
 
 .foss-earth-location-panel input::placeholder {
@@ -48,7 +48,7 @@
 }
 
 .foss-earth-location-panel button {
-  padding: 4px 8px;
+  padding: calc(4px * var(--ui-padding-scale, 1)) calc(8px * var(--ui-padding-scale, 1));
   cursor: pointer;
 }
 
@@ -82,7 +82,7 @@
   display: grid;
   flex: 0 0 32px;
   place-items: center;
-  padding: 4px;
+  padding: calc(4px * var(--ui-padding-scale, 1));
 }
 
 .foss-earth-location-search-row svg {
@@ -180,7 +180,7 @@
 
 .foss-earth-location-result-subtitle {
   display: block;
-  font-size: 11px;
+  font-size: calc(11px * var(--ui-font-scale, 1));
   font-weight: 400;
   opacity: 0.7;
 }
@@ -188,7 +188,7 @@
 .foss-earth-location-result-kind {
   display: inline-block;
   margin-left: 6px;
-  font-size: 10px;
+  font-size: calc(10px * var(--ui-font-scale, 1));
   font-weight: 400;
   opacity: 0.7;
 }
@@ -203,7 +203,7 @@
 }
 
 .foss-earth-location-result-children p {
-  padding: 4px 8px;
+  padding: calc(4px * var(--ui-padding-scale, 1)) calc(8px * var(--ui-padding-scale, 1));
 }
 
 .foss-earth-location-result-children p button {
@@ -213,7 +213,7 @@
 }
 
 .foss-earth-location-attribution {
-  font-size: 10px;
+  font-size: calc(10px * var(--ui-font-scale, 1));
   opacity: 0.7;
 }
 

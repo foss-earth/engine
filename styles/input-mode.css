@@ -30,7 +30,7 @@
   border-radius: 8px;
   justify-content: flex-start;
   gap: 6px;
-  padding: 0 8px;
+  padding: 0 calc(8px * var(--ui-padding-scale, 1));
   border-color: rgba(2, 132, 199, 0.55);
   background: rgba(8, 47, 73, 0.92);
 }
@@ -61,8 +61,8 @@
   min-width: 46px;
   height: 24px;
   border-radius: 999px;
-  padding: 0 11px;
-  font-size: 10px;
+  padding: 0 calc(11px * var(--ui-padding-scale, 1));
+  font-size: calc(10px * var(--ui-font-scale, 1));
   letter-spacing: 0.08em;
   font-weight: 800;
   line-height: 1;
@@ -87,14 +87,14 @@
   border: 1px solid rgba(255, 255, 255, 0.55);
   background: rgba(2, 6, 23, 0.95);
   color: rgba(255, 255, 255, 0.9);
-  font-size: 11px;
+  font-size: calc(11px * var(--ui-font-scale, 1));
   line-height: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-family: system-ui, -apple-system, sans-serif;
+  font-family: var(--ui-font, system-ui, sans-serif);
   font-weight: 700;
-  padding-top: 1px;
+  padding-top: calc(1px * var(--ui-padding-scale, 1));
 }
 
 .input-mode-inline {
@@ -109,7 +109,7 @@
   flex: 0 0 auto;
   align-self: center;
   color: var(--globe-accent, #60a5fa);
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
   font-weight: 700;
 }
 
@@ -119,7 +119,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-font-scale, 1));
 }
 
 /* The mode's mark inside its segment, before the word. */
@@ -151,7 +151,7 @@
   aspect-ratio: 1 / 1;
   min-height: 72px;
   box-sizing: border-box;
-  padding: 4px;
+  padding: calc(4px * var(--ui-padding-scale, 1));
   border-radius: 6px;
   border: 1px solid rgba(255, 255, 255, 0.08);
   background: rgba(255, 255, 255, 0.03);
@@ -253,11 +253,11 @@
 }
 
 .gesture-label {
-  font-family: system-ui, -apple-system, sans-serif;
-  font-size: 10px;
+  font-family: var(--ui-font, system-ui, sans-serif);
+  font-size: calc(10px * var(--ui-font-scale, 1));
   font-weight: 600;
   color: rgba(239, 246, 255, 0.58);
-  padding-left: 6px;
+  padding-left: calc(6px * var(--ui-padding-scale, 1));
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -273,13 +273,13 @@
 
 .gesture-value-input {
   width: 42px;
-  padding: 2px 5px;
+  padding: calc(2px * var(--ui-padding-scale, 1)) calc(5px * var(--ui-padding-scale, 1));
   background: rgba(0, 0, 0, 0.35);
   border: 1px solid rgba(255, 255, 255, 0.13);
   border-radius: 4px;
   color: #93c5fd;
-  font-family: system-ui, -apple-system, sans-serif;
-  font-size: 11px;
+  font-family: var(--ui-font, system-ui, sans-serif);
+  font-size: calc(11px * var(--ui-font-scale, 1));
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   text-align: right;
@@ -299,10 +299,10 @@
 
 .gesture-arrow {
   flex-shrink: 0;
-  font-size: 11px;
+  font-size: calc(11px * var(--ui-font-scale, 1));
   color: rgba(255, 255, 255, 0.18);
-  font-family: system-ui, -apple-system, sans-serif;
-  padding: 0 1px;
+  font-family: var(--ui-font, system-ui, sans-serif);
+  padding: 0 calc(1px * var(--ui-padding-scale, 1));
 }
 
 .gesture-action {
@@ -322,8 +322,8 @@
 }
 
 .gesture-action-label {
-  font-family: system-ui, -apple-system, sans-serif;
-  font-size: 10px;
+  font-family: var(--ui-font, system-ui, sans-serif);
+  font-size: calc(10px * var(--ui-font-scale, 1));
   font-weight: 700;
   color: rgba(239, 246, 255, 0.62);
   text-align: center;
