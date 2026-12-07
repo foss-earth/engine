@@ -94,6 +94,8 @@ export interface TerrainLighting {
   surfaceLit?: TerrainSurfaceLighting | null;
   /** Finite-segment aerial perspective for terrain; absent or null disables distance haze. */
   aerial?: TerrainAerialPerspective | null;
+  /** When true, applies invertible Naka-Rushton LDR encoding for the 8-bit `ldr-gpu` exposure pipeline. */
+  ldrEncode?: boolean;
 }
 export interface TerrainNightLighting {
   /** Unit vectors in the scene along the Earth's x, y and z axes, which place a pixel on the map. */
@@ -157,6 +159,8 @@ class TerrainLightDefines extends MaterialDefines {
   TERRAIN_LIGHT_LIT = false;
   /** Finite-segment atmospheric haze (transmittance + in-scatter) in linear light. */
   TERRAIN_AERIAL_PERSPECTIVE = false;
+  /** Invertible Naka-Rushton LDR encoding for the 8-bit `ldr-gpu` exposure pipeline. */
+  TERRAIN_LDR_ENCODE = false;
 }
 
 
@@ -248,12 +252,14 @@ function setTerrainLighting(scene: Scene, lighting: TerrainLighting | null): boo
   const hadNight = hasNightLights(light);
   const hadSurfaceLit = Boolean(previous?.surfaceLit);
   const hadAerial = Boolean(previous?.aerial);
+  const hadLdrEncode = Boolean(previous?.ldrEncode);
   light.lighting = lighting;
   if ((previous === null) !== (lighting === null)
     || (previous && lighting && previous.perPoint !== lighting.perPoint)
     || hadNight !== hasNightLights(light)
     || hadSurfaceLit !== Boolean(lighting?.surfaceLit)
-    || hadAerial !== Boolean(lighting?.aerial)) {
+    || hadAerial !== Boolean(lighting?.aerial)
+    || hadLdrEncode !== Boolean(lighting?.ldrEncode)) {
     for (const plugin of light.plugins) plugin.markAllDefinesAsDirty();
   }
   return true;
@@ -947,11 +953,12 @@ class TerrainLightMaterialPlugin extends MaterialPluginBase {
   override prepareDefines(defines: TerrainLightDefines): void {
     const lighting = this.light.lighting;
     const litPbr = this.linearColour && !isUnlitMaterial(this._material);
-    defines.TERRAIN_LIGHT = lighting !== null && (!litPbr || Boolean(lighting.surfaceLit) || Boolean(lighting.aerial));
+    defines.TERRAIN_LIGHT = lighting !== null && (!litPbr || Boolean(lighting.surfaceLit) || Boolean(lighting.aerial) || Boolean(lighting.ldrEncode));
     defines.TERRAIN_LIGHT_PER_POINT = !litPbr && (lighting?.perPoint ?? false);
     defines.TERRAIN_NIGHT_LIGHTS = !litPbr && !(defines as { TERRAIN_OCEAN?: boolean }).TERRAIN_OCEAN && hasNightLights(this.light);
     defines.TERRAIN_LIGHT_LIT = litPbr && Boolean(lighting?.surfaceLit);
     defines.TERRAIN_AERIAL_PERSPECTIVE = defines.TERRAIN_LIGHT && Boolean(lighting?.aerial);
+    defines.TERRAIN_LDR_ENCODE = defines.TERRAIN_LIGHT && Boolean(lighting?.ldrEncode);
   }
 
   override getSamplers(samplers: string[]): void {
@@ -1133,6 +1140,11 @@ ${wgsl
     ? `finalColor = vec4f(terrainApplyAerial(finalColor.rgb, ${position}), finalColor.a);`
     : `finalColor.rgb = terrainApplyAerial(finalColor.rgb, ${position});`}
 #endif
+#ifdef TERRAIN_LDR_ENCODE
+${wgsl
+    ? `{ let ldrLin = max(finalColor.rgb, vec3f(0.0)); let ldrPow = pow(ldrLin, vec3f(0.85)); finalColor = vec4f(ldrPow / (ldrPow + vec3f(0.554784736)), finalColor.a); }`
+    : `{ vec3 ldrLin = max(finalColor.rgb, vec3(0.0)); vec3 ldrPow = pow(ldrLin, vec3(0.85)); finalColor.rgb = ldrPow / (ldrPow + vec3(0.554784736)); }`}
+#endif
 #endif`,
       };
     }
@@ -1156,6 +1168,11 @@ ${wgsl
 ${wgsl
     ? `color = vec4f(pow(max(terrainApplyAerial(pow(max(color.rgb, vec3f(0.0)), vec3f(${gamma})), ${position}), vec3f(0.0)), vec3f(${inverse})), color.a);`
     : `color.rgb = pow(max(terrainApplyAerial(pow(max(color.rgb, vec3(0.0)), vec3(${gamma})), ${position}), vec3(0.0)), vec3(${inverse}));`}
+#endif
+#ifdef TERRAIN_LDR_ENCODE
+${wgsl
+    ? `{ let ldrLin = pow(max(color.rgb, vec3f(0.0)), vec3f(${gamma})); let ldrPow = pow(ldrLin, vec3f(0.85)); color = vec4f(pow(ldrPow / (ldrPow + vec3f(0.554784736)), vec3f(${inverse})), color.a); }`
+    : `{ vec3 ldrLin = pow(max(color.rgb, vec3(0.0)), vec3(${gamma})); vec3 ldrPow = pow(ldrLin, vec3(0.85)); color.rgb = pow(ldrPow / (ldrPow + vec3(0.554784736)), vec3(${inverse})); }`}
 #endif
 #endif`,
     };

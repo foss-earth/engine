@@ -15,7 +15,11 @@ import type { GlobeViewState } from "../view.js";
  * its own view, the globe camera draws only meshes in this layer, so the
  * globe is hidden without being disposed.
  */
+/** World geometry rendered by the main camera (excludes presentation and HUD overlay layers). */
+export const WORLD_LAYER_MASK = 0x0FFFFFFF;
 export const NAVIGATION_PRESENTATION_LAYER = 0x10000000;
+/** Always-on-top 3D HUD/compass widgets rendered by the synchronized overlay camera after tone mapping. */
+export const OVERLAY_LAYER_MASK = 0x20000000;
 
 export type EcefVector = { readonly x: number; readonly y: number; readonly z: number };
 

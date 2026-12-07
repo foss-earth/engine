@@ -1,4 +1,4 @@
-import { Color3, Color4, HemisphericLight, CreateSphere, Matrix, StandardMaterial, UniversalCamera, Vector3, type AbstractMesh, type Camera, type Engine, type GeospatialCamera, type Scene, type TransformNode, type WebGPUEngine } from "@babylonjs/core";
+import { Camera, Color3, Color4, HemisphericLight, CreateSphere, Matrix, StandardMaterial, UniversalCamera, Vector3, type AbstractMesh, type Engine, type GeospatialCamera, type Scene, type TransformNode, type WebGPUEngine } from "@babylonjs/core";
 import { clampPaniniShape, isPaniniIdentity, type PaniniProjection, type PaniniShape, type RendererMode } from "@foss-earth/renderer";
 import { createPaniniGeometry, createPaniniPass, paniniProjectionForCamera, type RendererSelection, type FrameProfileSession } from "@foss-earth/renderer/babylon";
 import type { SkyRuntime } from "@foss-earth/sky/babylon";
@@ -60,7 +60,7 @@ import {
 import { INPUT_RATE_IDS } from "../settings/catalogue/controls.js";
 import { createCameraSettings } from "../settings/cameraSettings.js";
 import type { GlobeViewState } from "../view.js";
-import { createNavigationOwner, NAVIGATION_PRESENTATION_LAYER, type EcefVector, type NavigationAcquisition, type NavigationGlide, type NavigationLease, type NavigationPresentation, type NavigationRequest, type NavigationSnapshot, type NavigationState } from "../navigation/navigationLease.js";
+import { createNavigationOwner, NAVIGATION_PRESENTATION_LAYER, OVERLAY_LAYER_MASK, WORLD_LAYER_MASK, type EcefVector, type NavigationAcquisition, type NavigationGlide, type NavigationLease, type NavigationPresentation, type NavigationRequest, type NavigationSnapshot, type NavigationState } from "../navigation/navigationLease.js";
 import type { ActionIntentFrame } from "@felipegalind0/gamepad-tools/core";
 import { createGeospatialGlobeCamera } from "./globeCamera.js";
 import { createGlobeInertia } from "./globeInertia.js";
@@ -79,7 +79,7 @@ import type { GlobeRuntimeOptions, GlobeMapDebugSnapshot } from "./globeRuntimeP
 import { gateWorldInput, worldViewportHeight, worldViewportRect } from "../browser/worldViewport.js";
 import { attachWorldViewport } from "./worldViewport.js";
 export type * from "./globeRuntimePorts.js";
-export { NAVIGATION_PRESENTATION_LAYER };
+export { NAVIGATION_PRESENTATION_LAYER, OVERLAY_LAYER_MASK, WORLD_LAYER_MASK };
 const PLANET_RADIUS_METERS = 6_378_137;
 const DEFAULT_FALLBACK_BACKGROUND = new Color4(0.01, 0.02, 0.05, 1);
 const DEFAULT_GOOGLE_BACKGROUND = new Color4(0.04, 0.05, 0.07, 1);
@@ -520,7 +520,14 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
   const simMode = options.external !== undefined;
   // Relative display controls preserve the existing material-processing path.
   // They neither change physical source emission nor introduce a postprocess.
-  scene.imageProcessingConfiguration.exposure = 2 ** settings.get<number>("renderer.exposureEV");
+  let skyOwnsExposureCompensation = false;
+  function applySceneExposureCompensation(): boolean {
+    const exposure = skyOwnsExposureCompensation ? 1 : 2 ** settings.get<number>("renderer.exposureEV");
+    if (scene.imageProcessingConfiguration.exposure === exposure) return false;
+    scene.imageProcessingConfiguration.exposure = exposure;
+    return true;
+  }
+  applySceneExposureCompensation();
   let ambientFillMultiplier = settings.get<number>("renderer.ambientFillMultiplier");
   const frameProfile = options.frameProfile;
   const { profiler } = frameProfile;
@@ -789,6 +796,56 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
   authority.own(options.lifecycle.onDeviceRestored(() => {
     paniniPass.resume();
   }));
+  const overlayCamera = new Camera("globe-overlay-camera", Vector3.Zero(), scene);
+  overlayCamera.layerMask = OVERLAY_LAYER_MASK;
+  let overlayMainCamera: Camera | null = null;
+  const overlayBeforeRender = scene.onBeforeRenderObservable.add(() => {
+    if (disposed) return;
+    const mainCam = scene.activeCamera;
+    if (!mainCam || mainCam === overlayCamera || mainCam.cameraRigMode !== 0 || presentationMaskBefore !== null) {
+      if (scene.activeCameras && scene.activeCameras.includes(overlayCamera)) scene.activeCameras = null;
+      overlayMainCamera = null;
+      return;
+    }
+    let hasOverlayMesh = false;
+    for (const mesh of scene.meshes) {
+      if ((mesh.layerMask & OVERLAY_LAYER_MASK) !== 0 && mesh.isEnabled() && mesh.isVisible) {
+        hasOverlayMesh = true;
+        break;
+      }
+    }
+    if (!hasOverlayMesh) {
+      if (scene.activeCameras && scene.activeCameras.includes(overlayCamera)) scene.activeCameras = null;
+      overlayMainCamera = null;
+      return;
+    }
+    overlayMainCamera = mainCam;
+    overlayCamera.position.copyFrom(mainCam.globalPosition);
+    overlayCamera.fov = mainCam.fov;
+    overlayCamera.fovMode = mainCam.fovMode;
+    overlayCamera.minZ = mainCam.minZ;
+    overlayCamera.maxZ = mainCam.maxZ;
+    overlayCamera.viewport.x = mainCam.viewport.x;
+    overlayCamera.viewport.y = mainCam.viewport.y;
+    overlayCamera.viewport.width = mainCam.viewport.width;
+    overlayCamera.viewport.height = mainCam.viewport.height;
+    (overlayCamera as unknown as { _getViewMatrix: () => Matrix })._getViewMatrix = () => mainCam.getViewMatrix();
+    overlayCamera.freezeProjectionMatrix(mainCam.getProjectionMatrix());
+    scene.activeCameras = [mainCam, overlayCamera];
+  });
+  const overlayAfterRender = scene.onAfterRenderObservable.add(() => {
+    if (overlayMainCamera && scene.activeCamera === overlayCamera) {
+      scene.activeCamera = overlayMainCamera;
+    }
+  });
+  authority.own(() => {
+    scene.onBeforeRenderObservable.remove(overlayBeforeRender);
+    scene.onAfterRenderObservable.remove(overlayAfterRender);
+    if (scene.activeCameras && scene.activeCameras.includes(overlayCamera)) scene.activeCameras = null;
+    if (overlayMainCamera && scene.activeCamera === overlayCamera) scene.activeCamera = overlayMainCamera;
+    overlayMainCamera = null;
+    overlayCamera.dispose();
+  });
   authority.own(() => {
     const ownedClipping = clipping, ownedCamera = geospatialCamera, ownedPreparation = preparationCamera;
     clipping = null; geospatialCamera = null; cameraController = null; preparationCamera = null;
@@ -1226,6 +1283,10 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
       googleLight?.setEnabled(!active);
       fallbackExperience?.light.setEnabled(!active && fallbackExperience.globeMesh.isEnabled());
     },
+    onExposureCompensationOwnershipChange: owned => {
+      skyOwnsExposureCompensation = owned;
+      applySceneExposureCompensation();
+    },
   });
   authority.own(() => skyAttachment.detach());
   const sky = skyAttachment.runtime;
@@ -1346,6 +1407,7 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     }
 
     geospatialCamera = createGeospatialGlobeCamera(scene);
+    geospatialCamera.layerMask = WORLD_LAYER_MASK;
     clipping = createCameraClipping(geospatialCamera, settings);
     applySettingsFov();
     applyClipping();
@@ -2171,11 +2233,8 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     subscribe(changed => {
       let visibleChange = false;
       if (changed.has("renderer.exposureEV")) {
-        const exposure = 2 ** settings.get<number>("renderer.exposureEV");
-        if (scene.imageProcessingConfiguration.exposure !== exposure) {
-          scene.imageProcessingConfiguration.exposure = exposure;
-          visibleChange = true;
-        }
+        applySceneExposureCompensation();
+        visibleChange = true;
       }
       if (changed.has("renderer.ambientFillMultiplier")) {
         ambientFillMultiplier = settings.get<number>("renderer.ambientFillMultiplier");

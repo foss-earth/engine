@@ -13,6 +13,7 @@ import "@babylonjs/core/Rendering/edgesRenderer.js";
 
 import { compassLabelMeters, compassLineFade, compassRadiusMeters, DEFAULT_ORBIT_COMPASS_SCALE_PARAMS, DEFAULT_COMPASS_LABEL_TEXTURE_SIZE, type OrbitCompassScaleParams } from "./defaults.js";
 import { horizonCompassPlacements, type HorizonVec3 } from "./horizonPlacement.js";
+import { OVERLAY_LAYER_MASK } from "../navigation/navigationLease.js";
 import type { CanvasTextureDevicePorts } from "@foss-earth/renderer/babylon";
 export { compassLabelMeters, compassLineFade, compassRadiusMeters, DEFAULT_ORBIT_COMPASS_SCALE_PARAMS, DEFAULT_COMPASS_LABEL_TEXTURE_SIZE, orbitCompassScaleFromSettings, COMPASS_SCALE_SETTING_IDS, type OrbitCompassScaleParams } from "./defaults.js";
 export { horizonCompassPlacements, HORIZON_COMPASS_ANGULAR_SIZE, HORIZON_COMPASS_LIFT } from "./horizonPlacement.js";
@@ -156,7 +157,7 @@ function setLine(line: LinesMesh, start: Vector3, end: Vector3, scene: Scene): v
 
 export function createOrbitCompass(scene: Scene, ports: OrbitCompassPorts): OrbitCompassHandle {
   const meshes: Mesh[] = []; let disposed = false, visible = false, lastFade = -1;
-  function own<T extends Mesh>(create: () => T): T { try { const mesh = create(); meshes.push(mesh); return mesh; } catch (error) { for (const mesh of meshes) mesh.dispose(false, true); throw error; } }
+  function own<T extends Mesh>(create: () => T): T { try { const mesh = create(); mesh.layerMask = OVERLAY_LAYER_MASK; meshes.push(mesh); return mesh; } catch (error) { for (const mesh of meshes) mesh.dispose(false, true); throw error; } }
   const eastWestAxis = own(() => createLine("orbit-compass-east-west-axis", Color3.White(), scene));
   const northSouthAxis = own(() => createLine("orbit-compass-north-south-axis", Color3.White(), scene));
   const northNeedle = own(() => createLine("orbit-compass-north-needle", Color3.FromHexString("#ef4444"), scene, 3));

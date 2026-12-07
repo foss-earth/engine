@@ -19,13 +19,14 @@ import type { BorrowedGlobeScheduler } from "./borrowedRuntimeAuthority.js";
 import type { NavigationAnchorMarkers } from "../browser/navigationAnchorMarkers.js";
 
 /** The globe draws and reads the sky; where the host evaluates it is the host's to report. */
-export type BorrowedGlobeSky = Omit<SkyRuntime, "dispose" | "getEvaluation">;
+export type BorrowedGlobeSky = Omit<SkyRuntime, "dispose" | "getEvaluation" | "ownsExposureCompensation">;
 export interface GlobeSkyContext {
   isGround(mesh: AbstractMesh): boolean;
   getWorldMatrix(): Matrix | null;
   requestRender(): void;
   onDownloadBytes(bytes: number): void;
   onLightingChange(active: boolean): void;
+  onExposureCompensationOwnershipChange?(owned: boolean): void;
 }
 export interface GlobeSkyPort {
   /** Host creates/binds its actual Sky instance; it remains host-owned. */
