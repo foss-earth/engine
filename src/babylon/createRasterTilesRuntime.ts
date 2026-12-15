@@ -1297,6 +1297,8 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
   let selectionDirty = true;
   let selectedView: ImageryView | null = null;
   let selectedRegions = "";
+  const regionDemandKey = (demands: readonly TerrainRegionDemand[]): string =>
+    demands.length === 0 ? "[]" : JSON.stringify(demands.map(d => [d.region, d.final, d.supportRequired]));
   let regionDemands: readonly TerrainRegionDemand[] = [];
   let selectedFocus: TerrainFocus | null = null;
   let selectedRefine: TerrainRefinePoint | null = null;
@@ -2359,7 +2361,7 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
     selectedSinceDrop = true;
     heightsArrived = false;
     selectedView = view;
-    selectedRegions = JSON.stringify(regionDemands.map(d => [d.region, d.final, d.supportRequired]));
+    selectedRegions = regionDemandKey(regionDemands);
     selectedFocus = focus;
     selectedRefine = refine;
     selectedProximity = proximity;
@@ -2476,7 +2478,7 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
       // last level serves every finer one. A target beyond them is not waited for.
       const level = Math.min(demand[tier].rasterZoom, zoomLimits().maxZoom ?? 18);
       const required = Math.min(Math.max(0, level - Math.max(0, Math.round(setting("map.terrain.coarserElevation")))), resolveTerrainSource(terrainSource).maxZoom);
-      if (!selection || selectedRegions !== JSON.stringify((options.getTerrainRegions?.() ?? []).map(d => [d.region, d.final, d.supportRequired]))) {
+      if (!selection || selectedRegions !== regionDemandKey(options.getTerrainRegions?.() ?? [])) {
         result.totalTiles = result.pendingTiles = 1; return result;
       }
       for (const leaf of selection.leaves) {
@@ -2526,7 +2528,7 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
       const started = capture ? options.nowMs() : 0, oldRevision = revision;
       const previousPreparation = capture?.counters.preparationCpuMs ?? 0;
       regionDemands = options.getTerrainRegions?.() ?? [];
-      if (JSON.stringify(regionDemands.map(d => [d.region, d.final, d.supportRequired])) !== selectedRegions) selectionDirty = true;
+      if (regionDemandKey(regionDemands) !== selectedRegions) selectionDirty = true;
       const view = readImageryView(options.scene, options.worldRoot ?? null);
       const focus = terrainFocus(view);
       const refine = terrainRefine(view);

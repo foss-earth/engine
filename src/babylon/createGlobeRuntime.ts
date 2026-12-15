@@ -175,7 +175,7 @@ interface MapDebugEvent {
 export type { TerrainSnowGrid };
 
 export interface GlobeRuntime {
-  prepareFrame(nowMs: number, options?: { readonly skipWorld?: boolean }): void;
+  prepareFrame(nowMs: number, options?: { readonly skipWorld?: boolean; readonly pumpMaps?: boolean }): void;
   /**
    * The host's work pass, on every frame its scheduler runs, before any
    * drawing (`workPasses`). While maps load, their updates run here and a
@@ -183,7 +183,7 @@ export interface GlobeRuntime {
    * same frame draws, whose preparation updates the maps instead.
    */
   prepareWork(nowMs: number, frame?: { readonly presenting: boolean }): void;
-  afterFrame(nowMs: number, rendered?: boolean): void;
+  afterFrame(nowMs: number, rendered?: boolean, options?: { readonly pumpMaps?: boolean }): void;
   shouldKeepRendering(): boolean;
   isPreparingFrame(): boolean;
   minFrameIntervalMs(): number;
@@ -1221,12 +1221,16 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     } finally { inFrame = false; focusCache = null; }
     if (!disposed && drawState() !== drawnState) scheduler.requestRender();
   };
+  let mapsPumpedForNextReal = false;
+  let mapsPumpedAt = Number.NEGATIVE_INFINITY;
+  let mapsAfterPumpedForNextReal = false;
   /** Everything a frame does before its render, the host's simulation last. */
-  const prepareFrame = (frameNow: number, frameOptions?: { readonly skipWorld?: boolean }): void => {
+  const prepareFrame = (frameNow: number, frameOptions?: { readonly skipWorld?: boolean; readonly pumpMaps?: boolean }): void => {
     // The frame boundary: everything below, the host's simulation included, is this frame's.
     if (disposed) return;
     if (inFrame) throw new Error("The host prepared the globe twice without closing its frame.");
     const skipWorld = frameOptions?.skipWorld === true;
+    const pumpMapsOnGenerated = skipWorld && frameOptions?.pumpMaps === true;
     inFrame = true; preparingFrame = true; focusCache = null;
     framesRendering += 1;
     try {
@@ -1244,7 +1248,11 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
       inertialCameraController?.update();
       navigationCamera.stepFovReturn(frameNow);
     }
-    if (skipWorld) {
+    // When frame generation time-sliced map/tile updates onto the preceding generated frame,
+    // consume that fresh work here so the real render frame avoids stacking map CPU on scene.render().
+    const usePrePumpedMaps = !skipWorld && mapsPumpedForNextReal && frameNow - mapsPumpedAt < 120;
+    if (!skipWorld) mapsPumpedForNextReal = false;
+    if ((skipWorld && !pumpMapsOnGenerated) || usePrePumpedMaps) {
       // Keep the auto-detail frame-interval clock aligned with actual presented ticks
       // so frame generation never looks like a 15-30 fps stall to map detail steering.
       rasterTilesRuntime?.reportFrame(frameNow, frameNow - lastRasterFrameAt, platform.isHidden() || mapsSuspended);
@@ -1264,7 +1272,7 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
       refreshCurrentSurface();
       // A view set before the ground under it was known goes onto it now it is; the next frame picks tiles for it there.
       // Eye contact, when it is on, pushes the eye up instead of copying the ground height.
-      if (!simMode && !navigationHeld) {
+      if (!skipWorld && !simMode && !navigationHeld) {
         const followingGround = cameraController?.settleOnGround(surfaceRevision()) ?? false;
         const eyeContact = cameraController?.stepEyeContact() ?? false;
         if (followingGround || eyeContact) scheduler.requestRender();
@@ -1272,6 +1280,10 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
       const vectorStarted = profiler.clock();
       vectorOverlay?.update(frameNow);
       profiler.add("map/vector", vectorStarted);
+      if (pumpMapsOnGenerated) {
+        mapsPumpedForNextReal = true;
+        mapsPumpedAt = frameNow;
+      }
     }
     // The host renderer lifecycle has begun this frame before preparing it.
     const deltaSeconds = Math.max(renderer.engine.getDeltaTime() / 1000, 1 / 240);
@@ -1301,13 +1313,18 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     }
     finally { preparingFrame = false; }
   };
-  const afterFrame = (frameNow: number, rendered = true): void => {
+  const afterFrame = (frameNow: number, rendered = true, afterOptions?: { readonly pumpMaps?: boolean }): void => {
     if (!inFrame) return;
     const failures: unknown[] = [];
     try {
-      if (rendered) {
+      const runPrep = afterOptions?.pumpMaps === true || (rendered && !mapsAfterPumpedForNextReal);
+      if (afterOptions?.pumpMaps === true) mapsAfterPumpedForNextReal = true;
+      else if (rendered) mapsAfterPumpedForNextReal = false;
+      if (runPrep) {
         const started = profiler.clock(); preparationTick?.(frameNow); terrainRegions.tick(frameNow);
         profiler.add("map/terrain preparation", started);
+      }
+      if (rendered) {
         showAnchorMarkers();
         if (mapDebugEnabled) recordMapDebugEvent("scene-render", { mode: status.mode, enabledMeshes: scene.meshes.filter(mesh => mesh.isEnabled()).length });
       }
