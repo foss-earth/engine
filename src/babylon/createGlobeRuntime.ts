@@ -1,6 +1,6 @@
 import { Camera, Color3, Color4, HemisphericLight, CreateSphere, Matrix, StandardMaterial, UniversalCamera, Vector3, type AbstractMesh, type Engine, type GeospatialCamera, type Scene, type TransformNode, type WebGPUEngine } from "@babylonjs/core";
 import { clampPaniniShape, isPaniniIdentity, type PaniniProjection, type PaniniShape, type RendererMode } from "@foss-earth/renderer";
-import { createPaniniGeometry, createPaniniPass, paniniProjectionForCamera, type RendererSelection, type FrameProfileSession } from "@foss-earth/renderer/babylon";
+import { createPaniniGeometry, createPaniniPass, paniniProjectionForCamera, type MotionVectorHostPort, type RendererSelection, type FrameProfileSession } from "@foss-earth/renderer/babylon";
 import type { SkyRuntime } from "@foss-earth/sky/babylon";
 import type { ParameterReading } from "@g-ai/3d-ui/settings";
 import { createMapDownloadMeter } from "../browser/mapDownloadMeter.js";
@@ -21,6 +21,7 @@ import { createVectorOverlay, type VectorOverlay } from "./vector/vectorOverlay.
 import { readVectorFlags, VECTOR_PROVIDER_ID, VECTOR_SETTING_IDS } from "../vector/flags.js";
 import { setOceanCoastlineState } from "./imagery/oceanSurfacePlugin.js";
 import { setTerrainHillshadeEnabled, TERRAIN_HILLSHADE_ID } from "./imagery/terrainHillshadePlugin.js";
+import { isTerrainSnowEnabled, setTerrainSnow as setSceneTerrainSnow, updateTerrainSnowView, type TerrainSnowGrid } from "./imagery/terrainSnowPlugin.js";
 import {
   createWorldRasterOverlayRuntime,
   setWorldRasterOverlayState,
@@ -171,8 +172,10 @@ interface MapDebugEvent {
   detail?: Record<string, unknown>;
 }
 
+export type { TerrainSnowGrid };
+
 export interface GlobeRuntime {
-  prepareFrame(nowMs: number): void;
+  prepareFrame(nowMs: number, options?: { readonly skipWorld?: boolean }): void;
   /**
    * The host's work pass, on every frame its scheduler runs, before any
    * drawing (`workPasses`). While maps load, their updates run here and a
@@ -268,6 +271,12 @@ export interface GlobeRuntime {
   /** Switch the vector overlay provider (e.g. openfreemap -> versatiles). */
   setVectorProvider?(providerId: string): void;
   /**
+   * Snow on the ground from a host's grid of depths, off until a host turns it
+   * on; `grid` is null while it has none. Asks for no frame: the next one drawn
+   * shows it.
+   */
+  setTerrainSnow?(enabled: boolean, grid: TerrainSnowGrid | null): void;
+  /**
    * Called when automatic adjustment moves 2D basemap detail (`map.auto.*`),
    * with the frame time that caused it, for a host's log. Returns a function
    * that stops it.
@@ -319,6 +328,8 @@ export interface GlobeRuntime {
   onTilesStreamingChange(listener: (streaming: boolean) => void): () => void;
   /** Root for world content that must follow a simulation's floating origin. */
   getWorldRoot(): TransformNode | null;
+  /** Optional host port for temporal upscaling and frame-generation motion vectors. */
+  motion?: MotionVectorHostPort;
   /** Update the geospatial position used to select raster tiles in simulation mode. */
   setSimViewState(partial: Partial<GlobeViewState>): void;
   /** Set the simulation callback invoked before each rendered frame. */
@@ -425,7 +436,9 @@ export interface GlobeRuntime {
    * scene. Null while the model is off, when the application's own references
    * apply as before.
    */
-  sky: Pick<SkyRuntime, "getEnvironment" | "subscribe" | "setGroundLights" | "setGroundLightReceiver">;
+  sky: Pick<SkyRuntime, "getEnvironment" | "subscribe" | "setGroundLights" | "setGroundLightReceiver">
+    /** Weather visual layers (`SkyRuntime.setFog`, `setClouds`, `setPrecipitation`), off by default. Optional for older structural runtimes. */
+    & Partial<Pick<SkyRuntime, "setFog" | "setClouds" | "setPrecipitation">>;
   /** Background terrain mesh target geometry preparation pool statistics, if workers are active. */
   getTerrainMeshStats?(): import("../browser/terrainMeshWorkers.js").TerrainMeshWorkerPoolStats | null;
   getTerrainHeightStats?(): import("../browser/terrainHeightBatches.js").TerrainHeightBatchStats | null;
@@ -881,14 +894,25 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     return world ? Vector3.TransformCoordinates(point, world) : point;
   };
   /** The orbit target in ECEF: the globe camera's target, or a simulation's floating origin. */
+  const orbitTargetInvWorld = Matrix.Identity();
+  const orbitTargetOut = { x: 0, y: 0, z: 0 };
   const orbitTarget = (): { x: number; y: number; z: number } | null => {
     if (worldRoot) {
       if (!worldRoot.parent) return null;
-      const origin = Vector3.TransformCoordinates(Vector3.Zero(), worldRoot.computeWorldMatrix(true).clone().invert());
-      return { x: origin.x, y: origin.y, z: origin.z };
+      worldRoot.computeWorldMatrix(true).invertToRef(orbitTargetInvWorld);
+      const m = orbitTargetInvWorld.m;
+      const w = m[15] || 1;
+      orbitTargetOut.x = m[12] / w;
+      orbitTargetOut.y = m[13] / w;
+      orbitTargetOut.z = m[14] / w;
+      return orbitTargetOut;
     }
     const center = geospatialCamera?.center;
-    return center ? { x: center.x, y: center.y, z: center.z } : null;
+    if (!center) return null;
+    orbitTargetOut.x = center.x;
+    orbitTargetOut.y = center.y;
+    orbitTargetOut.z = center.z;
+    return orbitTargetOut;
   };
   const coastlineInvWorld = Matrix.Identity();
   const coastlineEyeEcef = Vector3.Zero();
@@ -1031,13 +1055,14 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
   // From the start of a tick until its render: meshes added now are drawn by
   // that render, so they ask for no frame of their own (sceneUpdates.ts).
   let preparingFrame = false;
+  let captureBegan = false;
   let focusCache: { value: { x: number; y: number; z: number } | null } | null = null;
   const closeFrame = (): void => {
-    const wasInFrame = inFrame;
+    const hadCapture = captureBegan;
     // Retire bookkeeping before invoking the supplied capture port. A
     // throwing or reentrant cleanup must not keep this frame/focus alive.
-    inFrame = false; preparingFrame = false; focusCache = null;
-    if (wasInFrame) terrainCapture?.endFrame();
+    inFrame = false; preparingFrame = false; captureBegan = false; focusCache = null;
+    if (hadCapture) terrainCapture?.endFrame();
   };
   authority.own(closeFrame);
   /** The selected focus point, read at most once per rendered frame. */
@@ -1072,6 +1097,7 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
   let framesRendering = 0;
   authority.own(scheduler.onActiveChange(active => { if (active) framesRendering = 0; }));
   const worldRoot = options.external?.worldRoot ?? null;
+  if (worldRoot) options.lifecycle.motion?.setStaticWorldRoot(worldRoot);
 
   const minFrameIntervalMs = (): number => { const cap = settings.get("renderer.frameRateCap"); return typeof cap === "number" && cap > 0 ? 1000 / cap : 0; };
   /**
@@ -1196,10 +1222,11 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     if (!disposed && drawState() !== drawnState) scheduler.requestRender();
   };
   /** Everything a frame does before its render, the host's simulation last. */
-  const prepareFrame = (frameNow: number): void => {
+  const prepareFrame = (frameNow: number, frameOptions?: { readonly skipWorld?: boolean }): void => {
     // The frame boundary: everything below, the host's simulation included, is this frame's.
     if (disposed) return;
     if (inFrame) throw new Error("The host prepared the globe twice without closing its frame.");
+    const skipWorld = frameOptions?.skipWorld === true;
     inFrame = true; preparingFrame = true; focusCache = null;
     framesRendering += 1;
     try {
@@ -1208,43 +1235,54 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     followFovAspect();
     frameProfile.frame(frameNow);
     profiler.tag("engine frame", renderer.engine.frameId);
-    terrainCapture?.beginFrame(frameNow);
+    if (!skipWorld) {
+      captureBegan = true;
+      terrainCapture?.beginFrame(frameNow);
+    }
     let started = profiler.clock();
     if (!simMode) {
       inertialCameraController?.update();
       navigationCamera.stepFovReturn(frameNow);
     }
-    updateTerrainPreparationCamera();
-    profiler.add("map/camera", started);
-    // Window moves, coastline rasterization and field adoption; the distance transform itself runs in the worker when the host supplies one.
-    started = profiler.clock();
-    syncCoastlineViewAndShader();
-    profiler.add("map/coastline", started);
-    syncWorldOverlayViewAndShader();
-    // This host frame's work pass updated the maps already when it asked for this frame.
-    if (pumpedAt !== frameNow) pumpMaps(frameNow);
-    else adoptGoogleCoverage();
-    adoptRasterCoverage();
-    refreshCurrentSurface();
-    // A view set before the ground under it was known goes onto it now it is; the next frame picks tiles for it there.
-    // Eye contact, when it is on, pushes the eye up instead of copying the ground height.
-    if (!simMode && !navigationHeld) {
-      const followingGround = cameraController?.settleOnGround(surfaceRevision()) ?? false;
-      const eyeContact = cameraController?.stepEyeContact() ?? false;
-      if (followingGround || eyeContact) scheduler.requestRender();
+    if (skipWorld) {
+      // Keep the auto-detail frame-interval clock aligned with actual presented ticks
+      // so frame generation never looks like a 15-30 fps stall to map detail steering.
+      rasterTilesRuntime?.reportFrame(frameNow, frameNow - lastRasterFrameAt, platform.isHidden() || mapsSuspended);
+      lastRasterFrameAt = frameNow;
+    } else {
+      updateTerrainPreparationCamera();
+      profiler.add("map/camera", started);
+      // Window moves, coastline rasterization and field adoption; the distance transform itself runs in the worker when the host supplies one.
+      started = profiler.clock();
+      syncCoastlineViewAndShader();
+      profiler.add("map/coastline", started);
+      syncWorldOverlayViewAndShader();
+      // This host frame's work pass updated the maps already when it asked for this frame.
+      if (pumpedAt !== frameNow) pumpMaps(frameNow);
+      else adoptGoogleCoverage();
+      adoptRasterCoverage();
+      refreshCurrentSurface();
+      // A view set before the ground under it was known goes onto it now it is; the next frame picks tiles for it there.
+      // Eye contact, when it is on, pushes the eye up instead of copying the ground height.
+      if (!simMode && !navigationHeld) {
+        const followingGround = cameraController?.settleOnGround(surfaceRevision()) ?? false;
+        const eyeContact = cameraController?.stepEyeContact() ?? false;
+        if (followingGround || eyeContact) scheduler.requestRender();
+      }
+      const vectorStarted = profiler.clock();
+      vectorOverlay?.update(frameNow);
+      profiler.add("map/vector", vectorStarted);
     }
-    const vectorStarted = profiler.clock();
-    vectorOverlay?.update(frameNow);
-    profiler.add("map/vector", vectorStarted);
     // The host renderer lifecycle has begun this frame before preparing it.
     const deltaSeconds = Math.max(renderer.engine.getDeltaTime() / 1000, 1 / 240);
     simTick?.(deltaSeconds);
     options.framePreparation?.prepare({ nowMs: frameNow, deltaSeconds, scene });
-    if (disposed) return;
+    if (disposed || skipWorld) return;
     // Refresh coastline shader ECEF transform after any simulation floating-origin update.
     if (worldRoot) {
       syncCoastlineShaderOnly();
       syncWorldOverlayShaderOnly();
+      if (isTerrainSnowEnabled(scene)) updateTerrainSnowView(scene, worldMatrix());
     }
     // After the host has placed its camera and the world: the sky is seen from there.
     started = profiler.clock();
@@ -2867,7 +2905,9 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
   const setExternalViewState = (partial: Partial<GlobeViewState>): void => {
     if (!simMode || disposed) return;
     const current = simViewState ?? { latDeg: DEFAULT_CAMERA_LAT_DEG, lonDeg: DEFAULT_CAMERA_LON_DEG, headingDeg: 0, pitchDeg: 0, zoomMeters: DEFAULT_CAMERA_ALTITUDE_METERS };
-    simViewState = { ...current, ...partial }; rasterTilesRuntime?.update();
+    simViewState = { ...current, ...partial };
+    // Inside prepareFrame, pumpMaps() already updated raster tiles (or skipped world prep on a generated tick).
+    if (!preparingFrame) rasterTilesRuntime?.update();
   };
   const setExternalRunning = (running: boolean): void => {
     if (!simMode || disposed || simRunning === running) return;
@@ -3009,6 +3049,10 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     },
     setMapSource: applyMapSource,
     setTerrainSource: applyTerrainSource,
+    setTerrainSnow(enabled, grid): void {
+      if (disposed) return;
+      if (setSceneTerrainSnow(scene, enabled, grid) && enabled) updateTerrainSnowView(scene, worldMatrix());
+    },
     setVectorProvider(providerId: string): void {
       if (disposed) return;
       const next = resolveVectorProvider(providerId);
@@ -3153,15 +3197,20 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     getDeviceGeneration: options.lifecycle.getDeviceGeneration,
     onDeviceLost(listener) { if (disposed) return () => undefined; return authority.own(options.lifecycle.onDeviceLost(listener)); },
     onDeviceRestored(listener) { if (disposed) return () => undefined; return authority.own(options.lifecycle.onDeviceRestored(listener)); },
+    motion: options.lifecycle.motion,
     frameProfile,
     sky: { getEnvironment: sky.getEnvironment,
       subscribe(listener) { if (disposed) return () => undefined; return authority.own(sky.subscribe(listener)); },
       setGroundLights(lights) { if (!disposed) sky.setGroundLights(lights); },
-      setGroundLightReceiver(receiver) { if (!disposed) sky.setGroundLightReceiver(receiver); } },
+      setGroundLightReceiver(receiver) { if (!disposed) sky.setGroundLightReceiver(receiver); },
+      setFog(fog) { if (!disposed) sky.setFog(fog); },
+      setClouds(clouds) { if (!disposed) sky.setClouds(clouds); },
+      setPrecipitation(precip) { if (!disposed) sky.setPrecipitation(precip); } },
     getTerrainMeshStats: () => rasterTilesRuntime?.getTerrainMeshStats?.() ?? null,
     getTerrainHeightStats: () => rasterTilesRuntime?.getTerrainHeightStats?.() ?? null,
     destroy() {
       if (disposed) return; disposed = true;
+      if (worldRoot) options.lifecycle.motion?.setStaticWorldRoot(null);
       try { mapClickPicker?.cancel(); } catch (error) { retirementErrors.push(error); }
       mapClickPicker = null;
       try { authority.dispose(); } catch (error) { retirementErrors.push(error); throw error; }

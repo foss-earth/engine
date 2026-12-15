@@ -29,6 +29,7 @@ import {
 } from "../terrain/googleOcean.js";
 import type { CoastlineRuntime } from "./imagery/coastlineTexture.js";
 import { attachTerrainHillshade } from "./imagery/terrainHillshadePlugin.js";
+import { noteTerrainSnowMaterial } from "./imagery/terrainSnowPlugin.js";
 import { attachWorldRasterOverlayPlugin } from "./imagery/worldRasterOverlayPlugin.js";
 import {
   attachOceanSurfacePlugin,
@@ -1514,6 +1515,8 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
         const oceanPlugin = attachOceanSurfacePlugin(mesh.material);
         if (mode !== "land") oceanPlugin?.setOceanMode(mode, GOOGLE_OCEAN_COLOR);
       }
+      // Snow (255, off by default) joins only once turned on.
+      if (mesh.material) noteTerrainSnowMaterial(mesh.material);
       // Attach WorldRasterOverlay (260) and TerrainHillshade (275) unconditionally in fixed order
       // (250 OceanSurface < 260 WorldRasterOverlay < 275 TerrainHillshade < 300 TerrainLight < 400 TerrainRegionHighlight).
       if (mesh.material) attachWorldRasterOverlayPlugin(mesh.material);

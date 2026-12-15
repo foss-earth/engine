@@ -52,6 +52,22 @@ Supplied acquisition ports must clean any hidden resource when they throw before
 
 The old evaluator's aircraft AGL/contact/clearance safety decisions and default spawn altitude are excluded from production engine. Flight must inject its own existing acceptance/placement policy; Earth may inject a globe-only policy. This is an explicit construction requirement, not a compatible implicit default. Retained mixed assertion registration requires the host adapter to supply its original policy. Engine streams/samples displayed geometry; it does not decide that an aircraft is safe to spawn.
 
+## Snow cover (opt-in)
+
+`setTerrainSnow(enabled, grid)` draws snow on raster terrain and Google 3D Tiles from a 5×5 `TerrainSnowGrid`: centre, spacing, depth in cm, ground height at each point and the snow line. The host's weather package supplies the grid. Off is the default and costs nothing: until the first `setTerrainSnow(true, …)` no material has the `TERRAIN_SNOW` define and no snow texture exists. Turning snow off removes the define and disposes both textures.
+
+- **Shading.** A material plugin (`imagery/terrainSnowPlugin.ts`, priority 255, before hillshade) gives each grid point a snow line: below its ground when it has snow, above it when it has none. A 5×5 single-byte texture blends the lines across the grid. The shader then compares the pixel's height with the line. That height is measured along the grid's up axis, with a curvature term, so it needs no trigonometry. Steep slopes stay bare, water stays bare through the ocean plugin's coastline mask, and a 256² tileable noise texture thins the edge.
+- **Cost.** One compile per material when the setting changes, never during flight. Tiles loaded later share the same effect. Each frame, with snow on, the grid's anchor and axes are written once per compiled program, and only when the world matrix moves. A new grid rewrites 25 bytes. Neither asks for a frame.
+- **Placement.** The grid follows `external.worldRoot`, so it stays on the ground when the host moves the floating origin.
+
+## Haze and fog (opt-in)
+
+`TerrainLighting.fog` adds haze or fog beyond the clear air the aerial perspective draws. The sky runtime fills it in from `SkyRuntime.setFog`, which the globe runtime passes through as `runtime.sky.setFog`. Off is the default and costs nothing: without `fog` no material has the `TERRAIN_FOG` define, and no uniform is declared or written. Likewise, `runtime.sky.setClouds` and `runtime.sky.setPrecipitation` pass through to the sky runtime for opt-in cloud decks and rain/snowfall; off is the default and creates no GPU resources.
+
+- **Shading.** The terrain light plugin (`imagery/terrainLightPlugin.ts`) applies fog where it applies aerial perspective, on raster terrain and on lit and unlit Google 3D Tiles. The extinction β·e^(−(h − ground)/H) is integrated along the straight path from the eye to the pixel in closed form, β·d·(e^−a − e^−b)/(b − a), with heights in scale heights and a curvature term |d|²/2R. The colour is mixed toward the fog's by the transmittance. Where under 1% gets through, the aerial perspective's march is skipped.
+- **Cost.** One compile per material when fog is turned on or off. Its four vec4 uniforms sit outside the material's uniform buffer, so a change never rebuilds the buffer layout. They are written once per compiled program, and only when a value changed: the plugin compares the 16 floats once a frame. Neither asks for a frame.
+- **Checked.** Tests cover off, on, an in-place change and off again. A headless check draws a standard and an unlit PBR plane on WebGL2, WebGL2 with uniform buffers and WebGPU. Every sampled pixel matches the closed form exactly, and off again restores the image exactly.
+
 `GLOBE_RUNTIME_PARAMETERS` exposes original source costs with count/ms units and bounds: fallback segments 96; ordinary/external Google startup waits 10000/120000 ms; preparation timeout/sample/stall 120000/200/15000 ms; recent debug capacity 100. Existing Renderer/Map homes are used, with no new tab. `createGlobeRuntimeBudgets(settings)` binds them to the one host registry. Hosts register these once and feed the returned monitor methods into their preparation policy. Actual terrain acceptance thresholds remain host-owned.
 
 ## Compatibility, prepared evidence and limits

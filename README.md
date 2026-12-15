@@ -61,6 +61,7 @@ render meshes. Consumers that need physical contact use the full surface query.
 - [Google tiles across a reload](docs/google-tile-reload.md): which requests use the browser cache, why the root is revalidated and a session renewal skips the cache.
 - [Performance notes](docs/performance-notes.md): where the tour's first view spends its time, what was measured and how, and the rules a speedup must keep.
 - [Orbit CPU, GPU & memory optimization (2026-12-07)](docs/performance/2026-12-07/orbit-cpu-gpu-optimization.html): 8-iteration empirical optimization record (−66.9% orbit CPU, 3.0× faster, Metal WebGPU shader &amp; idle measurements) and retained engineering invariants.
+- [Weather plan Phase 0 (2026-12-07)](docs/performance/2026-12-07/weather-phase-0.html): coastline distance fields moved to a worker, the aerial perspective step-count accuracy table, and the measurements still handed off.
 
 ## TypeScript and WebAssembly twins
 

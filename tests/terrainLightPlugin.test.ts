@@ -123,13 +123,13 @@ describe("terrain light", () => {
   it("leaves the shader untouched without a light, and declares its uniforms in both shader languages", () => {
     const target = scene();
     const plugin = new TerrainLightMaterialPlugin(new StandardMaterial("terrain", target));
-    const defines = { TERRAIN_LIGHT: true, TERRAIN_LIGHT_PER_POINT: true, TERRAIN_NIGHT_LIGHTS: true, TERRAIN_LIGHT_LIT: true, TERRAIN_AERIAL_PERSPECTIVE: true, TERRAIN_LDR_ENCODE: true, TERRAIN_HDR_UNCLAMPED: true, TERRAIN_LAMP_ALPHA: true };
+    const defines = { TERRAIN_LIGHT: true, TERRAIN_LIGHT_PER_POINT: true, TERRAIN_NIGHT_LIGHTS: true, TERRAIN_LIGHT_LIT: true, TERRAIN_AERIAL_PERSPECTIVE: true, TERRAIN_FOG: true, TERRAIN_LDR_ENCODE: true, TERRAIN_HDR_UNCLAMPED: true, TERRAIN_LAMP_ALPHA: true };
     plugin.prepareDefines(defines as never);
-    expect(defines).toEqual({ TERRAIN_LIGHT: false, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: false, TERRAIN_AERIAL_PERSPECTIVE: false, TERRAIN_LDR_ENCODE: false, TERRAIN_HDR_UNCLAMPED: false, TERRAIN_LAMP_ALPHA: false });
+    expect(defines).toEqual({ TERRAIN_LIGHT: false, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: false, TERRAIN_AERIAL_PERSPECTIVE: false, TERRAIN_FOG: false, TERRAIN_LDR_ENCODE: false, TERRAIN_HDR_UNCLAMPED: false, TERRAIN_LAMP_ALPHA: false });
     setTerrainLighting(target, lighting());
     setTerrainLocalLights(target, [{ position: [0, 0, 0], direction: [0, -1, 0], cosInner: 0.9, cosOuter: 0.8, factor: [1, 1, 1] }]);
     plugin.prepareDefines(defines as never);
-    expect(defines).toEqual({ TERRAIN_LIGHT: true, TERRAIN_LIGHT_PER_POINT: true, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: false, TERRAIN_AERIAL_PERSPECTIVE: false, TERRAIN_LDR_ENCODE: false, TERRAIN_HDR_UNCLAMPED: false, TERRAIN_LAMP_ALPHA: false });
+    expect(defines).toEqual({ TERRAIN_LIGHT: true, TERRAIN_LIGHT_PER_POINT: true, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: false, TERRAIN_AERIAL_PERSPECTIVE: false, TERRAIN_FOG: false, TERRAIN_LDR_ENCODE: false, TERRAIN_HDR_UNCLAMPED: false, TERRAIN_LAMP_ALPHA: false });
 
     expect(plugin.getCustomCode("vertex")).toBeNull();
     for (const language of [ShaderLanguage.GLSL, ShaderLanguage.WGSL]) {
@@ -310,17 +310,17 @@ describe("terrain light", () => {
     expect(litPlugin).toBeInstanceOf(TerrainLightMaterialPlugin);
 
     // Without surfaceLit, lit PBR stays untouched (TERRAIN_LIGHT and TERRAIN_LIGHT_LIT both false).
-    const defines = { TERRAIN_LIGHT: false, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: false, TERRAIN_AERIAL_PERSPECTIVE: false, TERRAIN_LDR_ENCODE: false, TERRAIN_HDR_UNCLAMPED: false, TERRAIN_LAMP_ALPHA: false };
+    const defines = { TERRAIN_LIGHT: false, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: false, TERRAIN_AERIAL_PERSPECTIVE: false, TERRAIN_FOG: false, TERRAIN_LDR_ENCODE: false, TERRAIN_HDR_UNCLAMPED: false, TERRAIN_LAMP_ALPHA: false };
     setTerrainLighting(target, lighting());
     litPlugin.prepareDefines(defines as never);
-    expect(defines).toEqual({ TERRAIN_LIGHT: false, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: false, TERRAIN_AERIAL_PERSPECTIVE: false, TERRAIN_LDR_ENCODE: false, TERRAIN_HDR_UNCLAMPED: false, TERRAIN_LAMP_ALPHA: false });
+    expect(defines).toEqual({ TERRAIN_LIGHT: false, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: false, TERRAIN_AERIAL_PERSPECTIVE: false, TERRAIN_FOG: false, TERRAIN_LDR_ENCODE: false, TERRAIN_HDR_UNCLAMPED: false, TERRAIN_LAMP_ALPHA: false });
 
     // With surfaceLit, lit PBR enables TERRAIN_LIGHT_LIT and emits surface-anchored GLSL + WGSL lighting.
     setTerrainLighting(target, lighting({
       surfaceLit: { directDirection: [0, 0, 1], directColor: [2, 2, 2], skyColor: [0.3, 0.4, 0.5], groundColor: [0.1, 0.1, 0.1], localLightScale: 1 },
     }));
     litPlugin.prepareDefines(defines as never);
-    expect(defines).toEqual({ TERRAIN_LIGHT: true, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: true, TERRAIN_AERIAL_PERSPECTIVE: false, TERRAIN_LDR_ENCODE: false, TERRAIN_HDR_UNCLAMPED: false, TERRAIN_LAMP_ALPHA: false });
+    expect(defines).toEqual({ TERRAIN_LIGHT: true, TERRAIN_LIGHT_PER_POINT: false, TERRAIN_NIGHT_LIGHTS: false, TERRAIN_LIGHT_LIT: true, TERRAIN_AERIAL_PERSPECTIVE: false, TERRAIN_FOG: false, TERRAIN_LDR_ENCODE: false, TERRAIN_HDR_UNCLAMPED: false, TERRAIN_LAMP_ALPHA: false });
     expect(litPlugin.getCustomCode("fragment", ShaderLanguage.GLSL)!.CUSTOM_FRAGMENT_BEFORE_FINALCOLORCOMPOSITION)
       .toContain("terrainSurfaceDirect.rgb");
     expect(litPlugin.getCustomCode("fragment", ShaderLanguage.WGSL)!.CUSTOM_FRAGMENT_BEFORE_FINALCOLORCOMPOSITION)
@@ -631,27 +631,125 @@ terrainNight *= (1.0 - terrainOceanMaskFactor);
     expect(buffer.updateFloat4).toHaveBeenCalledWith("terrainAerialEye", 0, 0, 15_000_000, 15_050_000);
     expect(dirty).toHaveBeenCalledTimes(1);
 
-    // GLSL & WGSL inject terrainApplyAerial in CUSTOM_FRAGMENT_BEFORE_FOG for both StandardMaterial and PBRMaterial.
-    expect(stdPlugin.getCustomCode("fragment", ShaderLanguage.GLSL)!.CUSTOM_FRAGMENT_BEFORE_FOG).toContain("terrainApplyAerial");
-    expect(stdPlugin.getCustomCode("fragment", ShaderLanguage.WGSL)!.CUSTOM_FRAGMENT_BEFORE_FOG).toContain("terrainApplyAerial");
-    expect(pbrPlugin.getCustomCode("fragment", ShaderLanguage.GLSL)!.CUSTOM_FRAGMENT_BEFORE_FOG).toContain("finalColor.rgb = terrainApplyAerial");
-    expect(pbrPlugin.getCustomCode("fragment", ShaderLanguage.WGSL)!.CUSTOM_FRAGMENT_BEFORE_FOG).toContain("terrainApplyAerial(finalColor.rgb");
+    // GLSL & WGSL inject terrainApplyAir in CUSTOM_FRAGMENT_BEFORE_FOG for both StandardMaterial and PBRMaterial.
+    expect(stdPlugin.getCustomCode("fragment", ShaderLanguage.GLSL)!.CUSTOM_FRAGMENT_BEFORE_FOG).toContain("terrainApplyAir");
+    expect(stdPlugin.getCustomCode("fragment", ShaderLanguage.WGSL)!.CUSTOM_FRAGMENT_BEFORE_FOG).toContain("terrainApplyAir");
+    expect(pbrPlugin.getCustomCode("fragment", ShaderLanguage.GLSL)!.CUSTOM_FRAGMENT_BEFORE_FOG).toContain("finalColor.rgb = terrainApplyAir");
+    expect(pbrPlugin.getCustomCode("fragment", ShaderLanguage.WGSL)!.CUSTOM_FRAGMENT_BEFORE_FOG).toContain("terrainApplyAir(finalColor.rgb");
 
     const samplers: string[] = [];
     stdPlugin.getSamplers(samplers);
     expect(samplers).toContain("terrainAerialLut");
 
-    // Both GLSL and WGSL march the static 64×64 atmosphere atlas with analytic
-    // Earth shadow gating and blend toward the smooth orbital reference surface above 100-300 km.
+    // Both GLSL and WGSL sample the zero-loop phase-factored camera LUT
+    // and blend toward the smooth orbital reference surface above 100-300 km.
     const glslDefs = stdPlugin.getCustomCode("fragment", ShaderLanguage.GLSL)!.CUSTOM_FRAGMENT_DEFINITIONS!;
     const wgslDefs = stdPlugin.getCustomCode("fragment", ShaderLanguage.WGSL)!.CUSTOM_FRAGMENT_DEFINITIONS!;
     for (const defs of [glslDefs, wgslDefs]) {
-      expect(defs).toContain("aerialExpSlabMean");
+      expect(defs).not.toContain("aerialExpSlabMean");
       expect(defs).toContain("sinTheta");
-      expect(defs).toContain("shadowCos");
-      expect(defs).toContain("referenceWeight");
+      expect(defs).toContain("azimuthFraction");
+      expect(defs).toContain("orbitBlend");
       expect(defs).toContain("smoothstep(6471000.0, 6671000.0, liveRadius)");
     }
+  });
+
+  it("adds fog only when it is set: off, no define and no uniform written; on, each program written once per change", () => {
+    const target = scene();
+    const standard = new StandardMaterial("terrain-fog", target);
+    const stdPlugin = new TerrainLightMaterialPlugin(standard);
+    const litPbr = new PBRMaterial("lit-fog", target);
+    const litPlugin = new TerrainLightMaterialPlugin(litPbr);
+    const dirty = vi.spyOn(stdPlugin, "markAllDefinesAsDirty");
+    const program = {};
+    const effect = { setFloat4: vi.fn(), getPipelineContext: () => program };
+    const subMesh = { effect };
+    const buffer = { updateFloat4: vi.fn(), updateFloatArray: vi.fn(), setTexture: vi.fn() };
+    const bind = (plugin: InstanceType<typeof TerrainLightMaterialPlugin>, mesh: unknown = subMesh): void =>
+      plugin.bindForSubMesh(buffer as unknown as UniformBuffer, target as never, target.getEngine() as never, mesh as never);
+    const fresh = () => ({ TERRAIN_LIGHT: false, TERRAIN_LIGHT_LIT: false, TERRAIN_AERIAL_PERSPECTIVE: false, TERRAIN_FOG: false });
+
+    // Off: no define, no write, and the code that is there stays behind its define.
+    setTerrainLighting(target, lighting());
+    dirty.mockClear();
+    const off = fresh();
+    stdPlugin.prepareDefines(off as never);
+    expect(off.TERRAIN_FOG).toBe(false);
+    const litOff = fresh();
+    litPlugin.prepareDefines(litOff as never);
+    expect(litOff.TERRAIN_LIGHT).toBe(false);
+    bind(stdPlugin);
+    expect(effect.setFloat4).not.toHaveBeenCalled();
+    for (const language of [ShaderLanguage.GLSL, ShaderLanguage.WGSL]) {
+      const definitions = stdPlugin.getCustomCode("fragment", language)!.CUSTOM_FRAGMENT_DEFINITIONS!;
+      const fogStart = definitions.indexOf("#ifdef TERRAIN_FOG");
+      expect(fogStart).toBeGreaterThan(-1);
+      expect(definitions.indexOf("terrainFogEye")).toBeGreaterThan(fogStart);
+    }
+    expect(stdPlugin.getCustomCode("fragment", ShaderLanguage.GLSL)!.CUSTOM_FRAGMENT_DEFINITIONS).toContain("uniform vec4 terrainFogEye;");
+    expect(stdPlugin.getCustomCode("fragment", ShaderLanguage.WGSL)!.CUSTOM_FRAGMENT_DEFINITIONS).toContain("uniform terrainFogEye: vec4f;");
+    expect(stdPlugin.getUniforms().externalUniforms).toEqual(["terrainFogEye", "terrainFogUp", "terrainFogParams", "terrainFogColour"]);
+
+    // On: one recompile; a lit PBR material that had no terrain light takes it for the fog.
+    const fog = {
+      colour: [0.2, 0.25, 0.3] as [number, number, number],
+      eyePosition: [0, 0, 6_372_000] as [number, number, number],
+      eyeUp: [0, 0, 1] as const,
+      params: [3e-4, 1 / 800, 1.25, 1 / (2 * 6_371_000)] as [number, number, number, number],
+    };
+    setTerrainLighting(target, lighting({ fog }));
+    expect(dirty).toHaveBeenCalledTimes(1);
+    const on = fresh();
+    stdPlugin.prepareDefines(on as never);
+    expect(on.TERRAIN_FOG).toBe(true);
+    expect(on.TERRAIN_AERIAL_PERSPECTIVE).toBe(false);
+    const litOn = fresh();
+    litPlugin.prepareDefines(litOn as never);
+    expect(litOn).toMatchObject({ TERRAIN_LIGHT: true, TERRAIN_FOG: true, TERRAIN_LIGHT_LIT: false });
+
+    bind(stdPlugin);
+    expect(effect.setFloat4).toHaveBeenCalledTimes(4);
+    expect(effect.setFloat4).toHaveBeenCalledWith("terrainFogEye", 0, 0, 6_372_000, 0);
+    expect(effect.setFloat4).toHaveBeenCalledWith("terrainFogUp", 0, 0, 1, 0);
+    expect(effect.setFloat4).toHaveBeenCalledWith("terrainFogParams", 3e-4, 1 / 800, 1.25, 1 / (2 * 6_371_000));
+    expect(effect.setFloat4).toHaveBeenCalledWith("terrainFogColour", 0.2, 0.25, 0.3, 0);
+    // The same values again, from this or another material on the same program: no write.
+    bind(stdPlugin);
+    bind(litPlugin);
+    expect(effect.setFloat4).toHaveBeenCalledTimes(4);
+    // A second program is written once.
+    const otherProgram = {};
+    const other = { setFloat4: vi.fn(), getPipelineContext: () => otherProgram };
+    bind(litPlugin, { effect: other });
+    bind(litPlugin, { effect: other });
+    expect(other.setFloat4).toHaveBeenCalledTimes(4);
+    // The sky changes the fog in place: written again, no recompile, and the ground-light uniforms are left alone.
+    buffer.updateFloat4.mockClear();
+    fog.params[0] = 6e-4;
+    fog.colour[1] = 0.3;
+    bind(stdPlugin);
+    expect(effect.setFloat4).toHaveBeenCalledTimes(8);
+    expect(effect.setFloat4).toHaveBeenLastCalledWith("terrainFogColour", 0.2, 0.3, 0.3, 0);
+    expect(buffer.updateFloat4).not.toHaveBeenCalled();
+    expect(dirty).toHaveBeenCalledTimes(1);
+    // Without a submesh's effect, as Babylon never binds, nothing is written and nothing throws.
+    bind(stdPlugin, undefined);
+
+    // The aerial perspective and the fog share one call site; with both, the fog's march skip guards the aerial march.
+    for (const language of [ShaderLanguage.GLSL, ShaderLanguage.WGSL]) {
+      const code = stdPlugin.getCustomCode("fragment", language)!;
+      expect(code.CUSTOM_FRAGMENT_BEFORE_FOG).toContain("#if defined(TERRAIN_AERIAL_PERSPECTIVE) || defined(TERRAIN_FOG)");
+      expect(code.CUSTOM_FRAGMENT_BEFORE_FOG).toContain("terrainApplyAir(");
+      const air = code.CUSTOM_FRAGMENT_DEFINITIONS!;
+      expect(air.indexOf("if (fogT < 0.01)")).toBeLessThan(air.indexOf("terrainApplyAerial(linearColor, positionW)"));
+    }
+
+    // Off again: one recompile, and no further write.
+    setTerrainLighting(target, lighting());
+    expect(dirty).toHaveBeenCalledTimes(2);
+    fog.params[0] = 1e-3;
+    bind(stdPlugin);
+    expect(effect.setFloat4).toHaveBeenCalledTimes(8);
   });
 
   it("preserves unclipped HDR display-encoded RGB past Babylon applyImageProcessing on PBR terrain in hdr-gpu", () => {

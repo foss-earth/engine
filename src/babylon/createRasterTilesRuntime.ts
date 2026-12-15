@@ -63,6 +63,7 @@ import {
   setTerrainHillshadeEnabled,
   TERRAIN_HILLSHADE_ID,
 } from "./imagery/terrainHillshadePlugin.js";
+import { noteTerrainSnowMaterial } from "./imagery/terrainSnowPlugin.js";
 import type { CoastlineRuntime } from "./imagery/coastlineTexture.js";
 import { readImageryView, imageryViewChanged } from "./imagery/imageryView.js";
 import type { ImageryView } from "../terrain/imagery/imageryGeometry.js";
@@ -523,6 +524,8 @@ function createTileRecord(
   const oceanPlugin = new OceanSurfaceMaterialPlugin(material);
   // Opt-in cached USGSHydroCached transparent PNG overlay (priority 250; off by default).
   const hydroPlugin = attachHydroOverlayPlugin(material);
+  // Opt-in snow cover (priority 255; off by default, joins only once turned on).
+  noteTerrainSnowMaterial(material);
   // Opt-in cartographic NW terrain hillshade (priority 275; off by default).
   attachTerrainHillshade(material);
   // Shows the tile's imagery under the scene's terrain light, when a sky model sets one.

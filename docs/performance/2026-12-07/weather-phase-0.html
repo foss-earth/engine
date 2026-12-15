@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Weather plan Phase 0: performance debt (2026-12-07) — FOSS Earth</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #ffffff;
+      --fg: #182026;
+      --muted: #5c6b7a;
+      --border: #d8e1e8;
+      --surface: #f5f8fa;
+      --accent: #0b66c3;
+      --code-bg: #eef1f4;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f1419;
+        --fg: #e6edf3;
+        --muted: #8b949e;
+        --border: #30363d;
+        --surface: #161b22;
+        --accent: #58a6ff;
+        --code-bg: #21262d;
+      }
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      line-height: 1.65;
+      max-width: 52rem;
+      margin: 0 auto;
+      padding: 2rem 1.25rem 4rem;
+    }
+    h1, h2, h3 { line-height: 1.25; margin-top: 2rem; }
+    h1 { margin-top: 0; font-size: 2rem; border-bottom: 1px solid var(--border); padding-bottom: 0.6rem; }
+    h2 { font-size: 1.3rem; border-bottom: 1px solid var(--border); padding-bottom: 0.3rem; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.9em;
+      background: var(--code-bg);
+      padding: 0.12em 0.35em;
+      border-radius: 4px;
+    }
+    pre {
+      background: var(--code-bg);
+      padding: 0.8rem 1rem;
+      border-radius: 6px;
+      overflow-x: auto;
+      font-size: 0.85rem;
+      line-height: 1.45;
+    }
+    pre code { background: none; padding: 0; font-size: 1em; }
+    .meta { color: var(--muted); font-size: 0.92rem; margin-bottom: 1.5rem; }
+    .table-wrap { overflow-x: auto; margin: 1.25rem 0; }
+    table { border-collapse: collapse; margin: 0; font-size: 0.94rem; }
+    th, td { border: 1px solid var(--border); padding: 0.55rem 0.7rem; text-align: left; vertical-align: top; }
+    th { background: var(--surface); }
+    td.num, th.num { text-align: right; white-space: nowrap; }
+  </style>
+</head>
+<body>
+  <h1>Weather plan Phase 0: performance debt</h1>
+  <p class="meta">Measurement record · 2026-12-07 / 2026-12-08 · Apple M5 (fanless, Apple Metal-3), Chrome WebGPU &amp; WebGL2 GPU
+    timings and Node/Vitest CPU measurements; phone timings remain handed off · Plan:
+    <a href="https://github.com/foss-earth/weather/blob/main/docs/proposals/weather-optimized-plan.html#phase-0">weather-optimized-plan.html §Phase 0</a></p>
+
+  <p>Phase 0 of the weather plan pays performance debt before any weather code. Its items are P1 to P5; E1 is the
+    measurement that decides the ones that need a GPU timing. Nothing here changes a default or the picture.</p>
+
+  <h2 id="p2">P2: coastline distance fields in a worker (done)</h2>
+  <p>The coastline store's Euclidean distance transforms ran on the page, 7 to 17 ms a rebuild
+    (<a href="https://github.com/foss-earth/research/blob/main/docs/proposals/research/weather-research.html#performance">research §10</a>),
+    each time the detail window moved or tiles arrived. They now run in a worker the host supplies. The store stays the owner: it rasterizes occupancy, posts one job at a time with its typed arrays
+    transferred, and adopts the reply between frames. Until a reply lands, reads use the previous field with the window
+    it was built for (<code>detailSdfWindow</code>), and the depth grid follows the published window.</p>
+  <ul>
+    <li><a href="https://github.com/foss-earth/engine/blob/main/src/terrain/coastline/coastlineSdfJob.ts">coastlineSdfJob.ts</a>:
+      the DOM-free job and runner interface.</li>
+    <li><a href="https://github.com/foss-earth/engine/blob/main/src/browser/coastlineSdfWorker.ts">browser/coastlineSdfWorker.ts</a>:
+      the worker kernel and the page-side runner.</li>
+    <li><a href="https://github.com/foss-earth/app/blob/main/src/app/coastlineSdf.worker.ts">app coastlineSdf.worker.ts</a>:
+      the app's worker realm, created on the first coastline rebuild, so inland and orbital sessions never start it.</li>
+  </ul>
+  <p>The first global field stays synchronous, so the first frame has one. Without a worker factory (Node, tests,
+    hosts without the app's policy), or after a worker error, the store computes on the page as before. Tests check
+    that the worker's global and detail fields, windows, depth windows and classification equal the page's,
+    byte for byte, at four views from 500 km down to 1 km near Cape Canaveral; that no worker starts in orbit or
+    inland; and that a failing worker falls back.</p>
+  <p>The new <code>map/coastline</code> frame-profiler section times what stays on the page in a frame: window moves,
+    rasterization and texture adoption.</p>
+
+  <h2 id="p1">P1: aerial perspective replaced with amortized phase-factored camera LUT (done)</h2>
+  <p>E1 desktop GPU profiling on Apple M5 (Chrome Metal-3) showed the 10-step <code>TERRAIN_AERIAL_PERSPECTIVE</code>
+    fragment ray march costing <strong>+1.76 ms on WebGPU</strong> and <strong>+2.26 ms on WebGL2</strong> — more than
+    3× the 0.5 ms P1 threshold and more than 3× the entire desktop weather GPU budget. Rather than cutting march steps
+    (which degrades accuracy), the fragment shader now samples the already-verified Candidate D phase-factored camera
+    LUT (<code>AERIAL_CAMERA_LUT_LAYOUT</code> in <code>@foss-earth/sky</code>): 7 bilinear fetches from an RGBA16F
+    texture (32×448 = 112 KiB in flight; 32×1792 = 448 KiB above 10 km), rebuilt on CPU only on atmosphere change,
+    tier flip, &gt; 0.25° sun elevation change, or altitude change &gt; <code>max(50 m, 2% · alt)</code> (and skipped
+    in vacuum orbit &gt; 100 km via analytic ray sliding), updating the GPU texture in place with zero per-frame allocations.</p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Candidate</th><th class="num">Max transmittance error</th><th class="num">Max display in-scatter error</th><th>Notes</th></tr></thead>
+      <tbody>
+        <tr><td>4-step march</td><td class="num">0.0210</td><td class="num">0.1078</td><td>5× the 10-step error</td></tr>
+        <tr><td>6-step march</td><td class="num">0.0012</td><td class="num">0.0540</td><td>2.5× the 10-step error</td></tr>
+        <tr><td>8-step march</td><td class="num">0.0013</td><td class="num">0.0320</td><td>1.5× the 10-step error</td></tr>
+        <tr><td>10-step march (previous)</td><td class="num">0.0026</td><td class="num">0.0216</td><td>+1.76 ms WebGPU / +2.26 ms WebGL2 globe GPU</td></tr>
+        <tr><td><strong>Candidate D phase-factored camera LUT (deployed)</strong></td><td class="num">0.0131</td><td class="num">0.0204</td><td>0 per-pixel loops; +0.66 ms WebGPU / +0.68 ms WebGL2 globe GPU; 112 KiB flight / 448 KiB orbit</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="e1">E1: desktop GPU measurements (Apple M5, Metal-3)</h2>
+  <p>Measured in Chrome via <code>0sfs/fly/scripts/profile-flight.mjs --seconds=8 --settle=4</code> (default inland flight,
+    60 fps, 479 frames per run, 0 console/shader errors). Phone timings remain handed off per
+    <a href="https://github.com/0SFS/fly/blob/main/docs/benchmark-routes.html#e1">benchmark-routes.html</a>.</p>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Configuration</th>
+          <th class="num">WebGPU globe GPU mean (p95)</th>
+          <th class="num">WebGL2 globe GPU mean (p95)</th>
+          <th class="num">Sky CPU mean (WebGPU / WebGL2)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Baseline (10-step aerial march, mean of 2 runs)</td>
+          <td class="num">2.505 ms (4.846 ms)</td>
+          <td class="num">4.106 ms (6.835 ms)</td>
+          <td class="num">0.652 / 0.314 ms</td>
+        </tr>
+        <tr>
+          <td>Aerial perspective off (<code>sky.atmosphere.aerialPerspective=off</code>)</td>
+          <td class="num">0.749 ms (1.213 ms)</td>
+          <td class="num">1.849 ms (2.750 ms)</td>
+          <td class="num">0.630 / 0.311 ms</td>
+        </tr>
+        <tr>
+          <td><strong>P1 deployed (Candidate D camera LUT)</strong></td>
+          <td class="num"><strong>1.410 ms (3.624 ms)</strong></td>
+          <td class="num"><strong>2.530 ms (4.359 ms)</strong></td>
+          <td class="num">0.671 / 0.331 ms</td>
+        </tr>
+        <tr>
+          <td><strong>P1 savings vs 10-step march</strong></td>
+          <td class="num"><strong>−1.095 ms (−44%)</strong></td>
+          <td class="num"><strong>−1.576 ms (−38%)</strong></td>
+          <td class="num">unchanged</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="e2-e3">Phases 3–6: desktop GPU measurements (Snow, Fog, E2 Clouds, E3 Precipitation)</h2>
+  <p>Measured on the same Apple M5 (Chrome Metal-3, 1280×720, 60 fps, autopilot engaged so pitch/heading/altitude match
+    across runs, 299–300 frames per 5 s window, 0 console/shader errors or warnings) against a synthetic live Open-Meteo
+    profile (4.5 km visibility, 0.30 m snow depth, two cloud decks at 78% and 50% cover, 8 mm/h precipitation = 1,500
+    drops). Deltas are reported against the matched-wind <code>base</code> run (<code>weather.mode=live</code>, all visual
+    effects off). Cloud shells (<code>createCloudLayers.ts</code>) and precipitation (<code>createPrecipitation.ts</code>)
+    are hosted in <code>@foss-earth/sky</code> rather than a separate <code>@foss-earth/weather/babylon</code> entry so
+    <code>@foss-earth/weather</code> stays Babylon-free and shares sky lighting, exposure encoding, and horizon colour directly.</p>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Scenario</th>
+          <th class="num">WebGPU globe GPU mean (p95)</th>
+          <th class="num">WebGPU Δ vs base</th>
+          <th class="num">WebGL2 globe GPU mean (p95)</th>
+          <th class="num">WebGL2 Δ vs base</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>off</code> (<code>weather.mode=manual</code>, all effects off)</td>
+          <td class="num">1.580 ms (1.699 ms)</td>
+          <td class="num">—</td>
+          <td class="num">3.144 ms (4.252 ms)</td>
+          <td class="num">—</td>
+        </tr>
+        <tr>
+          <td><code>base</code> (<code>weather.mode=live</code>, all visual effects off)</td>
+          <td class="num">1.538 ms (1.554 ms)</td>
+          <td class="num">0.000 ms</td>
+          <td class="num">2.994 ms (3.129 ms)</td>
+          <td class="num">0.000 ms</td>
+        </tr>
+        <tr>
+          <td><code>fog</code> (Phase 4: 4.5 km height fog + fragment sky-dome fog)</td>
+          <td class="num">1.564 ms (1.586 ms)</td>
+          <td class="num">+0.026 ms</td>
+          <td class="num">3.044 ms (3.212 ms)</td>
+          <td class="num">+0.050 ms</td>
+        </tr>
+        <tr>
+          <td><code>precip</code> (Phase 6 / E3: 1,500 rain streaks, 8 mm/h)</td>
+          <td class="num">1.528 ms (1.583 ms)</td>
+          <td class="num">−0.010 ms (p95 +0.029 ms)</td>
+          <td class="num">3.168 ms (3.549 ms)</td>
+          <td class="num">+0.174 ms</td>
+        </tr>
+        <tr>
+          <td><code>snow</code> (Phase 3: 5×5 snow grid + procedural noise)</td>
+          <td class="num">1.865 ms (2.462 ms)</td>
+          <td class="num">+0.327 ms</td>
+          <td class="num">3.304 ms (3.894 ms)</td>
+          <td class="num">+0.310 ms</td>
+        </tr>
+        <tr>
+          <td><code>clouds</code> (Phase 5 / E2: 2 curved decks, 2-tap baked-gradient shader)</td>
+          <td class="num">1.914 ms (1.940 ms)</td>
+          <td class="num">+0.376 ms</td>
+          <td class="num">3.359 ms (3.583 ms)</td>
+          <td class="num">+0.365 ms</td>
+        </tr>
+        <tr>
+          <td><strong><code>all</code> (snow + fog + 2 cloud decks + 1,500 rain streaks)</strong></td>
+          <td class="num"><strong>2.126 ms (2.146 ms)</strong></td>
+          <td class="num"><strong>+0.588 ms</strong></td>
+          <td class="num"><strong>3.641 ms (3.816 ms)</strong></td>
+          <td class="num"><strong>+0.647 ms</strong></td>
+        </tr>
+        <tr>
+          <td><strong><code>snowfall</code> (snow + 2 cloud decks + 1,500 snowflakes)</strong></td>
+          <td class="num"><strong>2.173 ms (2.161 ms)</strong></td>
+          <td class="num"><strong>+0.635 ms</strong></td>
+          <td class="num">—</td>
+          <td class="num">—</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p>Even with every Phase 3–6 visual effect enabled simultaneously, desktop globe GPU time stays
+    <strong>0.38 ms faster on WebGPU</strong> (2.126 ms vs 2.505 ms) and <strong>0.47 ms faster on WebGL2</strong>
+    (3.641 ms vs 4.106 ms) than the pre-P1 clear-sky baseline. Note that with all weather toggles off (the default),
+    no snow/fog/cloud/precipitation shaders, meshes, or textures are created. Phone measurements for E1–E4 remain
+    handed off to device testing.</p>
+
+  <h2 id="p3-p5">P3 to P5</h2>
+  <ul>
+    <li><strong>P3, ocean.</strong> No change: the surface ocean stays the default on every device. E1 compares it with
+      Flat on a phone; any phone default is a separate decision.</li>
+    <li><strong>P4, per-tile uniforms.</strong> Deferred. WebGL2 <code>--gl-counts</code> on M5 measured 1,145 GL calls
+      (128 draws, 638 <code>uniform*</code>) without UBO vs 1,055 calls (128 draws, 132 <code>uniform*</code>, 102 UBO
+      uploads / 225 KB) with UBO. Since the <a href="orbit-cpu-gpu-optimization.html">orbit optimization</a>, a tile's
+      steady bind writes only eye-relative values.</li>
+    <li><strong>P5, physics allocations.</strong> No change. The two states at
+      <a href="https://github.com/0SFS/fly/blob/main/src/flight/physics/acceptedStepHost.ts">acceptedStepHost.ts</a>
+      escape into the previous state and the snapshot, so reusing them would need copies that cost what they save.</li>
+  </ul>
+</body>
+</html>

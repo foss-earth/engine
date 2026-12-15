@@ -87,7 +87,7 @@ export interface GlobeRuntimeOptions {
   scene: Scene;
   scheduler: BorrowedGlobeScheduler;
   frameProfile: FrameProfileSession;
-  lifecycle: Pick<BabylonRendererLifecycle, "getDeviceGeneration" | "onDeviceLost" | "onDeviceRestored">;
+  lifecycle: Pick<BabylonRendererLifecycle, "getDeviceGeneration" | "onDeviceLost" | "onDeviceRestored"> & Partial<Pick<BabylonRendererLifecycle, "motion">>;
   settings: SettingsRegistry;
   clock: GlobeRuntimeClock;
   platform: GlobeRuntimePlatform;

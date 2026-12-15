@@ -15,7 +15,7 @@ import {
 } from "@babylonjs/core";
 import { isMaterialOfClass } from "./terrainLightPlugin.js";
 
-export const TERRAIN_HILLSHADE_ID = "map.terrain.hillshade";
+export { TERRAIN_HILLSHADE_ID } from "../../settings/catalogue/terrainHillshade.js";
 const PLUGIN_NAME = "TerrainHillshade";
 const DEFAULT_STRENGTH = 0.34;
 
