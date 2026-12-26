@@ -1,6 +1,6 @@
 import { describeGoogleTileFailure, readGoogleTileHttpFailure, type GoogleTileHttpFailure } from "../browser/describeGoogleTileFailure.js";
 import { measureMapResponse } from "../browser/mapDownloadMeter.js";
-import { Frustum, Matrix, Plane, Vector3, type Scene, type TransformNode } from "@babylonjs/core";
+import { Frustum, Matrix, Plane, Vector3, type AbstractMesh, type Scene, type TransformNode } from "@babylonjs/core";
 import type { Tile, TilesRendererBase, TilesRendererBaseEventMap } from "3d-tiles-renderer/core";
 import type { GoogleCloudAuthPlugin } from "3d-tiles-renderer/core/plugins";
 import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
@@ -557,7 +557,10 @@ interface GoogleTilesRendererWithParsing extends GoogleTilesRenderer {
 }
 
 /** A parsed tile must remain unavailable to REPLACE traversal until it can draw. */
-function prepareDrawableTiles(tiles: GoogleTilesRenderer, signal: AbortSignal, ports: Pick<GoogleTilesRuntimeOptions, "whenMeshesReady" | "combineSignals">, work: ReturnType<typeof createNativeMapSettlement>): void {
+function prepareDrawableTiles(
+  tiles: GoogleTilesRenderer, signal: AbortSignal, ports: Pick<GoogleTilesRuntimeOptions, "whenMeshesReady" | "combineSignals">,
+  work: ReturnType<typeof createNativeMapSettlement>, prepare: (tile: Tile, model: TransformNode) => AbstractMesh[],
+): void {
   const renderer = tiles as GoogleTilesRendererWithParsing;
   const parseTile = renderer.parseTile.bind(renderer);
   renderer.parseTile = (buffer, tile, extension, uri, tileSignal) => work.run(async () => {
@@ -566,7 +569,7 @@ function prepareDrawableTiles(tiles: GoogleTilesRenderer, signal: AbortSignal, p
     if (!model || tileSignal.aborted || signal.aborted) return;
     // The adapter keeps the model disabled. Resolving parse marks the tile
     // LOADED and allows its parent to disappear on the next traversal.
-    await ports.whenMeshesReady(model.getChildMeshes(), { signal: ports.combineSignals([tileSignal, signal]) });
+    await ports.whenMeshesReady(prepare(tile, model), { signal: ports.combineSignals([tileSignal, signal]) });
   });
 }
 
@@ -1135,7 +1138,7 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
       const material = mesh.material;
       if (!material) continue;
       // Never attach OceanSurfaceMaterialPlugin lazily after first draw: all Google tile
-      // materials attach it in one fixed order in handleLoadModel so their UBO layouts match.
+      // materials attach it in one fixed order before compilation so their UBO layouts match.
       const plugin = getOceanSurfacePlugin(material);
       if (plugin?.setOceanMode(mode, mode !== "land" ? GOOGLE_OCEAN_COLOR : undefined)) changed = true;
     }
@@ -1334,7 +1337,37 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
 
   setupCleanup.push(() => { oceanMask?.dispose(); oceanLoader?.dispose(); loadedModels.clear(); });
 
-  prepareDrawableTiles(tiles, drawableLifetime.signal, options, work);
+  // Material plugins invalidate Babylon's draw cache and can start a new
+  // shader compile. Install them while the parent still covers this tile.
+  const preparedModes = new WeakMap<TransformNode, OceanSurfaceMode>();
+  const prepareModel = (tile: Tile, model: TransformNode, mode: OceanSurfaceMode) => {
+    const meshes = model.getChildMeshes();
+    for (const mesh of meshes) {
+      mesh.metadata = { ...mesh.metadata, googleGeometricErrorMeters: tile.geometricError };
+      // Attach OceanSurface unconditionally in fixed order (250 < TerrainLight 300 < TerrainRegionHighlight 400)
+      // when ocean support is wired, so land, coastal, and ocean tiles share an identical UBO layout and shader cache key.
+      if (mesh.material && (options.coastline || options.createTerrainLoader)) {
+        const oceanPlugin = attachOceanSurfacePlugin(mesh.material);
+        if (mode !== "land") oceanPlugin?.setOceanMode(mode, GOOGLE_OCEAN_COLOR);
+      }
+      // Snow (255, off by default) joins only once turned on.
+      if (mesh.material) noteTerrainSnowMaterial(mesh.material);
+      // Attach WorldRasterOverlay (260) and TerrainHillshade (275) unconditionally in fixed order
+      // (250 OceanSurface < 260 WorldRasterOverlay < 275 TerrainHillshade < 300 TerrainLight < 400 TerrainRegionHighlight).
+      if (mesh.material) attachWorldRasterOverlayPlugin(mesh.material);
+      if (mesh.material) attachTerrainHillshade(mesh.material);
+      // A tile whose material comes unlit is shown under the sky's light on the ground, as 2D imagery is.
+      if (mesh.material) options.lighting.followTerrainLight(mesh.material);
+      // Its surface inside a shown aircraft region is tinted red.
+      if (mesh.material) attachTerrainRegionHighlight(mesh.material);
+    }
+    return meshes;
+  };
+  prepareDrawableTiles(tiles, drawableLifetime.signal, options, work, (tile, model) => {
+    const mode = classifyTile(tile, false).mode;
+    preparedModes.set(model, mode);
+    return prepareModel(tile, model, mode);
+  });
   cacheNativeViewMeasurement(tiles, scene);
   applyOceanViewError(tiles, scene, oceanEnabled, classifyTile);
   const filterStandIns = createStandInFilter(tiles, scene, tile => isOceanTile(tile, false));
@@ -1507,25 +1540,11 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
     if (disposed) return;
     if (event.tile && event.scene) loadedModels.set(event.tile, event.scene);
     const mode = event.tile ? classifyTile(event.tile, false).mode : "land";
-    for (const mesh of event.scene.getChildMeshes()) {
-      mesh.metadata = { ...mesh.metadata, googleGeometricErrorMeters: event.tile.geometricError };
-      // Attach OceanSurface unconditionally in fixed order (250 < TerrainLight 300 < TerrainRegionHighlight 400)
-      // when ocean support is wired, so land, coastal, and ocean tiles share an identical UBO layout and shader cache key.
-      if (mesh.material && (options.coastline || options.createTerrainLoader)) {
-        const oceanPlugin = attachOceanSurfacePlugin(mesh.material);
-        if (mode !== "land") oceanPlugin?.setOceanMode(mode, GOOGLE_OCEAN_COLOR);
-      }
-      // Snow (255, off by default) joins only once turned on.
-      if (mesh.material) noteTerrainSnowMaterial(mesh.material);
-      // Attach WorldRasterOverlay (260) and TerrainHillshade (275) unconditionally in fixed order
-      // (250 OceanSurface < 260 WorldRasterOverlay < 275 TerrainHillshade < 300 TerrainLight < 400 TerrainRegionHighlight).
-      if (mesh.material) attachWorldRasterOverlayPlugin(mesh.material);
-      if (mesh.material) attachTerrainHillshade(mesh.material);
-      // A tile whose material comes unlit is shown under the sky's light on the ground, as 2D imagery is.
-      if (mesh.material) options.lighting.followTerrainLight(mesh.material);
-      // Its surface inside a shown aircraft region is tinted red.
-      if (mesh.material) attachTerrainRegionHighlight(mesh.material);
-    }
+    const prepared = preparedModes.get(event.scene);
+    // Adapters may also publish an already constructed model directly.
+    if (prepared === undefined) prepareModel(event.tile, event.scene, mode);
+    else if (prepared !== mode) syncModelOcean(event.scene, mode);
+    preparedModes.delete(event.scene);
     options.onSurfaceChange?.("loading");
   };
   const handleDisposeModel = (event: { tile?: Tile }): void => {

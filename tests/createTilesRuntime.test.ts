@@ -1,4 +1,4 @@
-import { Matrix, Vector3, Viewport, type Scene } from "@babylonjs/core";
+import { Matrix, MeshBuilder, NullEngine, PBRMaterial, Scene, TransformNode, Vector3, Viewport } from "@babylonjs/core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("3d-tiles-renderer/babylonjs", () => ({
@@ -55,6 +55,37 @@ function createGoogleTilesRuntime(options: Partial<GoogleTilesRuntimeOptions> & 
 }
 
 describe("Google drawable tile publication", () => {
+  it("checks the final terrain material before a replacement tile can retire its parent", async () => {
+    const engine = new NullEngine();
+    const scene = new Scene(engine);
+    const model = new TransformNode("hidden tile", scene);
+    model.setEnabled(false);
+    const mesh = MeshBuilder.CreatePlane("tile", {}, scene);
+    mesh.parent = model;
+    mesh.material = new PBRMaterial("tile", scene);
+    const tile = { geometricError: 1, engineData: { scene: model } };
+    const followTerrainLight = vi.fn(() => true);
+    const runtime = createGoogleTilesRuntime({
+      scene, apiKey: "test", lighting: { followTerrainLight },
+      whenMeshesReady: async meshes => {
+        expect(meshes[0]).toBe(mesh);
+        expect(mesh.isEnabled()).toBe(false);
+        expect(followTerrainLight).toHaveBeenCalledWith(mesh.material);
+        for (const name of ["WorldRasterOverlay", "TerrainHillshade", "TerrainRegionHighlight"]) {
+          expect(mesh.material?.pluginManager?.getPlugin(name)).toBeTruthy();
+        }
+      },
+    });
+    try {
+      const renderer = runtime.tiles as unknown as {
+        parseTile(buffer: ArrayBuffer, parsedTile: typeof tile, extension: string, uri: string, signal: AbortSignal): Promise<void>;
+      };
+      await renderer.parseTile(new ArrayBuffer(0), tile, "glb", "test.glb", new AbortController().signal);
+      runtime.tiles.dispatchEvent({ type: "load-model", scene: model, tile } as never);
+      expect(followTerrainLight).toHaveBeenCalledOnce();
+    } finally { runtime.dispose(); scene.dispose(); engine.dispose(); }
+  });
+
   const setup = () => {
     const ready = [false, false];
     const meshes = ready.map((_value, index) => ({ isDisposed: () => false, isReady: () => ready[index], subMeshes: [] }));

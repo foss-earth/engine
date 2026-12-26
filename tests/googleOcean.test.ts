@@ -668,7 +668,9 @@ describe("createGoogleTilesRuntime procedural ocean integration", () => {
       env.mock.dispatch({ type: "load-model", tile: seaTile, scene: { getChildMeshes: () => [{ metadata: {}, material: seaMat }] } });
       env.mock.dispatch({ type: "load-model", tile: landTile, scene: { getChildMeshes: () => [{ metadata: {}, material: landMat }] } });
       const pluginNames = (m: PBRMaterial) => (m.pluginManager as unknown as { _plugins: Array<{ name: string }> })._plugins.map(p => p.name);
-      expect(pluginNames(seaMat).slice(-3)).toEqual(["OceanSurface", "TerrainLight", "TerrainRegionHighlight"]);
+      expect(pluginNames(seaMat).slice(-5)).toEqual([
+        "OceanSurface", "WorldRasterOverlay", "TerrainHillshade", "TerrainLight", "TerrainRegionHighlight",
+      ]);
       expect(pluginNames(landMat)).toEqual(pluginNames(seaMat));
       expect(getOceanSurfacePlugin(seaMat)?.isSea()).toBe(false);
       expect(getOceanSurfacePlugin(landMat)?.isSea()).toBe(false);
