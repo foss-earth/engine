@@ -1,4 +1,4 @@
-import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { normalizeOrbitInvertSettings, ORBIT_INVERT_PARAMETER_IDS, type OrbitInvertSettings } from "../input/orbitInvertSettings.js";
 
 /** Shared with gamepad orbit; reads the registry's cached values, cheap on every input frame. */

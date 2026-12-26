@@ -1,7 +1,7 @@
 import { oneFingerClickSvgRaw, mouseLeftButtonSvgRaw, mouseRightButtonSvgRaw, mouseScrollWheelSvgRaw, trackpadPinchSvgRaw, trackpadSwipeSvgRaw, trackpadTouchSvgRaw } from "./gestureArtwork.js";
 import type { GlobeInputSensitivitySettings } from "../view.js";
-import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
-import type { checkChoice, createChoiceGroup } from "@g-ai/3d-ui/browser";
+import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
+import type { checkChoice, createChoiceGroup } from "@g-ai/tabs-ui/browser";
 import {
   loadInputModePreference,
   loadInputSensitivityPreference,
@@ -37,7 +37,7 @@ export interface InputModeHudOptions {
   ui: {
     createChoiceGroup: typeof createChoiceGroup;
     checkChoice: typeof checkChoice;
-    /** @g-ai/3d-ui's attachParameterReset: a reset on the Pointer choice and on each sensitivity field, shown while it differs from its default. */
+    /** @g-ai/tabs-ui's attachParameterReset: a reset on the Pointer choice and on each sensitivity field, shown while it differs from its default. */
     attachParameterReset?(settings: SettingsRegistry, document: Document, widget: HTMLElement, id: string, options?: { name?: string }): { destroy(): void };
   };
   /** Offer "Debug wheel events", which logs each wheel event's reading; for a host's developer pages. */

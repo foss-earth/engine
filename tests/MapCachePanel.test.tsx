@@ -5,7 +5,7 @@ import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import { MapCachePanel, type MapCachePanelProps } from "../src/react.js";
 import type { MapCacheSnapshot } from "../src/browser/mapCache.js";
 import { createMapCachePresentationPolicy, MAP_CACHE_PRESENTATION_PARAMETERS } from "../src/settings/index.js";
-import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
+import { createSettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { createManagedMapCacheFixture, createMapCachePresentationHost } from "../fixtures/composition/mapCacheHost.js";
 
 const empty: MapCacheSnapshot = { available: true, entries: [], bytes: 0, maxBytes: 65536, hits: 0, browserRequests: [] };

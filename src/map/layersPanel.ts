@@ -1,4 +1,4 @@
-import type { ParameterValue, SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { ParameterValue, SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { TERRAIN_HILLSHADE_ID } from "../settings/catalogue/terrainHillshade.js";
 import { RASTER_OVERLAY_PROVIDERS, RASTER_OVERLAY_SETTING_IDS } from "./rasterOverlays.js";
 import { resolveVectorProvider, VECTOR_PROVIDERS } from "../vector/tilejson.js";

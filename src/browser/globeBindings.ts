@@ -4,7 +4,7 @@ import type { ImageSessionBroker } from "@foss-earth/images";
 import { createCanvasRgbaSurface, type ImageTransferLimits } from "@foss-earth/images/browser";
 import { checkUntilSettled, type ReadinessPolicy, type ReadinessTimers } from "@foss-earth/renderer";
 import { whenMeshesReady, type RendererSelection, type createNativeImageResources } from "@foss-earth/renderer/babylon";
-import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { createTerrainTileLoader, type TerrainLoaderLimits } from "../terrain/terrainLoader.js";
 import { createTerrainImageDecodeLimits, loadGlobeAnchorRotationPreference, saveGlobeAnchorRotationPreference } from "../settings/index.js";
 import { createBoundedMapTextureLoader } from "../babylon/imagery/boundedMapTextureLoader.js";
@@ -26,6 +26,7 @@ import { createVectorDecodeWorkers } from "./vectorDecodeWorkers.js";
 import type { VectorDecodeWorkerPort } from "./vectorDecodeWorkerProtocol.js";
 import { createBoundedAtlasImageryLoader, type BoundedAtlasImageryLoaderOptions } from "./boundedAtlasImageryLoader.js";
 import type { createMapCache } from "./mapCache.js";
+import { openTileSwap, type TilePayloadHost } from "./tilePayloadCache.js";
 import { measureMapResponse } from "./mapDownloadMeter.js";
 import { latestResourceTiming } from "./describeGoogleTileFailure.js";
 
@@ -99,6 +100,12 @@ export async function loadBrowserGlobeGoogleProviders(): Promise<BrowserGlobeGoo
 /** No renderer, scene, broker, scheduler/profile/lifecycle or Sky is created here. */
 export function createBrowserGlobeBindings(options: BrowserGlobeBindingOptions) {
   const { realm, cache, broker, native, scene, renderer, settings, lighting } = options;
+  const payloadHost: TilePayloadHost & Pick<GlobeRuntimeClock, "after"> = {
+    Response: realm.Response, now: () => realm.window.Date.now(),
+    after: (callback, delay) => options.clock.after(callback, delay),
+    CompressionStream: realm.window.CompressionStream, DecompressionStream: realm.window.DecompressionStream,
+    openSwap: () => openTileSwap(realm.window.caches, () => realm.window.crypto.randomUUID()),
+  };
   if (scene.getEngine() !== renderer.engine) throw new Error("Browser globe bindings require the host's supplied scene/device.");
   let disposed = false;
   const operations = new Set<Promise<unknown>>(), terrain = new Set<ReturnType<typeof createTerrainTileLoader<Blob, AbortSignal>>>();
@@ -170,7 +177,7 @@ export function createBrowserGlobeBindings(options: BrowserGlobeBindingOptions) 
       maxTextureSide: () => renderer.engine.getCaps().maxTextureSize, whenReady });
     const caps = renderer.engine.getCaps();
     const mapPorts: GlobeMapPorts = {
-      setCacheLimits: limits => cache.setLimits(limits),
+      setCacheLimits: limits => cache.setLimits(limits, payloadHost),
       fetchSentinel: (url, init) => realm.window.fetch(url, init as RequestInit | undefined),
       createCoastlineSdfRunner: options.createCoastlineWorker ? () => createCoastlineSdfWorkerRunner(() => options.createCoastlineWorker?.() ?? null) : undefined,
       raster: {
@@ -204,7 +211,9 @@ export function createBrowserGlobeBindings(options: BrowserGlobeBindingOptions) 
             decode: (blob, request) => track(terrainWorkers ? terrainWorkers.decode(blob, onPage, { priority: request.prioritize ? 1 : 0, signal: request.signal }) : onPage(blob)),
             ports: { createAbortController: () => new realm.AbortController(),
               requestSignal: (signal, timeoutMs) => realm.AbortSignal.any([signal, realm.AbortSignal.timeout(timeoutMs)]),
-              fetchTile: (url, signal) => track(cache.fetch(url, { signal, mode: "cors" })), byteLength: blob => blob.size },
+              fetchTile: (url, signal) => track(cache.fetch(url, { signal, mode: "cors" }).then(response => ({
+                ok: response.ok, status: response.status, blob: () => response.blob(), sessionBody: cache.sessionBody(response),
+              }))), byteLength: blob => blob.size },
           });
           terrain.add(actual);
           return { ...actual, load: (...args) => track(actual.load(...args)), loadPatch: (...args) => track(actual.loadPatch(...args)) };
@@ -216,7 +225,7 @@ export function createBrowserGlobeBindings(options: BrowserGlobeBindingOptions) 
         ready: () => options.googleProviders.ready?.() ?? null,
         createAbortController: () => new realm.AbortController(), combineSignals: signals => realm.AbortSignal.any([...signals]),
         whenMeshesReady: (meshes, readyOptions = {}) => track(whenMeshesReady(meshes, { ...readyOptions, timers: options.timers, readinessPolicy: options.readinessPolicy })),
-        lighting, responseRealm: { Response: realm.Response, TransformStream: realm.TransformStream },
+        lighting, responseRealm: { Response: realm.Response, TransformStream: realm.TransformStream, payloadHost },
         recordMapRequest: url => cache.recordBrowserRequest(url),
         resourceTiming: url => latestResourceTiming(url, realm.performance.getEntriesByType("resource")),
         online: () => realm.window.navigator.onLine, origin: () => realm.window.location.origin, log: options.log,

@@ -1,4 +1,4 @@
-import type { ParameterSpec, SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { ParameterSpec, SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import type { WasmTierPreference } from "../../browser/terrainWasmDecoder.js";
 
 export const WASM_TIER_ID = "wasm.tier";

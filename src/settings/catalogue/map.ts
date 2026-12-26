@@ -6,7 +6,7 @@ import {
   RASTER_DETAIL_ENVELOPE,
   RASTER_DETAIL_STEP,
 } from "../../terrain/mapDetailPolicy.js";
-import type { ParameterSpec } from "@g-ai/3d-ui/settings";
+import type { ParameterSpec } from "@g-ai/tabs-ui/settings";
 
 /** Tab id for the globe's Basemap tab (rendered in the UI as `"Basemap"`). */
 export const BASEMAP_TAB = "basemap";

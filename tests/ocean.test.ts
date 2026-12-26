@@ -162,6 +162,20 @@ describe("ocean classification and grid flattening", () => {
     expect(sampleTerrainGrid(patchedCoastal, 3.8, 10.5)).toBe(100);
   });
 
+  it("preserves the coast classification when the full grid is gone", () => {
+    const coastal = makeGrid(5, 3, 10, 8, (col) => (col < 4 ? -3000 : 100));
+    const sea = makeGrid(5, 2, 10, 8, -3000);
+    // Simulate collection deterministically, without relying on when the test VM runs GC.
+    vi.stubGlobal("WeakRef", class { deref() { return undefined; } });
+    try {
+      const coastBand = neighborBand(coastal, 1, 0, 1)![0];
+      const seaBand = neighborBand(sea, -1, 0, 1)![0];
+      expect(neighborBandSource(coastBand)).toBeUndefined();
+      expect(oceanPatch({ ...sea, neighbors: [coastBand] }).neighbors![0].heights[0]).toBe(-3000);
+      expect(oceanPatch({ ...coastal, neighbors: [seaBand] }).neighbors![0].heights[0]).toBe(0);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it("computes regionLevel with 1-px bilinear margin and rejects sub-pixel coarse mixed grids", () => {
     const sea = makeGrid(4, 2, 6, 16, 0);
     expect(regionLevel(sea, { z: 4, x: 2, y: 6 })).toBe(0);

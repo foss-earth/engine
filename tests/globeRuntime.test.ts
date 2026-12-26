@@ -7,7 +7,7 @@ import { createBorrowedRuntimeAuthority } from "../src/babylon/borrowedRuntimeAu
 import { createTerrainPerformanceCapture } from "../src/terrain/terrainPerformanceCapture.js";
 import { TransformNode, Color3, Mesh, Vector3, StandardMaterial, type Scene } from "@babylonjs/core";
 import type { GlobeRuntimeOptions } from "../src/babylon/globeRuntimePorts.js";
-import { createParameterControl } from "@g-ai/3d-ui/browser";
+import { createParameterControl } from "@g-ai/tabs-ui/browser";
 import { ANCHOR_FALLBACK_MESSAGES, NAVIGATION_ANCHOR_SETTING_IDS, SHOW_COMPASS_CENTER_ID, SHOW_NAVIGATION_ANCHORS_ID } from "../src/input/navigationAnchors.js";
 import { ecefToGeodetic } from "../src/camera/cameraMath.js";
 import type { NavigationAnchorService } from "../src/babylon/navigationAnchorService.js";

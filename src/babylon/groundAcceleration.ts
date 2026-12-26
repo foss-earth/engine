@@ -71,8 +71,10 @@ export interface GroundAccelerationOptions {
   loadQueryCore?(): Promise<GroundPageCore>;
 }
 export interface GroundAcceleration {
-  /** Uses Babylon for every unsupported/unready mesh and retains scene-order ties. */
-  pick(scene: Scene, ray: Ray, predicate: (mesh: AbstractMesh) => boolean): PickingInfo | null;
+  /** Uses Babylon for every unsupported/unready mesh and retains scene-order ties. The optional set is a conservative,
+   * per-query subset; it must include every mesh the predicate could accept. `candidateOrder` preserves scene-order ties
+   * when the set is populated in spatial-index order. */
+  pick(scene: Scene, ray: Ray, predicate: (mesh: AbstractMesh) => boolean, candidates?: ReadonlySet<AbstractMesh>, candidateOrder?: ReadonlyMap<AbstractMesh, number>): PickingInfo | null;
   status(): GroundAccelerationStatus;
   dispose(): void;
 }
@@ -97,6 +99,8 @@ export function createGroundAcceleration(options: GroundAccelerationOptions): Gr
   // Every mismatch or rejection found here stays reported; the worker's reason is its latest result's.
   let parity: GroundAccelerationStatus["parity"] = compareFirstQueries ? "pending" : "not-run", workerReason: string | null = null;
   const skipped = new Set<AbstractMesh>(), localRay = new Ray(Vector3.Zero(), Vector3.Up(), 1);
+  let candidateSource: ReadonlySet<AbstractMesh> | null = null;
+  let candidateOrder = new Map<AbstractMesh, number>();
   const pageReasons = new Set<string>();
   const bytes = () => [...entries.values()].reduce((sum, entry) => sum + (entry.snapshot?.byteLength ?? 0), 0);
   let core: GroundPageCore | null = null, batch: GroundPageBatch | null = null, wasmQueries = 0;
@@ -289,12 +293,26 @@ export function createGroundAcceleration(options: GroundAccelerationOptions): Gr
     }
   }
   return {
-    pick(scene, ray, predicate) {
-      if (disposed || PickingCustomization.internalPickerForMesh) return scene.pickWithRay(ray, predicate, false);
+    pick(scene, ray, predicate, candidates, orderedCandidates) {
+      const eligible = candidates ? (mesh: AbstractMesh) => candidates.has(mesh) && predicate(mesh) : predicate;
+      if (disposed || PickingCustomization.internalPickerForMesh) return scene.pickWithRay(ray, eligible, false);
+      let order = candidateOrder as ReadonlyMap<AbstractMesh, number>;
+      if (orderedCandidates) {
+        order = orderedCandidates;
+        candidateSource = candidates ?? null;
+      } else if (candidates && candidates !== candidateSource) {
+        candidateSource = candidates;
+        candidateOrder = new Map();
+        let order = 0;
+        for (const mesh of candidates) candidateOrder.set(mesh, order++);
+      }
+      if (!orderedCandidates) order = candidateOrder;
       skipped.clear();
       let best: PickingInfo | null = null, bestIndex = Infinity, unanswered = false;
-      for (let index = 0; index < scene.meshes.length; index++) {
-        const mesh = scene.meshes[index];
+      let index = 0;
+      for (const mesh of candidates ?? scene.meshes) {
+        const sceneOrder = candidates ? order.get(mesh) ?? index : index;
+        index++;
         if (!predicate(mesh)) continue;
         const entry = supported(mesh) ? schedule(mesh) : null;
         if (!entry?.snapshot || entry.failed) { unanswered = true; continue; }
@@ -307,12 +325,17 @@ export function createGroundAcceleration(options: GroundAccelerationOptions): Gr
           entry.validated = true; if (parity === "pending") parity = "same"; pick = reference ?? pick;
         }
         skipped.add(mesh); queries++;
-        if (pick.hit && (!best || pick.distance < best.distance)) { best = pick; bestIndex = index; }
+        if (pick.hit && (!best || pick.distance < best.distance || (pick.distance === best.distance && sceneOrder < bestIndex))) {
+          best = pick;
+          bestIndex = sceneOrder;
+        }
       }
       // Babylon answers the meshes no index did; when every one was, it would only run the predicate again.
       if (!unanswered) return best;
-      const fallback = scene.pickWithRay(ray, mesh => !skipped.has(mesh) && predicate(mesh), false);
-      if (fallback?.hit && (!best || fallback.distance < best.distance || (fallback.distance === best.distance && scene.meshes.indexOf(fallback.pickedMesh!) < bestIndex))) best = fallback;
+      const fallback = scene.pickWithRay(ray, mesh => (!candidates || candidates.has(mesh)) && !skipped.has(mesh) && predicate(mesh), false);
+      const fallbackIndex = candidates && fallback?.pickedMesh ? order.get(fallback.pickedMesh) ?? Infinity
+        : fallback?.pickedMesh ? scene.meshes.indexOf(fallback.pickedMesh) : Infinity;
+      if (fallback?.hit && (!best || fallback.distance < best.distance || (fallback.distance === best.distance && fallbackIndex < bestIndex))) best = fallback;
       return best;
     },
     status: () => ({ queryKernel: core ? "single" : "typescript", requestedQueryKernel: options.loadQueryCore ? "single" : "typescript",

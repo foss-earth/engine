@@ -1,5 +1,4 @@
 import type { TerrainGrid, TerrainTile } from "./terrainGrid.js";
-import { neighborBandSource } from "./terrainLoader.js";
 import { sagittaMeters, tileAngularSpan, type TileId } from "./imagery/imageryGeometry.js";
 
 /**
@@ -20,6 +19,7 @@ type GridKind = typeof LAND | typeof ZERO_SEA | typeof DEEP_SEA;
 const MAX_REGION_LEVEL_CACHE = 4096;
 
 const gridKindCache = new WeakMap<Float32Array, GridKind>();
+const bandSources = new WeakMap<TerrainGrid, { kind: GridKind; source?: WeakRef<TerrainGrid> }>();
 const zeroedHeightsCache = new WeakMap<Float32Array, Float32Array>();
 const oceanPatchCache = new WeakMap<TerrainGrid, TerrainGrid>();
 const regionLevelCache = new WeakMap<TerrainGrid, Map<string, number | null>>();
@@ -59,6 +59,17 @@ function classifyHeights(heights: Float32Array): GridKind {
 /** True when `grid` has at least one sample and every sample satisfies `isSeaSample`. */
 export function isAllSeaGrid(grid: TerrainGrid): boolean {
   return classifyHeights(grid.heights) !== LAND;
+}
+
+/** A 2 × 2 corner needs the whole tile's coastal classification, not its pixels. */
+export function rememberNeighborBands(grid: TerrainGrid, bands: readonly TerrainGrid[]): void {
+  const info = { kind: classifyHeights(grid.heights), source: typeof WeakRef === "function" ? new WeakRef(grid) : undefined };
+  for (const band of bands) bandSources.set(band, info);
+}
+
+/** The full grid a band was sliced from, while another owner still holds it. */
+export function neighborBandSource(band: TerrainGrid): TerrainGrid | undefined {
+  return bandSources.get(band)?.source?.deref();
 }
 
 /**
@@ -101,7 +112,7 @@ export function oceanPatch(grid: TerrainGrid): TerrainGrid {
     const nextNeighbors = new Array<TerrainGrid>(neighbors.length);
     for (let i = 0; i < neighbors.length; i++) {
       const neighbor = neighbors[i];
-      const mapped = seaLevelGrid(neighbor, neighborBandSource(neighbor));
+      const mapped = bandSources.get(neighbor)?.kind === LAND ? neighbor : seaLevelGrid(neighbor);
       if (mapped !== neighbor) changed = true;
       nextNeighbors[i] = mapped;
     }

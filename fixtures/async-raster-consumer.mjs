@@ -2,7 +2,7 @@
  * qualify API composition only; no browser/GPU/readiness measurement is claimed. */
 import assert from 'node:assert/strict';
 import { NullEngine, Scene, Texture } from '@babylonjs/core';
-import { createSettingsRegistry } from '@g-ai/3d-ui/settings';
+import { createSettingsRegistry } from '@g-ai/tabs-ui/settings';
 import { RENDERER_PARAMETERS } from '@foss-earth/renderer/settings';
 import { createTextureDevicePorts } from '@foss-earth/renderer/babylon';
 import { createImageSessionBroker } from '@foss-earth/images';

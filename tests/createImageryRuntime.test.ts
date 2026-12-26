@@ -1,4 +1,7 @@
-import { testAtlasDevice, testAfter } from "../fixtures/composition/runtimeHost.js";
+import { createImageryPrediction, rankImageryPredictions } from "../src/babylon/imagery/imageryPrediction.js";
+import { createPredictionOutline } from "../src/babylon/imagery/imageryPredictionOutline.js";
+import { imageryTuningFrom } from "../src/settings/imageryParameters.js";
+import { createEngineSettings, testAtlasDevice, testAfter } from "../fixtures/composition/runtimeHost.js";
 import { GeospatialCamera, NullEngine, Scene, StandardMaterial, type Material, type UniformBuffer } from "@babylonjs/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HostCameraController as CameraController } from "../fixtures/composition/runtimeHost.js";
@@ -656,5 +659,201 @@ describe("imagery all-stop owned release", () => {
       expect(controllers.every(controller => controller.signal.aborted)).toBe(true); expect(test.requestRender.mock.calls.length).toBeGreaterThan(requests);
       expect(test.runtime.getDiagnostics().displayedSource).toBeNull();
     } finally { vi.restoreAllMocks(); test.dispose(); }
+  });
+});
+
+describe("optional raster prediction", () => {
+  it("starts disabled and reads the forecast weights and limits independently", () => {
+    const settings = createEngineSettings();
+    expect(settings.get("map.imagery.showPredictions")).toBe(false);
+    expect(imageryTuningFrom(settings)).toMatchObject({ eyeLookaheadMs: 0, focusLookaheadMs: 0 });
+    settings.set("map.imagery.eyeLookaheadMs", 200);
+    settings.set("map.imagery.focusLookaheadMs", 1500);
+    settings.set("map.imagery.orbitShare", 0.3);
+    settings.set("map.imagery.turnShare", 0.25);
+    settings.set("map.imagery.turnDegrees", 35);
+    settings.set("map.imagery.eyeShare", 0.75);
+    settings.set("map.imagery.predictionSlots", 0);
+    settings.set("map.imagery.predictionMaxAgeMs", 500);
+    expect(imageryTuningFrom(settings)).toMatchObject({ eyeLookaheadMs: 200, focusLookaheadMs: 1500,
+      orbitShare: 0.3, turnShare: 0.25, turnDegrees: 35, eyeShare: 0.75, predictionSlots: 0, predictionMaxAgeMs: 500 });
+  });
+
+  it("marks requested and skipped tiles separately and releases the debug meshes", () => {
+    const test = harness();
+    try {
+      const heightAt = vi.fn(() => 10);
+      const outline = createPredictionOutline(test.scene, null, { heightAt, boundsFor: () => ({ min: 10, max: 10 }) });
+      const tile = { z: 15, x: 6000, y: 12000 };
+      const eye = { anchor: "eye", tile, horizonMs: 200, reason: "requested" } as const;
+      const focus = { anchor: "focus", tile, horizonMs: 1500, reason: "busy" } as const;
+      expect(outline.update([])).toBe(false);
+      expect(outline.update([eye, focus])).toBe(true);
+      const cameraMesh = test.scene.getMeshByName("imagery-prediction-eye")!;
+      const focusMesh = test.scene.getMeshByName("imagery-prediction-focus")!;
+      expect(cameraMesh.isPickable || focusMesh.isPickable).toBe(false);
+      expect(cameraMesh.position.length()).toBeGreaterThan(6_000_000);
+      const first = cameraMesh.getVerticesData("position")!.slice(0, 6);
+      heightAt.mockClear();
+      expect(outline.update([eye, focus])).toBe(false);
+      expect(heightAt).not.toHaveBeenCalled();
+      expect(outline.update([{ ...eye, reason: "resident" }, focus])).toBe(true);
+      expect(test.scene.getMeshByName("imagery-prediction-eye")).toBe(cameraMesh);
+      expect(cameraMesh.getVerticesData("position")!.slice(0, 6)).not.toEqual(first);
+      outline.update([focus]);
+      expect(cameraMesh.isDisposed()).toBe(true);
+      expect(focusMesh.isDisposed()).toBe(false);
+      outline.update([]);
+      expect(focusMesh.isDisposed()).toBe(true);
+    } finally { test.dispose(); }
+  });
+
+  it("keeps independent horizons across the dateline and rejects stale, instantaneous and teleport motion", () => {
+    const predict = createImageryPrediction();
+    const source = { id: "test", urlTemplate: "", requestPolicy: { prefetch: true } };
+    const point = (lon: number) => geodeticToEcef(0, lon * DEG_TO_RAD, 0);
+    expect(predict("eye", point(179.999), 0, 100, source, 18)).toEqual([]);
+    expect(predict("focus", point(179.999), 0, 2000, source, 18)).toEqual([]);
+    const [eye] = predict("eye", point(179.9992), 100, 100, source, 18);
+    const [focus] = predict("focus", point(179.9992), 100, 2000, source, 18);
+    expect(eye?.tile.x).toBe(2 ** 18 - 1);
+    expect(focus?.tile.x).toBe(2);
+    expect(predict("eye", point(179.9993), 100, 100, source, 18)).toEqual([]);
+    expect(predict("eye", point(-179.9999), 2000, 100, source, 18)).toEqual([]);
+    expect(predict("eye", point(0), 2100, 100, source, 18)).toEqual([]);
+  });
+
+  it("spreads a stationary orbit and a moving track, combining coincident samples even across headings", () => {
+    const predict = createImageryPrediction();
+    const source = { id: "test", urlTemplate: "", requestPolicy: { prefetch: true } };
+    const point = (lon: number) => geodeticToEcef(44.97 * DEG_TO_RAD, lon * DEG_TO_RAD, 300);
+    const eye = point(-93.29), focus = point(-93.28);
+    const tuning = { orbitShare: 0.6, turnDegrees: 45, turnShare: 0.5 };
+    predict("eye", eye, 0, 200, source, 19, tuning, focus);
+    predict("focus", point(-93.2804), 0, 2000, source, 19, tuning);
+    const orbit = predict("eye", eye, 100, 200, source, 19, tuning, focus);
+    const path = predict("focus", focus, 100, 2000, source, 19, tuning);
+    expect(orbit).toHaveLength(4);
+    expect(path).toHaveLength(3);
+    expect(path.map(item => item.weight)).toEqual([0.5, 0.25, 0.25]);
+    expect(new Set(orbit.map(({ tile }) => tile.x + "/" + tile.y)).size).toBe(4);
+    const ranked = rankImageryPredictions(path, orbit, 0.65);
+    expect(ranked[0].anchor).toBe("eye");
+    expect(ranked.reduce((sum, p) => sum + p.weight, 0)).toBeCloseTo(1);
+    const merged = predict("eye", eye, 200, 200, source, 1, tuning, focus);
+    expect(merged).toHaveLength(1);
+    expect(merged[0].weight).toBeCloseTo(1);
+    expect(predict("eye", eye, 300, 200, source, 19, { ...tuning, predictionMaxAgeMs: 50 }, focus)).toEqual([]);
+    expect(predict("eye", point(1), 350, 200, source, 19, tuning, focus)).toEqual([]);
+    expect(predict("focus", eye, 400, 2000, { ...source, requestPolicy: { prefetch: false } }, 19, tuning)).toEqual([]);
+  });
+
+  it("prioritizes a tile both anchors expect, without assigning either a duplicate request", () => {
+    const at = (x: number, weight: number, anchor: "eye" | "focus") => ({ tile: { z: 4, x, y: 1 }, horizonMs: 500, anchor, weight });
+    const result = rankImageryPredictions([at(3, 0.4, "focus"), at(4, 0.6, "focus")], [at(3, 0.4, "eye"), at(5, 0.6, "eye")], 0.5);
+    expect(result.map(item => item.tile.x)).toEqual([3, 3, 5, 4]);
+    expect(rankImageryPredictions([at(3, 1, "focus")], [], 0.95)[0].weight).toBe(1);
+  });
+
+  it("can draw the forecast with a zero request budget even while the atlas is busy", async () => {
+    let longitude = 1;
+    const tuning = { ...TUNING, focusLookaheadMs: 1500, turnDegrees: 35, predictionSlots: 0 };
+    const test = harness(undefined, 16, {
+      source: { id: "test", urlTemplate: "https://tiles.invalid/{z}/{x}/{y}", requestPolicy: { prefetch: true } },
+      tuning, getPredictionFocus: () => geodeticToEcef(0, longitude * DEG_TO_RAD, 0),
+    });
+    try {
+      test.runtime.setPredictionVisible(true);
+      test.runtime.update();
+      await flush();
+      test.advance(100);
+      longitude += 0.0002;
+      test.runtime.setTuning(tuning);
+      test.runtime.update();
+      const diagnostics = test.runtime.getDiagnostics().prediction;
+      expect(diagnostics.targets).toEqual([]);
+      expect(diagnostics.decisions.length).toBeGreaterThan(0);
+      expect(diagnostics.decisions.every(item => item.reason === "preview")).toBe(true);
+      expect(test.scene.getMeshByName("imagery-prediction-focus")).not.toBeNull();
+    } finally { test.dispose(); }
+  });
+
+  it("skips speculation while visible coverage is queued or waiting to upload", async () => {
+    let longitude = 1;
+    const tuning = { ...TUNING, focusLookaheadMs: 1000 };
+    const test = harness(undefined, 16, {
+      source: { id: "test", urlTemplate: "https://tiles.invalid/{z}/{x}/{y}", requestPolicy: { prefetch: true } },
+      tuning, getPredictionFocus: () => geodeticToEcef(0, longitude * DEG_TO_RAD, 0),
+    });
+    try {
+      test.runtime.update();
+      await flush();
+      expect(test.runtime.getDiagnostics().residency.staged).toBeGreaterThan(0);
+      test.advance(100);
+      longitude += 0.0002;
+      test.runtime.setTuning(tuning);
+      test.runtime.update();
+      expect(test.runtime.getDiagnostics().prediction.targets).toEqual([]);
+      expect(test.runtime.getDiagnostics().prediction.decisions[0]).toMatchObject({ anchor: "focus", reason: "busy" });
+    } finally { test.dispose(); }
+  });
+
+  it.each([
+    [true, 1500, 6, 1],
+    [false, 1500, 6, 0],
+    [undefined, 1500, 6, 0],
+    [true, 0, 6, 0],
+    [true, 1500, 1, 0],
+  ] as const)("prefetch %s, horizon %i ms, source cap %i", async (prefetch, focusLookaheadMs, maxConcurrent, expected) => {
+    const predicted: AbortSignal[] = [];
+    let longitude = 1;
+    const source = {
+      id: "test", urlTemplate: "https://tiles.invalid/{z}/{x}/{y}", maxZoom: 14,
+      requestPolicy: prefetch === undefined ? undefined : { prefetch, maxConcurrent },
+    };
+    const tuning = { ...TUNING, focusLookaheadMs };
+    const test = harness({
+      async load(_url, { width, height }, signal, priority) {
+        if (priority === 0) {
+          predicted.push(signal);
+          return new Promise(() => {});
+        }
+        return { width, height, compressedBytes: 1, pages: [[new Uint8Array(4)]] };
+      },
+    }, 16, {
+      source, tuning, getPredictionFocus: () => geodeticToEcef(0, longitude * DEG_TO_RAD, 0),
+    });
+    try {
+      await test.settle();
+      expect(predicted).toHaveLength(0);
+      test.advance(100);
+      longitude += 0.0002;
+      test.runtime.setTuning(tuning);
+      test.runtime.update();
+      expect(predicted).toHaveLength(expected);
+      expect(test.runtime.getDiagnostics().prediction.targets).toHaveLength(expected);
+      if (expected) {
+        expect(test.scene.getMeshByName("imagery-prediction-focus")).toBeNull();
+        const revision = test.runtime.getDrawRevision();
+        test.runtime.setPredictionVisible(true);
+        expect(test.runtime.getDrawRevision()).toBeGreaterThan(revision);
+        const outline = test.scene.getMeshByName("imagery-prediction-focus")!;
+        expect(outline.isPickable).toBe(false);
+        expect(predicted).toHaveLength(1);
+        test.runtime.resetPrediction();
+        expect(outline.isDisposed()).toBe(true);
+        expect(predicted[0].aborted).toBe(true);
+        for (let sample = 1; sample <= 2; sample++) {
+          test.advance(100);
+          longitude += 0.0002;
+          test.runtime.setTuning(tuning);
+          test.runtime.update();
+          expect(predicted).toHaveLength(sample);
+        }
+        test.runtime.setSource({ ...source, requestPolicy: { prefetch: false } });
+        expect(predicted[1].aborted).toBe(true);
+        expect(test.runtime.getDiagnostics().prediction.allowed).toBe(false);
+      }
+    } finally { test.dispose(); }
   });
 });

@@ -1,4 +1,4 @@
-import type { LegacyMigration, ParameterValue, SettingsStorage } from "@g-ai/3d-ui/settings";
+import type { LegacyMigration, ParameterValue, SettingsStorage } from "@g-ai/tabs-ui/settings";
 import { VISUALIZATION_MIGRATIONS } from "../visualization/migrations.js";
 import { DEFAULT_RASTER_BASE_MAP_ID } from "../map/rasterBaseMaps.js";
 function parseJson(raw: string): unknown {

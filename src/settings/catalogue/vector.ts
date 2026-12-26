@@ -1,4 +1,4 @@
-import type { ParameterSpec } from "@g-ai/3d-ui/settings";
+import type { ParameterSpec } from "@g-ai/tabs-ui/settings";
 import { TERRAIN_HILLSHADE_ID } from "./terrainHillshade.js";
 import { RASTER_OVERLAY_SOURCES } from "../../map/rasterOverlays.js";
 import { VECTOR_PROVIDERS } from "../../vector/tilejson.js";

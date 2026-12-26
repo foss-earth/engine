@@ -16,6 +16,8 @@ interface RegionPorts {
   sourceGeneration(): number;
   coverage(demand: TerrainRegionDemand, tier: "minimum" | "final", outline?: TerrainRegionOutlineSink): TerrainRegionCoverage | null;
   groundHeight(latDeg: number, lonDeg: number): number | null;
+  /** Optional: coverage of the vertical ground column at `demand.region.center`. */
+  groundCoverage?(demand: TerrainRegionDemand): TerrainRegionCoverage | null;
   unavailableReason(): string | null;
   beginContinuous(): void;
   endContinuous(): void;
@@ -39,7 +41,7 @@ export function createTerrainRegions(ports: RegionPorts) {
       let previousReady = 0, previousPending = 0, previousAt = ports.nowMs(), lastCompletionAt = previousAt, rate = 0;
       let progress: TerrainRegionProgress = { state: "loading", minimumReady: false, finalReady: false,
         readyTiles: 0, totalTiles: 0, pendingTiles: 0, estimatedRemainingMs: null,
-        reason: "Waiting for map coverage around the aircraft.", groundHeightMeters: null, sourceGeneration: ports.sourceGeneration() };
+        reason: "Waiting for map coverage around the aircraft.", groundHeightMeters: null, groundReady: false, sourceGeneration: ports.sourceGeneration() };
       let signature = "";
       const hold = (on: boolean): void => {
         if (on === held) return;
@@ -81,8 +83,15 @@ export function createTerrainRegions(ports: RegionPorts) {
           }
           const center = entry.demand.region.center;
           const groundHeightMeters = ports.groundHeight(center.latDeg, center.lonDeg);
-          if (entry.demand.supportRequired !== (groundHeightMeters === null)) {
-            entry.demand.supportRequired = groundHeightMeters === null; ports.requestRender();
+          const groundCoverage = entry.demand.region.ground ? ports.groundCoverage?.(entry.demand) ?? null : null;
+          const groundReady = groundHeightMeters !== null
+            && (groundCoverage === null || groundCoverage.unavailable || groundCoverage.pendingTiles === 0);
+          // Coverage measures the tiles currently drawn. Dropping an explicit
+          // target when it becomes ready can immediately select its coarse
+          // parent again, changing both height and readiness on every check.
+          const supportRequired = entry.demand.region.ground !== undefined || groundHeightMeters === null;
+          if (entry.demand.supportRequired !== supportRequired) {
+            entry.demand.supportRequired = supportRequired; ports.requestRender();
           }
           progress = { state: finalReady ? "ready" : unavailable ? "unavailable" : minimumReady ? "minimum" : "loading",
             minimumReady, finalReady, readyTiles, totalTiles: final?.totalTiles ?? 0, pendingTiles,
@@ -90,8 +99,8 @@ export function createTerrainRegions(ports: RegionPorts) {
             reason: finalReady ? null : typeof unavailable === "string" ? unavailable : unavailable
               ? "Map detail around the aircraft is unavailable."
               : minimumReady ? "Refining map detail around the aircraft." : "Waiting for map coverage around the aircraft.",
-            groundHeightMeters, sourceGeneration: generation };
-          hold((!finalReady || groundHeightMeters === null) && !unavailable);
+            groundHeightMeters, groundReady, sourceGeneration: generation };
+          hold((!finalReady || !groundReady) && !unavailable);
           const nextSignature = JSON.stringify(progress);
           if (nextSignature !== signature) { signature = nextSignature;
             try { options.onProgress?.({ ...progress }); } catch (error) { release(); throw error; }
@@ -104,7 +113,7 @@ export function createTerrainRegions(ports: RegionPorts) {
         read() {
           if (!released && ports.sourceGeneration() !== progress.sourceGeneration) {
             rate = 0;
-            progress = { ...progress, state: "loading", minimumReady: false, finalReady: false, estimatedRemainingMs: null,
+            progress = { ...progress, state: "loading", minimumReady: false, finalReady: false, groundReady: false, estimatedRemainingMs: null,
               sourceGeneration: ports.sourceGeneration(), reason: "Preparing the selected map around the aircraft." };
             lastCheck = -Infinity; hold(true); ports.requestRender();
           }
@@ -115,18 +124,15 @@ export function createTerrainRegions(ports: RegionPorts) {
           validateTerrainRegion({ ...options, region });
           if (JSON.stringify(region) === JSON.stringify(entry.demand.region)) return;
           entry.demand = createTerrainRegionDemand(structuredClone(region), { ...options.minimum }, { ...options.final });
-          // The moved region needs the support column only where its center's
-          // ground is unknown, as the next check decides. Required until then,
-          // the maps selected the column at the next update and dropped it
-          // after the check, before its tiles could load, each time the host
-          // moved the region.
-          entry.demand.supportRequired = ports.groundHeight(region.center.latDeg, region.center.lonDeg) === null;
+          // Recomputing the aircraft's altitude above ground keeps the same
+          // explicit detail target until the host removes it or releases us.
+          entry.demand.supportRequired = region.ground !== undefined || ports.groundHeight(region.center.latDeg, region.center.lonDeg) === null;
           // The shown region moves now; its outlines are measured at the next check.
           if (entry.display) entry.display = { demand: entry.demand, outlines: [], revision: entry.display.revision + 1 };
           lastCheck = -Infinity; rate = 0; previousReady = previousPending = 0; previousAt = ports.nowMs();
           // Report the moved region even when its readiness matches the old one.
           signature = "";
-          progress = { ...progress, state: "loading", minimumReady: false, finalReady: false, estimatedRemainingMs: null, reason: "Preparing the aircraft's new map region." };
+          progress = { ...progress, state: "loading", minimumReady: false, finalReady: false, groundReady: false, estimatedRemainingMs: null, reason: "Preparing the aircraft's new map region." };
           hold(true); ports.requestRender();
         },
         setVisible(visible) {

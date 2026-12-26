@@ -1,6 +1,7 @@
-import { Matrix, MeshBuilder, NullEngine, NullEngineOptions, Ray, Scene, TransformNode, Vector3, VertexBuffer } from "@babylonjs/core";
+import { Matrix, MeshBuilder, NullEngine, NullEngineOptions, Ray, Scene, TransformNode, Vector3, VertexBuffer, type AbstractMesh } from "@babylonjs/core";
 import { describe, expect, it, vi } from "vitest";
 import { createSurfaceQuery, intersectsSegmentBounds } from "../src/babylon/surfaceQuery.js";
+import type { GroundAcceleration } from "../src/babylon/groundAcceleration.js";
 import { createTerrainMesh } from "../src/babylon/terrainMesh.js";
 
 /** A drawn Google tile's surface over 0° N 0° E, its top `heightMeters` above the ellipsoid. */
@@ -77,7 +78,70 @@ describe("visible map surface queries", () => {
     const origin = { x: 0, y: 0, z: 0 }, direction = { x: 1, y: 0, z: 0 };
     expect(query.raycast(origin, direction, 30)?.distanceMeters).toBeCloseTo(15);
     wall.setEnabled(false);
+    scene.incrementRenderId();
     expect(query.raycast(origin, direction, 30)).toBeNull();
+    engine.dispose();
+  });
+  it("passes only the cached visible surface meshes to ground acceleration", () => {
+    const engine = new NullEngine(); const scene = new Scene(engine);
+    const wall = MeshBuilder.CreateBox("building", { size: 10 }, scene);
+    wall.position.x = 20; wall.computeWorldMatrix(true);
+    const unrelated = MeshBuilder.CreateBox("aircraft", { size: 4 }, scene);
+    unrelated.position.x = 8; unrelated.computeWorldMatrix(true);
+    const captured: ReadonlySet<AbstractMesh>[] = [];
+    const acceleration = {
+      pick: vi.fn((owner: Scene, ray: Ray, predicate: (mesh: AbstractMesh) => boolean, candidates?: ReadonlySet<AbstractMesh>) => {
+        if (candidates) captured.push(candidates);
+        return owner.pickWithRay(ray, predicate, false);
+      }),
+      status: () => ({}), dispose: vi.fn(),
+    } as unknown as GroundAcceleration;
+    const query = createSurfaceQuery(scene, () => null, mesh => mesh === wall, () => 0, undefined, acceleration);
+    query.beginFrame();
+
+    expect(query.raycast({ x: 0, y: 0, z: 0 }, { x: 1, y: 0, z: 0 }, 30)?.distanceMeters).toBeCloseTo(15);
+    expect(captured).toHaveLength(1);
+    expect([...captured[0]!]).toEqual([wall]);
+    expect(captured[0]!.has(unrelated)).toBe(false);
+
+    query.endFrame();
+    engine.dispose();
+  });
+  it("reuses a spatially pruned candidate set for unframed collision rays and refreshes it on scene or surface changes", () => {
+    const engine = new NullEngine(); const scene = new Scene(engine);
+    const near = MeshBuilder.CreateBox("near-tile", { size: 10 }, scene);
+    near.position.x = 20; near.computeWorldMatrix(true);
+    const far = MeshBuilder.CreateBox("far-tile", { size: 10 }, scene);
+    far.position.x = 200; far.computeWorldMatrix(true);
+    const aircraft = MeshBuilder.CreateBox("aircraft", { size: 4 }, scene);
+    aircraft.position.x = 8; aircraft.computeWorldMatrix(true);
+    const isSurface = vi.fn((mesh: AbstractMesh) => mesh === near || mesh === far);
+    const snapshots: AbstractMesh[][] = [];
+    const orders: number[] = [];
+    const acceleration = {
+      pick: vi.fn((owner: Scene, ray: Ray, predicate: (mesh: AbstractMesh) => boolean, candidates?: ReadonlySet<AbstractMesh>, order?: ReadonlyMap<AbstractMesh, number>) => {
+        snapshots.push([...(candidates ?? [])]);
+        orders.push(order?.get(near) ?? -1);
+        return owner.pickWithRay(ray, predicate, false);
+      }),
+      status: () => ({}), dispose: vi.fn(),
+    } as unknown as GroundAcceleration;
+    let revision = 1;
+    const query = createSurfaceQuery(scene, () => null, isSurface, () => revision, undefined, acceleration);
+    const origin = { x: 0, y: 0, z: 0 }, direction = { x: 1, y: 0, z: 0 }, length = 30;
+
+    expect(query.raycast(origin, direction, length)?.meshId).toBe("near-tile");
+    expect(query.raycast(origin, direction, length)?.meshId).toBe("near-tile");
+    expect(snapshots.map(set => set.map(mesh => mesh.id))).toEqual([["near-tile"], ["near-tile"]]);
+    expect(orders).toEqual([0, 0]);
+    expect(isSurface).toHaveBeenCalledTimes(scene.meshes.length);
+
+    scene.incrementRenderId();
+    expect(query.raycast(origin, direction, length)?.meshId).toBe("near-tile");
+    expect(isSurface).toHaveBeenCalledTimes(scene.meshes.length * 2);
+    revision++;
+    expect(query.raycast(origin, direction, length)?.meshId).toBe("near-tile");
+    expect(isSurface).toHaveBeenCalledTimes(scene.meshes.length * 3);
     engine.dispose();
   });
   it("skips triangle scans for visible geometry beyond a finite collision ray", () => {
@@ -97,6 +161,7 @@ describe("visible map surface queries", () => {
     expect(intersect).not.toHaveBeenCalled();
     // A longer segment must still reach that same displayed distant geometry.
     local.setEnabled(false);
+    scene.incrementRenderId();
     expect(query.raycast(origin, direction, 120)?.distanceMeters).toBeCloseTo(110);
     expect(intersect).toHaveBeenCalledOnce();
     engine.dispose();
@@ -112,6 +177,7 @@ describe("visible map surface queries", () => {
     expect(query.raycast(origin, direction, 5)?.distanceMeters).toBeCloseTo(3);
     const positions = ground.getVerticesData(VertexBuffer.PositionKind)!;
     ground.updateVerticesData(VertexBuffer.PositionKind, positions.map((value, i) => i % 3 === 1 ? value - 6 : value), true);
+    scene.incrementRenderId();
     expect(query.raycast(origin, direction, 5)).toBeNull();
     engine.dispose();
   });
@@ -225,6 +291,7 @@ describe("visible map surface queries", () => {
     const query = createSurfaceQuery(scene, () => null, m => m === mesh);
     expect(query.sample(lat, lon)?.heightMeters).toBeCloseTo(200, 2);
     mesh.setEnabled(false);
+    scene.incrementRenderId();
     expect(query.sample(lat, lon)).toBeNull();
     engine.dispose();
   });

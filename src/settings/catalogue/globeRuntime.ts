@@ -1,4 +1,4 @@
-import type { ParameterSpec, SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { ParameterSpec, SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { BASEMAP_TAB } from "./map.js";
 /** Actual source runtime costs; register once with the host catalogue. */
 export const GLOBE_RUNTIME_PARAMETERS: readonly ParameterSpec[] = [

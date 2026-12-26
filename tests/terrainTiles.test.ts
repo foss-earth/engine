@@ -108,6 +108,27 @@ describe("streamed terrain", () => {
     expect(fetchTile).not.toHaveBeenCalled();
     expect(loader.getMetrics()).toMatchObject({ queued: 0, active: 0 });
   });
+  it("retains recent decoded heights while more than the cache size are queued", async () => {
+    const loader = createTerrainTileLoader({ ...options,
+      limits: () => ({ ...DEFAULT_TERRAIN_LOADER_LIMITS, cacheEntries: 2, maxConcurrent: 1 }),
+      ports: { ...ports, fetchTile: async () => new Response("tile") } });
+    const tile = (x: number) => ({ z: 4, x, y: 1 });
+    const first = loader.load(tile(0));
+    await first;
+    loader.setPaused(true);
+    const queued = [1, 2, 3, 4].map(x => loader.load(tile(x)));
+    loader.setPaused(false);
+    await queued[0];
+    expect(loader.load(tile(0))).toBe(first);
+    await queued[1];
+    expect(loader.load(tile(0))).toBe(first);
+    expect(loader.getMetrics().cachedBytes).toBe(8);
+    await Promise.all(queued);
+    expect(loader.getMetrics().cachedBytes).toBe(8);
+    expect(await loader.load(tile(1))).not.toBe(await queued[0]);
+    loader.dispose();
+  });
+
   it("rejects late decode results after disposal and leaves no decoded cache bytes", async () => {
     let finish!: (decoded: { size: number; heights: Float32Array }) => void;
     const decode = vi.fn(() => new Promise<{ size: number; heights: Float32Array }>(resolve => { finish = resolve; }));

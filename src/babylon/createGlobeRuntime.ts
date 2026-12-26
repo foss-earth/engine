@@ -1,10 +1,11 @@
 import { Camera, Color3, Color4, HemisphericLight, CreateSphere, Matrix, StandardMaterial, UniversalCamera, Vector3, type AbstractMesh, type Engine, type GeospatialCamera, type Scene, type TransformNode, type WebGPUEngine } from "@babylonjs/core";
-import { clampPaniniShape, isPaniniIdentity, type PaniniProjection, type PaniniShape, type RendererMode } from "@foss-earth/renderer";
+import { clampPaniniShape, isPaniniIdentity, paniniOutputToSourceNdc, type PaniniProjection, type PaniniShape, type RendererMode } from "@foss-earth/renderer";
 import { createPaniniGeometry, createPaniniPass, paniniProjectionForCamera, type MotionVectorHostPort, type RendererSelection, type FrameProfileSession } from "@foss-earth/renderer/babylon";
 import type { SkyRuntime } from "@foss-earth/sky/babylon";
-import type { ParameterReading } from "@g-ai/3d-ui/settings";
+import type { ParameterReading } from "@g-ai/tabs-ui/settings";
 import { createMapDownloadMeter } from "../browser/mapDownloadMeter.js";
 import { mapCacheLimits } from "../browser/mapCache.js";
+import { MAP_CACHE_PARAMETERS } from "../settings/mapCacheParameters.js";
 import { createSurfaceQuery } from "./surfaceQuery.js";
 import type { SurfaceQuery } from "../surface/contracts.js";
 import { createCurrentDisplayedSurface, type CurrentDisplayedSurface, type CurrentSurfaceOwnerState, type SurfaceOwnerChange } from "../surface/currentReadiness.js";
@@ -79,6 +80,7 @@ import { createBorrowedRuntimeAuthority } from "./borrowedRuntimeAuthority.js";
 import type { GlobeRuntimeOptions, GlobeMapDebugSnapshot } from "./globeRuntimePorts.js";
 import { gateWorldInput, worldViewportHeight, worldViewportRect } from "../browser/worldViewport.js";
 import { attachWorldViewport } from "./worldViewport.js";
+import { attachCameraSafeAreaFraming } from "./cameraSafeAreaFraming.js";
 export type * from "./globeRuntimePorts.js";
 export { NAVIGATION_PRESENTATION_LAYER, OVERLAY_LAYER_MASK, WORLD_LAYER_MASK };
 const PLANET_RADIUS_METERS = 6_378_137;
@@ -693,6 +695,28 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     paniniPass.sync(on && method === "warp");
     paniniGeometry.sync(on && method === "geometry" ? shape : null);
   };
+  const cameraSafeAreaFraming = attachCameraSafeAreaFraming(scene, canvas, {
+    mode: () => cameraSettings.centering(),
+    outlineFadeInMs: () => cameraSettings.safeAreaIndicatorFadeInMs(),
+    outlineFadeOutMs: () => cameraSettings.safeAreaIndicatorFadeOutMs(),
+    outlineHoldMs: () => cameraSettings.safeAreaIndicatorHoldMs(),
+    mapOutputCenter: (point, camera) => {
+      if (paniniSuppressed || camera !== geospatialCamera || !settings.has("camera.projection") || settings.get("camera.projection") !== "panini") return point;
+      const projection = paniniProjectionForCamera(camera, paniniShape());
+      if (!projection) return point;
+      const [x, y] = paniniOutputToSourceNdc(point.x, point.y, projection);
+      return { x, y };
+    },
+    glideKeepPerFrame: () => {
+      const value = settings.has("camera.inertiaDecay") ? settings.get("camera.inertiaDecay") : DEFAULT_INERTIA_DECAY_PER_FRAME;
+      return typeof value === "number" && Number.isFinite(value) ? value : DEFAULT_INERTIA_DECAY_PER_FRAME;
+    },
+    requestRender: () => scheduler.requestRender(),
+    beginContinuous: () => scheduler.beginContinuous(),
+    endContinuous: () => scheduler.endContinuous(),
+  });
+  authority.own(() => cameraSafeAreaFraming.dispose());
+  if (settings.has("camera.centering")) authority.own(settings.watch("camera.centering", () => scheduler.requestRender()));
   let inertialCameraController: InertialCameraController<HTMLCanvasElement> | null = null;
   let inputController: InputController | null = null;
   let orbitModeActive = false;
@@ -726,6 +750,8 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     coverage: (demand, tier, outline) => status.mode === "google-tiles" ? tilesRuntime?.getRegionCoverage(demand, tier, outline) ?? null
       : status.mode === "raster-basemap" ? rasterTilesRuntime?.getRegionCoverage(demand, tier, outline) ?? null : null,
     groundHeight: (lat, lon) => { const hit = surface.sample(lat, lon); return hit && Number.isFinite(hit.heightMeters) ? hit.heightMeters : null; },
+    groundCoverage: (demand) => status.mode === "google-tiles" ? tilesRuntime?.getSupportCoverage(demand) ?? null
+      : status.mode === "raster-basemap" ? rasterTilesRuntime?.getSupportCoverage(demand) ?? null : null,
     unavailableReason: () => status.mode === "fallback" ? status.lastError ?? "Map geometry is not available. You can spawn now and let the map continue loading." : null,
     beginContinuous: () => scheduler.beginContinuous(), endContinuous: () => scheduler.endContinuous(), requestRender: () => scheduler.requestRender(),
   });
@@ -1285,10 +1311,17 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
         mapsPumpedAt = frameNow;
       }
     }
+    if (terrainCapture && !skipWorld && status.mode === "google-tiles" && tilesRuntime) {
+      terrainCapture.recordModelQueues({ ...tilesRuntime.getLoadingState(), visibleTiles: tilesRuntime.tiles.visibleTiles.size });
+    }
     // The host renderer lifecycle has begun this frame before preparing it.
     const deltaSeconds = Math.max(renderer.engine.getDeltaTime() / 1000, 1 / 240);
     simTick?.(deltaSeconds);
     options.framePreparation?.prepare({ nowMs: frameNow, deltaSeconds, scene });
+    // Frame generation samples the camera pose before scene.render() raises
+    // onBeforeCameraRender. Keep its source projection in sync with the frame
+    // that a real render will draw, including on generated-only ticks.
+    cameraSafeAreaFraming.update();
     if (disposed || skipWorld) return;
     // Refresh coastline shader ECEF transform after any simulation floating-origin update.
     if (worldRoot) {
@@ -2419,13 +2452,9 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
 
   // The HTTP tile cache is shared by every map on the page; its limits are parameters.
   const MiB = 1024 * 1024;
-  const applyMapCacheLimits = (): void => options.mapPorts.setCacheLimits(mapCacheLimits(id => settings.get(id)));
+  const applyMapCacheLimits = (): void => options.mapPorts.setCacheLimits(mapCacheLimits(id => settings.has(id) ? settings.get(id) : undefined));
   applyMapCacheLimits();
-  void [
-    watch("map.cache.httpBytes", applyMapCacheLimits),
-    watch("map.cache.httpEntries", applyMapCacheLimits),
-    watch("map.cache.maxTileBytes", applyMapCacheLimits),
-  ];
+  for (const id of MAP_CACHE_PARAMETERS) if (settings.has(id)) watch(id, applyMapCacheLimits);
 
 
   // Each budget shows what it bounds, read while its section is on screen.

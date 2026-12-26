@@ -40,50 +40,137 @@ export function intersectsSegmentBounds(ray: Ray, minimum: Vector3, maximum: Vec
 }
 
 /** A surface mesh as the frame's first query found it: its world bounds, or null for a camera-dependent mesh. */
-interface FrameCandidate { box: BoundingBox | null; googleErrorMeters: number | undefined }
+interface FrameCandidate { mesh: AbstractMesh; box: BoundingBox | null; googleErrorMeters: number | undefined; order: number }
+interface BoundsNode { minimum: Vector3; maximum: Vector3; left: BoundsNode | null; right: BoundsNode | null; candidates: FrameCandidate[] | null }
+
+/** Build a small median-split hierarchy over the visible surface tile bounds. */
+function buildBoundsTree(candidates: FrameCandidate[]): BoundsNode | null {
+  if (candidates.length === 0) return null;
+  let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (const candidate of candidates) {
+    const box = candidate.box!;
+    minX = Math.min(minX, box.minimumWorld.x); minY = Math.min(minY, box.minimumWorld.y); minZ = Math.min(minZ, box.minimumWorld.z);
+    maxX = Math.max(maxX, box.maximumWorld.x); maxY = Math.max(maxY, box.maximumWorld.y); maxZ = Math.max(maxZ, box.maximumWorld.z);
+  }
+  const node: BoundsNode = { minimum: new Vector3(minX, minY, minZ), maximum: new Vector3(maxX, maxY, maxZ), left: null, right: null, candidates: null };
+  if (candidates.length <= 8) { node.candidates = candidates; return node; }
+  const spanX = maxX - minX, spanY = maxY - minY, spanZ = maxZ - minZ;
+  const axis: "x" | "y" | "z" = spanX >= spanY && spanX >= spanZ ? "x" : spanY >= spanZ ? "y" : "z";
+  candidates.sort((a, b) => {
+    const ab = a.box!, bb = b.box!;
+    return (ab.minimumWorld[axis] + ab.maximumWorld[axis]) - (bb.minimumWorld[axis] + bb.maximumWorld[axis]);
+  });
+  const middle = candidates.length >>> 1;
+  node.left = buildBoundsTree(candidates.slice(0, middle));
+  node.right = buildBoundsTree(candidates.slice(middle));
+  return node;
+}
+
+function collectBounds(node: BoundsNode | null, ray: Ray, into: Set<AbstractMesh>): void {
+  if (!node || !intersectsSegmentBounds(ray, node.minimum, node.maximum)) return;
+  if (node.candidates) {
+    for (const candidate of node.candidates) {
+      const box = candidate.box!;
+      if (intersectsSegmentBounds(ray, box.minimumWorld, box.maximumWorld)) into.add(candidate.mesh);
+    }
+    return;
+  }
+  collectBounds(node.left, ray, into);
+  collectBounds(node.right, ray, into);
+}
+
 /** What one query frame reuses; see SurfaceQuery.beginFrame. */
 interface QueryFrame {
   renderId: number; meshCount: number; ready: boolean;
   root: TransformNode | null; rootFlag: number;
   transform: Matrix; inverse: Matrix; revision: number;
   candidates: Map<AbstractMesh, FrameCandidate>;
+  candidateMeshes: Set<AbstractMesh>;
+  candidateOrder: Map<AbstractMesh, number>;
+  queryCandidates: Set<AbstractMesh>;
+  cameraDependent: AbstractMesh[];
+  boundsTree: BoundsNode | null;
 }
 
 /** Query only currently visible map triangles. Input/output are always ECEF,
  * even when a consumer moves the map under a floating origin. No cached heights.
- * Inside beginFrame()/endFrame() the world transform, the surface meshes with
- * their world bounds, and the revision are read once, by the frame's first query. */
+ * Both explicit batch frames and ordinary collision rays cache the world
+ * transform and visible surface bounds. The cache is invalidated by a render,
+ * mesh-set/revision change or floating-origin transform change. */
 export function createSurfaceQuery(scene: Scene, getWorldRoot: () => TransformNode | null,
   isSurface: (mesh: AbstractMesh) => boolean, getRevision: () => number = () => 0,
   sampleOverride?: (latDeg: number, lonDeg: number) => SurfaceHit | null | undefined, acceleration?: GroundAcceleration | null): Required<SurfaceQuery> {
   let frame: QueryFrame | null = null;
   let spare: QueryFrame | null = null;
-  /** The open frame, read by its first query; null outside one, or once the scene has rendered, changed its
-   * meshes or moved its world root since. A world moved without a render is caught too, as a safeguard. */
-  function openFrame(): QueryFrame | null {
-    if (!frame) return null;
-    const root = getWorldRoot();
-    if (frame.ready) {
-      if (frame.renderId === scene.getRenderId() && frame.meshCount === scene.meshes.length && frame.root === root
-        && (!root || (root.isSynchronized() && root.worldMatrixFromCache.updateFlag === frame.rootFlag))) return frame;
-      frame.candidates.clear(); frame.root = null; spare = frame; frame = null;
-      return null;
-    }
+  let cachedFrame: QueryFrame | null = null;
+  let inFrame = false;
+  const createFrame = (): QueryFrame => ({ renderId: 0, meshCount: 0, ready: false, root: null, rootFlag: -1,
+    transform: new Matrix(), inverse: new Matrix(), revision: 0, candidates: new Map(), candidateMeshes: new Set(),
+    candidateOrder: new Map(), queryCandidates: new Set(), cameraDependent: [], boundsTree: null });
+  const clearFrame = (target: QueryFrame): void => {
+    target.candidates.clear(); target.candidateMeshes.clear(); target.candidateOrder.clear(); target.queryCandidates.clear();
+    target.cameraDependent.length = 0; target.boundsTree = null; target.root = null; target.ready = false;
+  };
+  function matches(target: QueryFrame, root: TransformNode | null, revision: number, requireRevision: boolean): boolean {
+    return target.renderId === scene.getRenderId() && target.meshCount === scene.meshes.length && target.root === root
+      && (!requireRevision || target.revision === revision)
+      && (!root || (root.isSynchronized() && root.worldMatrixFromCache.updateFlag === target.rootFlag));
+  }
+  function populate(target: QueryFrame, root: TransformNode | null): QueryFrame {
     const rootMatrix = root?.computeWorldMatrix(true);
-    frame.root = root; frame.rootFlag = rootMatrix?.updateFlag ?? -1;
-    frame.transform.copyFrom(rootMatrix ?? Matrix.IdentityReadOnly);
-    frame.transform.invertToRef(frame.inverse);
-    frame.revision = getRevision();
-    frame.candidates.clear();
+    target.root = root; target.rootFlag = rootMatrix?.updateFlag ?? -1;
+    target.transform.copyFrom(rootMatrix ?? Matrix.IdentityReadOnly);
+    target.transform.invertToRef(target.inverse);
+    target.revision = getRevision();
+    clearFrameContents(target);
+    const bounded: FrameCandidate[] = [];
+    let order = 0;
     for (const mesh of scene.meshes) {
       if (!mesh.isEnabled() || !mesh.isVisible || !isSurface(mesh)) continue;
       const googleErrorMeters = mesh.metadata?.googleGeometricErrorMeters;
-      if (mesh.isWorldMatrixCameraDependent()) { frame.candidates.set(mesh, { box: null, googleErrorMeters }); continue; }
-      mesh.computeWorldMatrix();
-      frame.candidates.set(mesh, { box: mesh.getBoundingInfo().boundingBox, googleErrorMeters });
+      let box: BoundingBox | null = null;
+      if (!mesh.isWorldMatrixCameraDependent()) {
+        mesh.computeWorldMatrix();
+        box = mesh.getBoundingInfo().boundingBox;
+      }
+      const candidate = { mesh, box, googleErrorMeters, order: order++ };
+      target.candidates.set(mesh, candidate);
+      target.candidateMeshes.add(mesh);
+      target.candidateOrder.set(mesh, candidate.order);
+      if (!box) target.cameraDependent.push(mesh);
+      else {
+        const values = [box.minimumWorld.x, box.minimumWorld.y, box.minimumWorld.z, box.maximumWorld.x, box.maximumWorld.y, box.maximumWorld.z];
+        if (values.every(Number.isFinite) && box.minimumWorld.x <= box.maximumWorld.x && box.minimumWorld.y <= box.maximumWorld.y && box.minimumWorld.z <= box.maximumWorld.z) bounded.push(candidate);
+        else target.cameraDependent.push(mesh);
+      }
     }
-    frame.renderId = scene.getRenderId(); frame.meshCount = scene.meshes.length; frame.ready = true;
-    return frame;
+    target.boundsTree = buildBoundsTree(bounded);
+    target.renderId = scene.getRenderId(); target.meshCount = scene.meshes.length; target.ready = true;
+    return target;
+  }
+  function clearFrameContents(target: QueryFrame): void {
+    target.candidates.clear(); target.candidateMeshes.clear(); target.candidateOrder.clear(); target.queryCandidates.clear();
+    target.cameraDependent.length = 0; target.boundsTree = null;
+  }
+  /** A frame snapshot, explicit for batches or opportunistic for repeated physics rays. */
+  function openFrame(): QueryFrame | null {
+    const root = getWorldRoot();
+    if (inFrame) {
+      if (!frame) return null;
+      if (frame.ready) {
+        if (matches(frame, root, 0, false)) return frame;
+        clearFrame(frame); spare = frame; frame = null;
+        return null;
+      }
+      return populate(frame, root);
+    }
+    const revision = getRevision();
+    if (cachedFrame?.ready && matches(cachedFrame, root, revision, true)) return cachedFrame;
+    const target = cachedFrame ?? spare ?? createFrame();
+    if (target === spare) spare = null;
+    clearFrame(target);
+    cachedFrame = populate(target, root);
+    return cachedFrame;
   }
   /** The first surface along a ray; with `finerThanMeters`, the first Google surface of a smaller geometric error. */
   function cast(origin: EcefCoord, direction: EcefCoord, lengthMeters: number, finerThanMeters = Infinity): SurfaceHit | null {
@@ -96,11 +183,17 @@ export function createSurfaceQuery(scene: Scene, getWorldRoot: () => TransformNo
     const inverse = current ? current.inverse : Matrix.Invert(transform);
     const ecefRay = new Ray(new Vector3(origin.x, origin.y, origin.z), dir.normalize(), lengthMeters);
     const ray = Ray.Transform(ecefRay, transform);
+    if (current) {
+      current.queryCandidates.clear();
+      for (const mesh of current.cameraDependent) current.queryCandidates.add(mesh);
+      collectBounds(current.boundsTree, ray, current.queryCandidates);
+    }
     const predicate = current ? (mesh: AbstractMesh): boolean => {
       const candidate = current.candidates.get(mesh);
       if (!candidate) return false;
+      if (!current.queryCandidates.has(mesh)) return false;
       if (finerThanMeters !== Infinity && !((candidate.googleErrorMeters as number) < finerThanMeters)) return false;
-      return !candidate.box || intersectsSegmentBounds(ray, candidate.box.minimumWorld, candidate.box.maximumWorld);
+      return true;
     } : (mesh: AbstractMesh): boolean => {
       if (finerThanMeters !== Infinity && !(mesh.metadata?.googleGeometricErrorMeters < finerThanMeters)) return false;
       if (!mesh.isEnabled() || !mesh.isVisible || !isSurface(mesh)) return false;
@@ -112,7 +205,7 @@ export function createSurfaceQuery(scene: Scene, getWorldRoot: () => TransformNo
       const bounds = mesh.getBoundingInfo().boundingBox;
       return intersectsSegmentBounds(ray, bounds.minimumWorld, bounds.maximumWorld);
     };
-    const pick = acceleration ? acceleration.pick(scene, ray, predicate) : scene.pickWithRay(ray, predicate, false);
+    const pick = acceleration ? acceleration.pick(scene, ray, predicate, current?.queryCandidates, current?.candidateOrder) : scene.pickWithRay(ray, predicate, false);
     if (!pick?.hit || !pick.pickedPoint || !pick.pickedMesh) return null;
     const point = Vector3.TransformCoordinates(pick.pickedPoint, inverse);
     const normal = Vector3.TransformNormal(pick.getNormal(true, false) ?? Vector3.Up(), inverse).normalize();
@@ -150,12 +243,14 @@ export function createSurfaceQuery(scene: Scene, getWorldRoot: () => TransformNo
   /** Changes when the displayed geometry does; a caller re-samples only then. */
   const revision = (): number => getRevision();
   function beginFrame(): void {
-    // A frame's matrices and map are kept for the next one, which reads them afresh.
-    const next = frame ?? spare ?? { renderId: 0, meshCount: 0, ready: false, root: null, rootFlag: -1, transform: new Matrix(), inverse: new Matrix(), revision: 0, candidates: new Map() };
-    next.candidates.clear(); next.ready = false; next.root = null; spare = null; frame = next;
+    const next = frame ?? spare ?? cachedFrame ?? createFrame();
+    if (next === spare) spare = null;
+    if (next === cachedFrame) cachedFrame = null;
+    clearFrame(next); inFrame = true; frame = next;
   }
   function endFrame(): void {
-    if (frame) { frame.candidates.clear(); frame.root = null; spare = frame; frame = null; }
+    if (frame) cachedFrame = frame;
+    frame = null; inFrame = false;
   }
   return { raycast, sample, revision, beginFrame, endFrame };
 }

@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { createTerrainTileLoader, DEFAULT_TERRAIN_LOADER_LIMITS, neighborBand, type TerrainLoaderLimits } from "../src/terrain/terrainLoader.js";
+import { createTerrainInterest, createTerrainTileLoader, DEFAULT_TERRAIN_LOADER_LIMITS, neighborBand, type TerrainLoaderLimits } from "../src/terrain/terrainLoader.js";
 import { sampleTerrainGrid, sampleTerrainGridRow, terrainGridColumns, type TerrainGrid, type TerrainTile } from "../src/terrain/terrainGrid.js";
 import { terrainMeshTarget } from "../src/babylon/terrainMesh.js";
 import { collectTerrainHeightPixels, sampleTerrainHeightPixels } from "../src/browser/terrainHeightPixels.js";
@@ -293,6 +293,75 @@ describe("elevation cache bytes (L6)", () => {
     loader.dispose();
   });
 
+  it("charges shared heights until the last fallback alias expires, even when the parent leaves first", async () => {
+    const asked: string[] = [];
+    const loader = loaderFor(16, 2, new Set(["7/40/60"]), { cacheEntries: 2, cacheBytes: 2 * 1024 }, asked);
+    const child = { z: 7, x: 40, y: 60 };
+    const parent = await loader.load(child);
+    expect(await loader.load(child)).toBe(parent); // Promote the child past its parent.
+    await loader.load(tile(1));
+    expect(loader.getMetrics().cachedBytes).toBe(2 * 1024);
+    expect(await loader.load(child)).toBe(parent);
+    await loader.load(tile(2));
+    expect(loader.getMetrics().cachedBytes).toBe(2 * 1024);
+    await loader.load(tile(3));
+    expect(loader.getMetrics().cachedBytes).toBe(2 * 1024);
+    asked.length = 0;
+    await loader.load(child);
+    expect(asked).toEqual(["6/20/30"]);
+    loader.dispose();
+  });
+
+  it("reuses a retained patch centre without fetching it or retaining its neighbours", async () => {
+    const asked: string[] = [];
+    const loader = loaderFor(16, 2, new Set(), { cacheEntries: 1, reuseEntries: 16 }, asked);
+    const patch = await loader.loadPatch(tile(2));
+    asked.length = 0;
+    const interest = createTerrainInterest();
+    const arrived = loader.whenLoaded(tile(2), interest);
+    const first = loader.load(tile(2), true, interest);
+    expect(loader.load(tile(2))).toBe(first);
+    const raw = await first;
+    await arrived;
+    expect(raw.heights).toBe(patch.heights);
+    expect(raw.neighbors).toBeUndefined();
+    expect(asked).toEqual([]);
+    expect(loader.getMetrics()).toMatchObject({ cachedBytes: 1024, reused: 1, active: 0, queued: 0 });
+    interest.release();
+    loader.dispose();
+    await expect(loader.load(tile(1))).rejects.toThrow();
+  });
+
+  it("bounds the weak index, rejects withdrawn claims and skips detached arrays", async () => {
+    const asked: string[] = [];
+    const loader = loaderFor(16, 2, new Set(), { cacheEntries: 1, reuseEntries: 1 }, asked);
+    const oldest = await loader.load(tile(1));
+    const latest = await loader.load(tile(2));
+    await loader.load(tile(3));
+    const interest = createTerrainInterest();
+    interest.release();
+    await expect(loader.load(tile(2), false, interest)).rejects.toThrow();
+    expect(loader.getMetrics().reused).toBe(0);
+    expect((await loader.load(tile(2))).heights).toBe(latest.heights);
+    expect((await loader.load(tile(1))).heights).not.toBe(oldest.heights);
+    structuredClone(latest.heights, { transfer: [latest.heights.buffer] });
+    expect((await loader.load(tile(2))).heights.length).toBe(256);
+    expect(asked).toEqual(["6/1/30", "6/2/30", "6/3/30", "6/1/30", "6/2/30"]);
+    loader.dispose();
+  });
+
+  it("reuses only the real source tile when a missing child is evicted", async () => {
+    const loader = loaderFor(16, 2, new Set(["7/40/60"]), { cacheEntries: 1, reuseEntries: 2 });
+    const child = { z: 7, x: 40, y: 60 };
+    const parent = await loader.load(child);
+    await loader.load(tile(1));
+    const again = await loader.load(child);
+    expect(again).toMatchObject(tile(20));
+    expect(again.heights).toBe(parent.heights);
+    expect(loader.getMetrics()).toMatchObject({ cachedBytes: 1024, reused: 1 });
+    loader.dispose();
+  });
+
   it("keeps the count as the only bound without one", async () => {
     const asked: string[] = [];
     const loader = loaderFor(16, 2, new Set(), { cacheEntries: 2 }, asked);
@@ -326,8 +395,10 @@ describe("elevation cache bytes (L6)", () => {
     const again = await loader.load(tile(2));
     expect(asked).toEqual([]);
     expect([...again.heights]).toEqual([...heightsOf(tile(2), 16)]);
+    expect(loader.getMetrics()).toMatchObject({ decodedDemTiles: 4, redecodedDemTiles: 1 });
     await loader.load(tile(1));
     expect(asked).toEqual(["6/1/30"]);
+    expect(loader.getMetrics()).toMatchObject({ decodedDemTiles: 5, redecodedDemTiles: 1 });
     // 1 was decoded last, so 3 went.
     asked.length = 0;
     await loader.load(tile(2)); await loader.load(tile(1));
@@ -373,6 +444,43 @@ describe("elevation cache bytes (L6)", () => {
     asked.length = 0;
     await loader.load(tile(10));
     expect(asked).toEqual([]);
+    loader.dispose();
+  });
+
+  it("does not retain session-owned bodies or recount bytes on temporary hits", async () => {
+    const bytes: number[] = [];
+    let sessionBody: "hit" | "offered" = "offered";
+    const loader = createTerrainTileLoader<Blob, AbortSignal>({
+      ports: { createAbortController: () => new AbortController(), requestSignal: signal => signal,
+        fetchTile: async () => ({ ok: true, status: 200, blob: async () => new Blob(["synthetic tile"]), sessionBody }),
+        byteLength: blob => blob.size },
+      limits: () => ({ ...DEFAULT_TERRAIN_LOADER_LIMITS, cacheEntries: 0, encodedBytes: 1024 }),
+      onBytes: size => bytes.push(size),
+      decode: async () => ({ size: 1, heights: new Float32Array([1]) }),
+    });
+    await loader.load(tile(1));
+    expect(loader.getMetrics().encodedBytes).toBe(0);
+    expect(bytes).toEqual(["synthetic tile".length]);
+    sessionBody = "hit";
+    await loader.load(tile(1));
+    expect(loader.getMetrics().encodedBytes).toBe(0);
+    expect(bytes).toEqual(["synthetic tile".length]);
+    loader.dispose();
+  });
+
+  it("does not count bytes from a session hit", async () => {
+    const bytes: number[] = [];
+    const loader = createTerrainTileLoader<Blob, AbortSignal>({
+      ports: { createAbortController: () => new AbortController(), requestSignal: signal => signal,
+        fetchTile: async () => ({ ok: true, status: 200, blob: async () => new Blob(["synthetic tile"]), sessionBody: "hit" }),
+        byteLength: blob => blob.size },
+      limits: () => ({ ...DEFAULT_TERRAIN_LOADER_LIMITS, encodedBytes: 1024 }),
+      onBytes: size => bytes.push(size),
+      decode: async () => ({ size: 1, heights: new Float32Array([1]) }),
+    });
+    await loader.load(tile(1));
+    expect(loader.getMetrics()).toMatchObject({ encodedBytes: 0, cachedBytes: 4 });
+    expect(bytes).toEqual([]);
     loader.dispose();
   });
 });

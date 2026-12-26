@@ -198,3 +198,45 @@ it("asks a moved region for the support column only where its center's ground is
   ground.set(1, 300); owner.tick(800); expect(owner.demands()[0].supportRequired).toBe(false);
   owner.dispose();
 });
+
+it("stops continuous rendering at ground readiness and retains explicit detail across altitude updates", () => {
+  let ground = 210;
+  let pendingGround = 1;
+  const begin = vi.fn(), end = vi.fn();
+  const owner = createTerrainRegions({
+    nowMs: () => 0, sourceGeneration: () => 1,
+    coverage: () => coverage(0, 0),
+    groundHeight: () => ground,
+    groundCoverage: () => ({ readyTiles: pendingGround ? 0 : 1, totalTiles: 1, pendingTiles: pendingGround, unavailable: false }),
+    unavailableReason: () => null,
+    beginContinuous: begin, endContinuous: end, requestRender: vi.fn(),
+  });
+  const base = options();
+  const lease = owner.prepare({
+    ...base,
+    region: { ...base.region, center: { latDeg: 44.97, lonDeg: -93.27, altitudeMeters: 310 }, ground: { googleErrorMeters: 1, rasterZoom: 16 } },
+  });
+  // Even though an airborne sphere touches zero tiles (minimumReady/finalReady true) and
+  // a coarse ancestor already yields a ground height, groundReady stays false and supportRequired stays true.
+  owner.tick(200);
+  expect(lease.read()).toMatchObject({ minimumReady: true, finalReady: true, groundHeightMeters: 210, groundReady: false });
+  expect(owner.demands()[0].supportRequired).toBe(true);
+  expect(end).not.toHaveBeenCalled();
+
+  // A settled column can stop drawing frames while keeping the fine tile selected.
+  ground = 380.62;
+  pendingGround = 0;
+  owner.tick(400);
+  expect(lease.read()).toMatchObject({ minimumReady: true, finalReady: true, groundHeightMeters: 380.62, groundReady: true });
+  expect(owner.demands()[0].supportRequired).toBe(true);
+  expect(end).toHaveBeenCalledOnce();
+  const region = owner.demands()[0].region;
+  lease.update({ ...region, center: { ...region.center, altitudeMeters: ground + 100 } });
+  expect(owner.demands()[0].supportRequired).toBe(true);
+  owner.tick(600);
+  expect(lease.read().groundReady).toBe(true);
+  expect(end).toHaveBeenCalledTimes(2);
+  lease.update({ center: owner.demands()[0].region.center, radiusMeters: region.radiusMeters });
+  expect(owner.demands()[0].supportRequired).toBe(false);
+  owner.dispose();
+});

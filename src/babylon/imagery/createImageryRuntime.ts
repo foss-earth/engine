@@ -1,3 +1,6 @@
+import { createPredictionOutline, type ImageryPredictionDecision } from "./imageryPredictionOutline.js";
+import { createImageryPrediction, rankImageryPredictions, type ImageryPrediction } from "./imageryPrediction.js";
+import { FORECAST_DEFAULTS, MAX_PREDICTION_SLOTS, type ImageryForecastTuning } from "../../terrain/imagery/forecastLimits.js";
 import type { Material, Scene, TransformNode } from "@babylonjs/core";
 import { finishOwnedCleanup } from "../ownedCleanup.js";
 import { tileContains, type TileId } from "../../terrain/imagery/imageryGeometry.js";
@@ -49,7 +52,9 @@ export interface ImageryFocusRequest {
 }
 
 /** How imagery is chosen and drawn, beyond its budgets: the `map.imagery.*` parameters. */
-export interface ImageryTuning {
+export interface ImageryTuning extends ImageryForecastTuning {
+  focusLookaheadMs?: number;
+  eyeLookaheadMs?: number;
   /** New traversals for a moving view start at most this often, in ms; the last view is always selected. */
   reselectWhileMovingMs: number;
   /** Texture samples along steep views. */
@@ -95,6 +100,7 @@ export interface ImageryFeedback {
 }
 
 export interface ImageryDiagnostics {
+  prediction: { allowed: boolean; targets: ImageryPrediction[]; decisions: ImageryPredictionDecision[] };
   requestedSource: string;
   displayedSource: string | null;
   offset: number;
@@ -150,6 +156,8 @@ export interface ImageryRuntimeOptions {
   requestRender(): void;
   /** The focus region to load as well as, or instead of, the view; null or omitted: the view only. */
   getFocus?(): ImageryFocusRequest | null;
+  /** Selected anchor, including the orbit target in view-only mode. */
+  getPredictionFocus?(): ImageryFocusRequest["position"] | null;
   /**
    * The point the regions the view sees are measured from, in ECEF metres:
    * `map.focus.refineBasemapFrom`. Null or omitted: their projected size.
@@ -187,6 +195,9 @@ export interface ImageryRuntime {
   setLimits(limits: ImageryResourceLimits): void;
   /** New tuning; a new number of page tables reallocates the atlas the same way. */
   setTuning(tuning: ImageryTuning): void;
+  /** Cancel speculation and discard velocity when pausing. */
+  resetPrediction(): void;
+  setPredictionVisible(visible: boolean): void;
   setSource(source: ImageryDescriptor): void;
   setOffset(offset: number): void;
   /** Draws a terrain patch's material from the atlas. */
@@ -332,6 +343,7 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
     limits,
     now,
     createAbortController: options.createAbortController,
+    maxConcurrentForSource: () => requested?.descriptor.requestPolicy?.maxConcurrent,
     onChange: () => { if (!disposed) options.requestRender(); },
     onError: options.onError,
   });
@@ -505,6 +517,20 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
     };
   }
 
+  let predict = createImageryPrediction();
+  let decisions: ImageryPredictionDecision[] = [];
+  let outline: ReturnType<typeof createPredictionOutline> | undefined;
+  let outlineRevision = 0;
+  let visibleDemand: ImageryRequest[] | null = null;
+  function resetPrediction(): void {
+    predict = createImageryPrediction();
+    decisions = [];
+    if (outline?.update(decisions)) outlineRevision++;
+    const visible = visibleDemand;
+    visibleDemand = null;
+    if (visible) residency.setDemand(visible);
+  }
+
   function demand(source: SourceState, current: ImageryPlan): void {
     const requests: ImageryRequest[] = [];
     const sourceKey = imageSourceKey(source.capabilities);
@@ -525,8 +551,10 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
     for (const root of current.coverage) requests.push(request(root, null, COVERAGE_PRIORITY, true));
     const target = current.physicalTarget;
     const exceed = (footprint: number) => Math.max(0, footprint / target - 1);
+    let finest = -1;
     for (const leaf of current.leaves) {
       if (leaf.sea || leaf.presumedMissing || residency.isMissing(leaf.imageKey)) continue;
+      finest = Math.max(finest, leaf.tile.z);
       const pages = leaf.pages;
       const pageLevel = leaf.tile.z + Math.log2(Math.sqrt(pages));
       // Improvement over what the display shows there now, per byte to decode and upload.
@@ -547,6 +575,39 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
       }
     }
     for (const tile of current.mergeCandidates) requests.push(request(tile, null, 1e-9, false));
+    decisions = [];
+    visibleDemand = null;
+    const policy = source.descriptor.requestPolicy;
+    const focusMs = tuning.focusLookaheadMs ?? 0, eyeMs = tuning.eyeLookaheadMs ?? 0;
+    if (policy?.prefetch === true && (focusMs > 0 || eyeMs > 0)) {
+      const at = now();
+      const focus = focusMs > 0 || (tuning.orbitShare ?? 0) > 0 ? options.getPredictionFocus?.() ?? lastFocus?.position ?? null : null;
+      const candidates = rankImageryPredictions(
+        predict("focus", focus, at, focusMs, source.descriptor, finest, tuning),
+        predict("eye", lastView?.camera ?? null, at, eyeMs, source.descriptor, finest, tuning, focus), tuning.eyeShare);
+      // Never extend a backlog. Charge all outstanding visible work first,
+      // including stand-ins, and leave a download slot for the next view.
+      const cap = Math.min(limits.concurrentRequests, policy.maxConcurrent ?? Infinity);
+      let pending = 0;
+      for (const item of requests) if (!residency.isResident(item.imageKey)) pending++;
+      const stats = residency.stats();
+      const busy = stats.overflow || stats.unplaced || stats.queued || stats.staged || stats.uploading
+        || stats.failed || capacityBlocked || pendingTableJobs.size;
+      const slots = Math.min(MAX_PREDICTION_SLOTS, Math.max(0, Math.floor(tuning.predictionSlots ?? FORECAST_DEFAULTS.predictionSlots)));
+      let spare = busy ? 0 : Math.min(slots, cap - 1 - pending - stats.inFlight, limits.queuedRequests - pending);
+      for (const candidate of candidates) {
+        const tile = candidate.tile;
+        const key = standardKey(source, tile);
+        const reason = slots === 0 ? "preview" : spare < 1 ? "busy" : residency.isResident(key) ? "resident" : residency.isMissing(key) ? "missing"
+          : requests.some(item => item.imageKey === key) ? "already-demanded" : options.surface.isSea?.(tile) ? "sea" : "requested";
+        decisions.push({ ...candidate, reason });
+        if (reason !== "requested") continue;
+        visibleDemand ??= requests.slice();
+        requests.push({ ...request(tile, null, 0, false), speculative: true });
+        spare--;
+      }
+    }
+    if (outline?.update(decisions)) outlineRevision++;
     residency.setDemand(requests);
   }
 
@@ -1365,7 +1426,7 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
     const ownedPatches = [...patches.values()];
     wakeTimer = undefined; wakeAt = Infinity; atlas = null; retiredAtlas = null; patches.clear();
     finishOwnedCleanup([
-      () => stopWake?.(), () => stopCapacity?.(),
+      () => stopWake?.(), () => stopCapacity?.(), () => outline?.update([]),
       () => engine.onContextRestoredObservable?.removeCallback(onContextRestored),
       () => residency.dispose(), ...otherResidencies.map(old => () => old.dispose()), () => options.releaseOwnedLoader?.(),
       ...ownedPatches.flatMap(patch => [
@@ -1384,6 +1445,7 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
   return {
     get supported() { return atlas !== null && requested !== null; },
     setLimits(next) {
+      resetPrediction();
       const reallocating = next.gpuBytes !== limits.gpuBytes;
       limits = { ...next };
       if (reallocating) reallocate("gpu-budget");
@@ -1391,7 +1453,21 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
       restartSelection = true;
       options.requestRender();
     },
+    resetPrediction,
+    setPredictionVisible(visible) {
+      if (disposed || visible === Boolean(outline)) return;
+      if (visible) outline = createPredictionOutline(options.scene, worldRoot, options.surface);
+      if (outline?.update(visible ? decisions : [])) {
+        outlineRevision++;
+        options.requestRender();
+      }
+      if (!visible) outline = undefined;
+    },
     setTuning(next) {
+      const forecastChanged = (Object.keys(FORECAST_DEFAULTS) as (keyof ImageryForecastTuning)[]).some(key => next[key] !== tuning[key]);
+      if (forecastChanged || next.tablePatches !== tuning.tablePatches || next.focusLookaheadMs !== tuning.focusLookaheadMs || next.eyeLookaheadMs !== tuning.eyeLookaheadMs) {
+        resetPrediction();
+      }
       const reallocating = next.tablePatches !== tuning.tablePatches;
       const anisotropy = next.anisotropy !== tuning.anisotropy;
       tuning = { ...next, hysteresis: { ...next.hysteresis } };
@@ -1405,13 +1481,17 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
     },
     setSource(source) {
       const next = resolveSource(source);
+      resetPrediction();
       if (!next) {
         unsupportedReason = `${source.id} tiles are not a supported size.`;
         requested = null;
         refreshFeedback();
         return;
       }
-      if (requested && imageSourceKey(requested.capabilities) === imageSourceKey(next.capabilities)) return;
+      if (requested && imageSourceKey(requested.capabilities) === imageSourceKey(next.capabilities)) {
+        requested.descriptor = next.descriptor;
+        return;
+      }
       distributionGeneration += 1;
       clearDistributionPages();
       requested = next;
@@ -1503,7 +1583,7 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
       scheduleWake(residency.nextWakeAt());
     },
     getFeedback: () => feedback,
-    getDrawRevision: () => counters.publishes + counters.uploads,
+    getDrawRevision: () => counters.publishes + counters.uploads + outlineRevision,
     getDiagnostics() {
       const levels: Record<number, number> = {};
       const footprints: [number, number, number, number, number] = [0, 0, 0, 0, 0];
@@ -1535,6 +1615,7 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
           })),
           refinedPastMissing: plan.shortfall.refinedPastMissing,
         },
+        prediction: { allowed: requested?.descriptor.requestPolicy?.prefetch === true, targets: decisions.filter(item => item.reason === "requested"), decisions: [...decisions] },
         focus: focusDiagnostics(),
         residency: residency.stats(),
         atlas: atlas && layout && {

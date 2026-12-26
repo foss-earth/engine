@@ -218,3 +218,62 @@ it("keeps coordinates off the Location tab while the readout is showing them", a
     expect(host.querySelector('[aria-label="Location search"]')).not.toBeNull();
   } finally { await act(async () => root.unmount()); }
 });
+
+it("emits altitudeAboveGroundMeters when AGL is selected instead of treating it as ASL", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const onApply = vi.fn();
+  await act(async () => root.render(
+    <LocationPanel
+      initialLocation={{ latDeg: 44.97, lonDeg: -93.27, altMeters: 380, altitudeAboveGroundMeters: 15 }}
+      onApply={onApply}
+    />,
+  ));
+  try {
+    const altInput = host.querySelector<HTMLInputElement>('[aria-label="Altitude in meters"]')!;
+    const refSelect = host.querySelector<HTMLSelectElement>('[aria-label="Altitude reference"]')!;
+    const go = host.querySelector<HTMLButtonElement>('[aria-label="Go to location"]')!;
+
+    await edit(refSelect, "agl");
+    expect(altInput.placeholder).toBe("15");
+
+    // Typing 0 AGL emits 0 m AGL rather than 0 m ASL.
+    await edit(altInput, "0");
+    await act(async () => go.click());
+    expect(onApply).toHaveBeenLastCalledWith({ latDeg: 44.97, lonDeg: -93.27, altitudeAboveGroundMeters: 0 });
+
+    // A second AGL submission keeps aircraft mode and emits 100 m AGL.
+    await edit(altInput, "100");
+    await act(async () => go.click());
+    expect(onApply).toHaveBeenLastCalledWith({ latDeg: 44.97, lonDeg: -93.27, altitudeAboveGroundMeters: 100 });
+
+    // Switching back to ASL emits absolute altMeters again.
+    await edit(refSelect, "asl");
+    await edit(altInput, "450");
+    await act(async () => go.click());
+    expect(onApply).toHaveBeenLastCalledWith({ latDeg: 44.97, lonDeg: -93.27, altMeters: 450 });
+  } finally { await act(async () => root.unmount()); }
+});
+
+it("does not reinterpret an untouched absolute altMeters as AGL when current AGL is unknown", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const onApply = vi.fn();
+  await act(async () => root.render(
+    <LocationPanel
+      initialLocation={{ latDeg: 44.97, lonDeg: -93.27, altMeters: 380 }}
+      onApply={onApply}
+    />,
+  ));
+  try {
+    const refSelect = host.querySelector<HTMLSelectElement>('[aria-label="Altitude reference"]')!;
+    const go = host.querySelector<HTMLButtonElement>('[aria-label="Go to location"]')!;
+    await edit(refSelect, "agl");
+    await act(async () => go.click());
+    expect(onApply).toHaveBeenLastCalledWith({ latDeg: 44.97, lonDeg: -93.27, altMeters: 380 });
+  } finally { await act(async () => root.unmount()); }
+});

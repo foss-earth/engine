@@ -106,6 +106,8 @@ export interface ImageryRequest {
   url: string;
   width: number;
   height: number;
+  /** Withdraw immediately when the predicted tile leaves demand. */
+  speculative?: boolean;
   /** Higher loads first. */
   priority: number;
   /** Fallback coverage: loaded before everything else. */
@@ -710,7 +712,7 @@ export function createImageryResidency<TSignal extends NavigationAbortSignal>(op
         }
         if (entry.state === "queued" || entry.state === "staged" || entry.state === "uploading" || entry.state === "failed") {
           retiring.push([key, entry]);
-        } else if (entry.state === "loading" && !sources.has(entry.request.sourceKey)) {
+        } else if (entry.state === "loading" && (entry.request.speculative || !sources.has(entry.request.sourceKey))) {
           // A switched source makes its in-flight work obsolete; otherwise
           // let it finish rather than thrash while the camera moves.
           retiring.push([key, entry]);

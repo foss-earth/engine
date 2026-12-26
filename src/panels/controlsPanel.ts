@@ -1,5 +1,5 @@
-import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
-import type { createIconButton, createParameterSection, createSectionsElement, appendHostSections, ParameterSectionOptions, SectionsElementEntry } from "@g-ai/3d-ui/browser";
+import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
+import type { createIconButton, createParameterSection, createSectionsElement, appendHostSections, ParameterSectionOptions, SectionsElementEntry } from "@g-ai/tabs-ui/browser";
 import { INPUT_SENSITIVITY_IDS } from "../settings/catalogue/controls.js";
 import type { InputModeHudHandle } from "./inputModeHud.js";
 import type { GlobeNavigationAnchors } from "../input/navigationAnchors.js";

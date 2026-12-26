@@ -56,6 +56,28 @@ function heldPreparer() {
 }
 
 describe("ground immutable index integration", () => {
+  it("limits both indexed queries and Babylon fallback to the supplied scene-ordered candidates", () => {
+    const { scene } = fixture();
+    const candidate = MeshBuilder.CreateBox("candidate", { size: 2 }, scene);
+    const excluded = MeshBuilder.CreateBox("excluded", { size: 2 }, scene);
+    excluded.position.x = 100;
+    excluded.computeWorldMatrix(true);
+    const ray = new Ray(new Vector3(0, 10, 0), new Vector3(0, -1, 0), 20);
+    const candidates = new Set<AbstractMesh>([candidate]);
+    const worker = heldPreparer();
+    const acceleration = createGroundAcceleration({ preparer: worker.preparer, now: () => 0 });
+    const predicate = vi.fn((_mesh: AbstractMesh) => true);
+    const reference = scene.pickWithRay(ray, mesh => mesh === candidate, false);
+    const pickWithRay = vi.spyOn(scene, "pickWithRay");
+
+    const actual = acceleration.pick(scene, ray, predicate, candidates);
+
+    expect(actual).toMatchObject({ hit: true, pickedMesh: candidate, distance: reference!.distance });
+    expect(predicate).not.toHaveBeenCalledWith(excluded);
+    expect(pickWithRay).toHaveBeenCalledOnce();
+    acceleration.dispose();
+  });
+
   it("keeps current triangles while a build is pending and invalidates a completed index immediately on mutation", async () => {
     const { scene } = fixture(), mesh = f32(MeshBuilder.CreateGround("ground", { width: 20, height: 20, subdivisions: 4 }, scene));
     let revision = 1;
@@ -135,6 +157,7 @@ describe("ground immutable index integration", () => {
       root.computeWorldMatrix(true); for (const mesh of scene.meshes) mesh.computeWorldMatrix(true);
       for (const visible of [true, false]) {
         unsupported.isVisible = visible;
+        scene.incrementRenderId();
         for (const length of [5, 7.83, 8, 14.83, 15, 100]) for (const direction of [{ x: 1, y: 0, z: 0 }, { x: 1, y: 0.1, z: -0.1 }]) {
           expect(query.raycast(origin, direction, length)).toEqual(reference.raycast(origin, direction, length));
         }
@@ -142,8 +165,9 @@ describe("ground immutable index integration", () => {
     }
     root.rotation.setAll(0); root.position.setAll(0); root.scaling.setAll(1); root.computeWorldMatrix(true);
     first.computeWorldMatrix(true); tied.computeWorldMatrix(true); unsupported.isVisible = false;
+    scene.incrementRenderId();
     expect(query.raycast(origin, direction, 40)?.meshId).toBe("first");
-    first.setEnabled(false); expect(query.raycast(origin, direction, 40)?.meshId).toBe("tied");
+    first.setEnabled(false); scene.incrementRenderId(); expect(query.raycast(origin, direction, 40)?.meshId).toBe("tied");
     const morph = new MorphTargetManager(scene); tied.morphTargetManager = morph;
     expect(query.raycast(origin, direction, 40)).toEqual(reference.raycast(origin, direction, 40));
     acceleration.dispose();

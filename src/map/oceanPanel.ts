@@ -1,10 +1,10 @@
-import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import type {
   appendHostSections,
   createParameterSection,
   createSectionsElement,
   ParameterSectionOptions,
-} from "@g-ai/3d-ui/browser";
+} from "@g-ai/tabs-ui/browser";
 import { OCEAN_TAB } from "../settings/catalogue/map.js";
 
 export interface OceanPanelUiPorts {

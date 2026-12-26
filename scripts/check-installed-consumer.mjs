@@ -43,7 +43,7 @@ for (const artifact of manifest.archives) {
   pins.push({ name: artifact.name, version: artifact.version, path, sha256: digest, bytes: data.length, integrity });
 }
 const sourcePackage=JSON.parse(await readFile(join(owner,'package.json'),'utf8'));
-const requiredNames=['@foss-earth/engine', '@g-ai/3d-ui', '@foss-earth/renderer', '@babylonjs/core', '@felipegalind0/gamepad-tools', '3d-tiles-renderer', 'react', 'react-dom', 'typescript', '@types/node', '@types/react', '@types/react-dom', '@foss-earth/images', 'jsdom', '@foss-earth/sky'];
+const requiredNames=['@foss-earth/engine', '@g-ai/tabs-ui', '@foss-earth/renderer', '@babylonjs/core', '@felipegalind0/gamepad-tools', '3d-tiles-renderer', 'react', 'react-dom', 'typescript', '@types/node', '@types/react', '@types/react-dom', '@foss-earth/images', 'jsdom', '@foss-earth/sky'];
 for (const name of requiredNames) {
   assert(dependencies[name], `Missing exact installed-consumer artifact: ${name}.`);
   const expected=name===sourcePackage.name?sourcePackage.version:sourcePackage.dependencies?.[name]??sourcePackage.peerDependencies?.[name]??sourcePackage.devDependencies?.[name];
@@ -105,7 +105,7 @@ export async function resolve(specifier, context, nextResolve) {
   if (!result.url.startsWith('file:')) throw new Error('Non-file consumer module: ' + result.url);
   const path = await realpath(fileURLToPath(result.url));
   if (path !== base && !path.startsWith(base + '/')) throw new Error('Consumer module escaped isolated workspace: ' + path);
-  if(process.env.CONSUMER_FORBID_PEERS==='1'&&/[/]node_modules[/](?:@foss-earth[/](?:renderer|sky)|@g-ai[/]3d-ui|@babylonjs[/]core|react(?:-dom)?)(?:[/]|$)/.test(path))throw new Error('PURE_IMPORTED_PEER');
+  if(process.env.CONSUMER_FORBID_PEERS==='1'&&/[/]node_modules[/](?:@foss-earth[/](?:renderer|sky)|@g-ai[/]tabs-ui|@babylonjs[/]core|react(?:-dom)?)(?:[/]|$)/.test(path))throw new Error('PURE_IMPORTED_PEER');
   return result;
 }`;
 await writeFile(join(workspace, 'guard.mjs'), guardSource);
@@ -118,7 +118,7 @@ Module._resolveFilename = function (...args) {
   if (Module.isBuiltin(resolved)) return resolved;
   const path = fs.realpathSync(resolved);
   if (path !== base && !path.startsWith(base + '/')) throw new Error('Consumer CommonJS module escaped isolated workspace: ' + path);
-  if(process.env.CONSUMER_FORBID_PEERS==='1'&&/[/]node_modules[/](?:@foss-earth[/](?:renderer|sky)|@g-ai[/]3d-ui|@babylonjs[/]core|react(?:-dom)?)(?:[/]|$)/.test(path))throw new Error('PURE_IMPORTED_PEER');
+  if(process.env.CONSUMER_FORBID_PEERS==='1'&&/[/]node_modules[/](?:@foss-earth[/](?:renderer|sky)|@g-ai[/]tabs-ui|@babylonjs[/]core|react(?:-dom)?)(?:[/]|$)/.test(path))throw new Error('PURE_IMPORTED_PEER');
   return resolved;
 };`);
 await writeFile(join(workspace, 'core.ts'), await readFile(join(owner, 'fixtures', 'consumer.ts')));
@@ -186,7 +186,7 @@ const guarded = ['--require', './guard.cjs', '--loader', './guard.mjs'];
 await writeFile(join(workspace,'pure.mjs'),`import assert from 'node:assert/strict';for(const name of ['document','window','navigator','fetch','requestAnimationFrame'])Object.defineProperty(globalThis,name,{configurable:true,get(){throw new Error('PURE_HOST_GLOBAL:'+name);}});const core=await import('@foss-earth/engine');const lookup=await import('@foss-earth/engine/location-provider');assert.equal(typeof core.createNavigationOwner,'function');assert.equal(typeof lookup.createLocationSearch,'function');`);
 await run(process.execPath,[...guarded,'./pure.mjs'],'pure',{...environment,CONSUMER_FORBID_PEERS:'1'});
 await run(process.execPath,[...guarded,'./surface-readiness.mjs'],'surface-readiness',{...environment,CONSUMER_FORBID_PEERS:'1'});
-await writeFile(join(workspace,'peer-negative.mjs'),`import assert from 'node:assert/strict';await assert.rejects(import('@g-ai/3d-ui/settings'),/PURE_IMPORTED_PEER/);`);
+await writeFile(join(workspace,'peer-negative.mjs'),`import assert from 'node:assert/strict';await assert.rejects(import('@g-ai/tabs-ui/settings'),/PURE_IMPORTED_PEER/);`);
 await run(process.execPath,[...guarded,'./peer-negative.mjs'],'pure-peer-negative',{...environment,CONSUMER_FORBID_PEERS:'1'});
 await run(process.execPath, [...guarded, './consumer.mjs'], 'runtime', environment);
 await run(process.execPath, [...guarded, './visualization-consumer.mjs'], 'visualization', environment);

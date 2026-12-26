@@ -20,4 +20,36 @@ describe("opt-in terrain capture", () => {
     expect(snapshot.gpuTimeMs).toBeNull();
     expect(() => createTerrainPerformanceCapture(Infinity)).toThrow();
   });
+
+  it("copies optional resource counters and leaves unknown fields absent", () => {
+    const capture = createTerrainPerformanceCapture(1);
+    const value = { adoptedTiles: 1, cachedTiles: 2, adoptedTriangles: 3, cachedTriangles: 4,
+      meshBytes: 5, textureBytes: 6, decodedDemBytes: null, retainedDemBytes: 7,
+      pendingTiles: 8, activeDemRequests: null, queuedDemRequests: null,
+      encodedDemBytes: 9, reusedDemGrids: 10, decodedDemTiles: 11, redecodedDemTiles: 12 };
+    capture.recordResources(value, 1000);
+    value.encodedDemBytes = 99;
+    const resources = capture.snapshot().resources;
+    expect(resources).toMatchObject({ encodedDemBytes: 9, reusedDemGrids: 10, decodedDemTiles: 11, redecodedDemTiles: 12 });
+    capture.recordResources({ adoptedTiles: 0, cachedTiles: 0, adoptedTriangles: 0, cachedTriangles: 0,
+      meshBytes: 0, textureBytes: 0, decodedDemBytes: null, retainedDemBytes: 0,
+      pendingTiles: 0, activeDemRequests: null, queuedDemRequests: null }, 2000);
+    expect(capture.snapshot().resources).not.toHaveProperty("encodedDemBytes");
+    expect(capture.snapshot().resources).not.toHaveProperty("reusedDemGrids");
+    expect(capture.snapshot().modelQueues).toBeNull();
+  });
+
+  it("copies only model queue counts and maintains lifetime peak and sample count", () => {
+    const capture = createTerrainPerformanceCapture(1);
+    expect(capture.snapshot().modelQueues).toBeNull();
+    const first = { queued: 1, downloading: 2, parsing: 3, waitingToParse: 8,
+      preparingChildren: 4, cachedTiles: 5, visibleTiles: 6, extra: 123 };
+    const second = { queued: 7, downloading: 8, parsing: 9, waitingToParse: 3,
+      preparingChildren: 10, cachedTiles: 11, visibleTiles: 12, extra: 456 };
+    capture.recordModelQueues(first);
+    capture.recordModelQueues(second);
+    const snapshot = capture.snapshot();
+    expect(snapshot.modelQueues).toEqual({ queued: 7, downloading: 8, parsing: 9, waitingToParse: 3,
+      preparingChildren: 10, cachedTiles: 11, visibleTiles: 12, peakWaitingToParse: 8, samples: 2 });
+  });
 });

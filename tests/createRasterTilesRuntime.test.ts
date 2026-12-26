@@ -1121,8 +1121,12 @@ describe("raster imagery and terrain lifecycle", () => {
       camera.addBehavior(new GeospatialClippingBehavior());
       const controller = new CameraController(camera);
       const currentView = { latDeg: 36.1, lonDeg: -112.14, zoomMeters: 300, pitchDeg: 20, headingDeg: 0 };
+      // Exercise resolution order independently of the host's CPU load.
+      // Each synthetic frame has time to commit the completed mesh batch.
+      let frameMs = 0;
       const runtime = createRasterTilesRuntime({
         scene,
+        nowMs: () => frameMs,
         source: RASTER_BASE_MAP_SOURCES[0],
         imagery: "atlas",
         getViewState: () => currentView,
@@ -1134,7 +1138,6 @@ describe("raster imagery and terrain lifecycle", () => {
         scene.render();
         runtime.update();
 
-        getAppSettings().set("map.terrain.meshRebuildTimePerFrame", 50);
         // Settle terrain with detail (fine) tiles resolving before their coarse stand-ins (b - a).
         // Under robustOrbitLOD, a tile's own HD elevation must not be overwritten by its z-4 stand-in.
         for (let round = 0; round < 6 && pending.terrain.length; round++) {
@@ -1145,6 +1148,7 @@ describe("raster imagery and terrain lifecycle", () => {
               load.resolve({ ...load.tile, size: 2, heights: new Float32Array([150, 150, 150, 150]) });
             }
             await flush();
+            frameMs += 16;
             scene.render();
             runtime.update();
           }

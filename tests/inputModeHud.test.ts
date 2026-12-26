@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
-import { checkChoice, createChoiceGroup } from "@g-ai/3d-ui/browser";
+import { createSettingsRegistry } from "@g-ai/tabs-ui/settings";
+import { checkChoice, createChoiceGroup } from "@g-ai/tabs-ui/browser";
 import { CONTROLS_PARAMETERS } from "../src/settings/catalogue/controls.js";
 import { createEngineMigrations } from "../src/settings/migrations.js";
 import type { HudInputMode } from "../src/input/inputSettings.js";
@@ -126,7 +126,7 @@ describe("input method section", () => {
   });
 });
 
-/** Stands in for @g-ai/3d-ui's attachParameterReset: a reset button in the widget's anchor, a span around a field. */
+/** Stands in for @g-ai/tabs-ui's attachParameterReset: a reset button in the widget's anchor, a span around a field. */
 function fakeResets() {
   const attached: { id: string; name?: string; widget: HTMLElement; button: HTMLButtonElement; destroyed: boolean }[] = [];
   const attachParameterReset = (_settings: unknown, document: Document, widget: HTMLElement, id: string, options: { name?: string } = {}) => {

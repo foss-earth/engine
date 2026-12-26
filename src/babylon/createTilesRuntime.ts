@@ -1,10 +1,13 @@
 import { describeGoogleTileFailure, readGoogleTileHttpFailure, type GoogleTileHttpFailure } from "../browser/describeGoogleTileFailure.js";
 import { measureMapResponse } from "../browser/mapDownloadMeter.js";
+import type { TilePayloadHost } from "../browser/tilePayloadCache.js";
+import { createHostedTileSession, type HostedTileLimits } from "../browser/hostedTileSession.js";
+import { createTileTextureBudget } from "./tileTextureBudget.js";
 import { Frustum, Matrix, Plane, Vector3, type AbstractMesh, type Scene, type TransformNode } from "@babylonjs/core";
 import type { Tile, TilesRendererBase, TilesRendererBaseEventMap } from "3d-tiles-renderer/core";
 import type { GoogleCloudAuthPlugin } from "3d-tiles-renderer/core/plugins";
-import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
-import type { NumberRange } from "@g-ai/3d-ui/settings";
+import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
+import type { NumberRange } from "@g-ai/tabs-ui/settings";
 import { isSphereBelowHorizon } from "../terrain/imagery/imageryGeometry.js";
 import { ecefToGeodetic } from "../camera/cameraMath.js";
 import type { TerrainLightingAdapter } from "./imagery/terrainLightPlugin.js";
@@ -15,7 +18,7 @@ import { createNativeMapSettlement, NativeMapStartupError } from "./nativeMapSet
 import { finishOwnedCleanup } from "./ownedCleanup.js";
 import { createGoogleDetailDistribution, unavailableDetailDistribution } from "../terrain/detailDistribution.js";
 import type { DetailDistribution } from "../terrain/mapDetailPolicy.js";
-import { terrainRegionPriority, terrainRegionSupportPriority, type TerrainRegionDemand, type TerrainRegionOutlineSink } from "./terrainRegionBounds.js";
+import { terrainRegionPriority, terrainRegionSupportIntersects, terrainRegionSupportPriority, type TerrainRegionDemand, type TerrainRegionOutlineSink } from "./terrainRegionBounds.js";
 import { attachTerrainRegionHighlight } from "./terrainRegionHighlight.js";
 import type { TerrainRegionCoverage } from "../surface/terrainRegion.js";
 import { blendTerrainErrors, TERRAIN_PROXIMITY_DEFAULTS } from "../terrain/terrainSelector.js";
@@ -124,7 +127,8 @@ export interface GoogleTilesRuntimeOptions {
   /** Bound to the host renderer's readiness/timer policy. */
   whenMeshesReady: typeof whenMeshesReady;
   lighting: Pick<TerrainLightingAdapter, "followTerrainLight">;
-  responseRealm: { Response: typeof Response; TransformStream: typeof TransformStream };
+  responseRealm: { Response: typeof Response; TransformStream: typeof TransformStream;
+    payloadHost?: TilePayloadHost & { after(callback: () => void, delayMs: number): () => void } };
   recordMapRequest(url: string): void;
   resourceTiming(url: string): GoogleTileResourceTiming | null;
   online(): boolean | undefined;
@@ -139,6 +143,7 @@ export interface GoogleTilesRuntime {
    * `outline` receives the box of each tile still to load.
    */
   getRegionCoverage(demand: TerrainRegionDemand, tier: "minimum" | "final", outline?: TerrainRegionOutlineSink): TerrainRegionCoverage;
+  getSupportCoverage(demand: TerrainRegionDemand): TerrainRegionCoverage;
   /** Changes when the visible collision surface is replaced or removed. */
   getRevision(): number;
   /** What the `map.google.*` budgets bound right now. */
@@ -599,6 +604,8 @@ function applyViewMeasure(
   effectiveGeometricError: (tile: Tile, requestLoad: boolean) => number,
   isOceanTile: (tile: Tile, requestLoad: boolean) => boolean,
   getOceanRevision: () => number,
+  session: ReturnType<typeof createHostedTileSession> | undefined,
+  warmModel: (url: URL, backlog: number) => void,
 ): () => void {
   const renderer = tiles as GoogleTilesRendererWithViewError;
   const nativeCalculateTileViewError = renderer.calculateTileViewError.bind(renderer);
@@ -616,6 +623,27 @@ function applyViewMeasure(
   const boxBreaks = new Float64Array(8);
   const eyeTrajectory = { start: Vector3.Zero(), end: Vector3.Zero(), previous: Vector3.Zero(), at: Number.NaN, active: false, version: 0 };
   const focusTrajectory = { start: Vector3.Zero(), end: Vector3.Zero(), previous: Vector3.Zero(), at: Number.NaN, active: false, version: 0 };
+  const predicted = { start: Vector3.Zero(), end: Vector3.Zero(), previous: Vector3.Zero(), at: Number.NaN, active: false, version: 0 };
+  let prediction: HostedTileLimits | undefined;
+  let candidate: TileWithBabylonBounds | null = null;
+  let bestDistance = Infinity;
+  let tried = new WeakSet<Tile>();
+  let lastGrant: HostedTileLimits | undefined;
+  function backlog() {
+    const stats = (tiles as unknown as { stats?: { queued: number; downloading: number; parsing: number } }).stats;
+    return stats ? stats.queued + stats.downloading + stats.parsing : Infinity;
+  }
+  function warmCandidate(tile: TileWithBabylonBounds | null) {
+    if (!tile?.content?.uri || !tile.internal?.basePath || tiles.lruCache.has(tile)
+      || tiles.activeTiles.has(tile) || tiles.visibleTiles.has(tile)) return;
+    const work = backlog();
+    if (!session?.spare(work)) return;
+    // Never follow an external tileset to discover further candidates.
+    tried.add(tile);
+    let url: URL;
+    try { url = new URL(tile.content.uri, tile.internal.basePath + "/"); } catch { return; }
+    warmModel(url, work);
+  }
   // The adapter's preprocessNode constructs a fresh immutable volume for each
   // tile. Reuse its measurement while every capsule/error input is identical.
   // Weak keys release these entries when the renderer evicts their tiles.
@@ -657,14 +685,16 @@ function applyViewMeasure(
     const value = settings.get(id);
     return typeof value === "number" && Number.isFinite(value) ? value : fallback;
   };
-  const updateTrajectory = (trajectory: typeof eyeTrajectory, position: { x: number; y: number; z: number } | null, at: number, lookahead: number): void => {
+  const updateTrajectory = (trajectory: typeof eyeTrajectory, position: { x: number; y: number; z: number } | null, at: number,
+    lookahead: number, maxDistance = Infinity): void => {
     const wasActive = trajectory.active;
     trajectory.active = position !== null;
     if (!position) { trajectory.at = Number.NaN; if (wasActive) trajectory.version++; return; }
     const elapsed = (at - trajectory.at) / 1000;
     const dx = position.x - trajectory.previous.x, dy = position.y - trajectory.previous.y, dz = position.z - trajectory.previous.z;
     const displacement = Math.hypot(dx, dy, dz);
-    const scale = elapsed > 0 && displacement <= 2000 ? lookahead * Math.min(1 / elapsed, 1000 / Math.max(1e-9, displacement)) : 0;
+    const scale = elapsed > 0 && displacement <= 2000
+      ? Math.min(maxDistance / Math.max(1e-9, displacement), lookahead * Math.min(1 / elapsed, 1000 / Math.max(1e-9, displacement))) : 0;
     const endX = position.x + dx * scale, endY = position.y + dy * scale, endZ = position.z + dz * scale;
     if (!wasActive || !trajectory.start.equalsToFloats(position.x, position.y, position.z) || !trajectory.end.equalsToFloats(endX, endY, endZ)) trajectory.version++;
     trajectory.start.set(position.x, position.y, position.z);
@@ -683,6 +713,21 @@ function applyViewMeasure(
     const anchor = getTerrainDetailAnchor?.() ?? null;
     const nextFocus = getFocus?.() ?? null;
     const camera = scene.activeCamera;
+    // Ordinary view and safety selection are independent of this extra work.
+    // Read the authenticated grant once per traversal, never once per tile.
+    const grant = session?.current();
+    if (grant !== lastGrant) { lastGrant = grant; tried = new WeakSet(); predicted.at = Number.NaN; }
+    candidate = null;
+    bestDistance = Infinity;
+    if (grant) session?.reserveDemand(backlog());
+    prediction = camera && grant && session?.spare(backlog()) ? grant : undefined;
+    if (prediction) {
+      updateTrajectory(predicted, getProximityFocus?.() ?? nextFocus?.position ?? null,
+        nowMs?.() ?? 0, prediction.predictionSeconds, prediction.maxPredictionMeters);
+      if (!predicted.active || predicted.start.equals(predicted.end)) prediction = undefined;
+    } else {
+      predicted.at = Number.NaN;
+    }
     proximityEnabled = settings.get("map.terrain.robustOrbitLOD") === true && camera !== null && camera !== undefined;
     if ((anchor || nextFocus || proximityEnabled) && camera) {
       tiles.group.getWorldMatrix().invertToRef(worldToTiles);
@@ -771,6 +816,9 @@ function applyViewMeasure(
       eyeTrajectory.active = focusTrajectory.active = false;
     }
     nativeUpdate();
+    if (prediction) warmCandidate(candidate);
+    candidate = null;
+    prediction = undefined;
   };
 
   const errorAt = (tile: TileWithBabylonBounds, distance: number, requestLoad: boolean, seaMinDistance = 0): number => {
@@ -839,7 +887,7 @@ function applyViewMeasure(
 
   // Spheres use exact projection; the installed box contract uses the analytic
   // path above. Unknown/custom volumes retain the convex-distance fallback.
-  const capsuleDistance = (tile: TileWithBabylonBounds, trajectory: typeof eyeTrajectory): number => {
+  const capsuleDistance = (tile: TileWithBabylonBounds, trajectory: typeof eyeTrajectory, radius = radiusMeters): number => {
     const volume = tile.engineData.boundingVolume;
     const start = trajectory.start, end = trajectory.end;
     const dx = end.x - start.x, dy = end.y - start.y, dz = end.z - start.z;
@@ -850,7 +898,7 @@ function applyViewMeasure(
       fraction = Math.max(0, Math.min(1, ((sphere.center.x - start.x) * dx + (sphere.center.y - start.y) * dy + (sphere.center.z - start.z) * dz) / lengthSquared));
     }
     closestAnchor.set(start.x + fraction * dx, start.y + fraction * dy, start.z + fraction * dz);
-    if (sphere && Math.hypot(closestAnchor.x - sphere.center.x, closestAnchor.y - sphere.center.y, closestAnchor.z - sphere.center.z) - sphere.radius > radiusMeters) return Infinity;
+    if (sphere && Math.hypot(closestAnchor.x - sphere.center.x, closestAnchor.y - sphere.center.y, closestAnchor.z - sphere.center.z) - sphere.radius > radius) return Infinity;
     const projectedDistance = volume.distanceToPoint(closestAnchor);
     if (projectedDistance === 0 || lengthSquared === 0 || (volume.sphere && !volume.obb)) return projectedDistance;
     const box = volume.obb;
@@ -910,12 +958,28 @@ function applyViewMeasure(
       const priority = terrainRegionPriority(demand, distance);
       const support = terrainRegionSupportPriority(demand, distance);
       if (priority === null && support === null) continue;
-      const errorMeters = priority === null ? demand.minimum.googleErrorMeters : demand.final.googleErrorMeters;
+      const supportTarget = demand.region.ground?.googleErrorMeters ?? demand.minimum.googleErrorMeters;
+      const errorMeters = priority === null ? supportTarget
+        : support === null ? demand.final.googleErrorMeters
+          : Math.min(demand.final.googleErrorMeters, supportTarget);
       target.inView = true;
       // Metres of geometric error, explicitly independent of camera SSE.
       target.error = Math.max(target.error, tiles.errorTarget * effectiveGeometricError(tile, true) / errorMeters * 1.001);
       // Sphere first; the cone follows predicted time to arrival.
       target.distanceFromCamera = Math.min(target.distanceFromCamera, priority ?? support!);
+    }
+    if (!prediction || target.inView || !tile.content?.uri || tile.geometricError > prediction.predictionErrorMeters
+      || !/\.glb(?:\?|$)/.test(tile.content.uri) || tried.has(tile) || tiles.lruCache.has(tile)) return;
+    const distance = capsuleDistance(tile, predicted, prediction.predictionRadiusMeters);
+    if (distance > prediction.predictionRadiusMeters) return;
+    const sphere = tileSphere(tile);
+    if (sphere && isSphereBelowHorizon(closestAnchor, sphere.center, sphere.radius)) return;
+    // Observe the traversal without making tiles visible, refining parents or
+    // admitting siblings. Only the closest predicted arrival competes for IO.
+    const arrival = Vector3.Distance(predicted.start, closestAnchor);
+    if (arrival > 0 && arrival + distance < bestDistance) {
+      bestDistance = arrival + distance;
+      candidate = tile;
     }
   };
 
@@ -1013,7 +1077,9 @@ interface HostedTileSet {
 }
 
 /** Fetches tiles with the account token and keeps Google's copyright line, without putting the token on the query. */
-function createHostedTilesPlugin(credential: Extract<GoogleTilesCredential, { kind: "hosted" }>, fetchImpl: typeof fetch) {
+function createHostedTilesPlugin(credential: Extract<GoogleTilesCredential, { kind: "hosted" }>, fetchImpl: typeof fetch,
+  session: ReturnType<typeof createHostedTileSession> | undefined) {
+  const root = new URL(credential.rootUrl);
   const counts = new Map<string, number>();
   const attribution = { value: "", type: "string", collapsible: true };
   let bound: ((event: TileCopyrightEvent) => void) | null = null;
@@ -1042,16 +1108,21 @@ function createHostedTilesPlugin(credential: Extract<GoogleTilesCredential, { ki
       target.push(attribution);
     },
     async fetchData(uri: string, init?: RequestInit): Promise<Response> {
+      const url = new URL(uri, root);
+      if (url.origin !== root.origin || !url.pathname.startsWith("/v1/3dtiles/")) throw new Error("Unrecognized hosted tile origin or path.");
+      url.searchParams.delete("key");
       const load = async (refresh: boolean): Promise<Response> => {
-        const authorization = await credential.authorization(refresh ? { refresh: true } : undefined);
+        let authorization: string;
+        try { authorization = await credential.authorization(refresh ? { refresh: true } : undefined); }
+        catch (error) { session?.reset(); throw error; }
         if (!authorization.startsWith("Bearer ") || authorization.trim().length < "Bearer ".length + 8) {
+          session?.reset();
           throw new Error("Sign in again to use Google 3D Tiles.");
         }
-        const url = new URL(uri, credential.rootUrl);
-        url.searchParams.delete("key");
         const headers = new Headers(init?.headers);
         headers.set("Authorization", authorization);
-        return fetchImpl(url, { ...init, headers, credentials: "omit" });
+        const request: RequestInit = { ...init, headers, credentials: "omit", redirect: "error" };
+        return session ? session.request(url, request, authorization, fetchImpl) : fetchImpl(url, request);
       };
       let response = await load(false);
       if (response.status === 401) response = await load(true);
@@ -1109,6 +1180,38 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
   const settings = options.settings;
   let suspended = false;
   let disposed = false;
+  const payloadHost = options.responseRealm.payloadHost;
+  const hostedSession = credential.kind === "hosted" && payloadHost
+    ? createHostedTileSession(rootUrl, payloadHost, (callback, ms) => payloadHost.after(callback, ms)) : undefined;
+  if (hostedSession) setupCleanup.push(hostedSession.dispose);
+  // 0.4.24 releases a network slot at response headers. Count bodies still
+  // arriving and the entire parse queue when admitting the next batch.
+  const downloads = tiles.downloadQueue;
+  const state = (tiles as unknown as { stats?: { queued: number; downloading: number; parsing: number } }).stats;
+  let held = false;
+  if (hostedSession && state && typeof downloads.tryRunJobs === "function") {
+    const run = downloads.tryRunJobs.bind(downloads);
+    downloads.tryRunJobs = () => {
+      const limit = hostedSession.current()?.maxBufferedModels;
+      hostedSession.reserveDemand(state.downloading + state.parsing + state.queued);
+      if (!limit || suspended || disposed) { held = false; return run(); }
+      const configured = downloads.maxJobs;
+      const running = (downloads as unknown as { currJobs: number }).currJobs;
+      const slots = Math.max(0, limit - state.downloading - state.parsing);
+      const cap = Math.min(configured, running + slots);
+      held = cap < configured;
+      downloads.maxJobs = cap;
+      try { run(); } finally { downloads.maxJobs = configured; }
+    };
+  }
+  function resumeHeldDownloads() {
+    if (!held || suspended || disposed) return;
+    const limit = hostedSession?.current()?.maxBufferedModels;
+    if (!limit || (state && state.downloading + state.parsing < limit)) {
+      held = false;
+      downloads.scheduleJobRun();
+    }
+  }
 
   const oceanEnabled = (): boolean =>
     Boolean(options.coastline || options.createTerrainLoader) && (settings.has("map.ocean") ? settings.get("map.ocean") !== "off" : true);
@@ -1128,6 +1231,18 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
   let oceanSyncPending = false;
   let refreshViewSettings: () => void = () => {};
   const loadedModels = new Map<Tile, TransformNode>();
+  let budget: ReturnType<typeof createTileTextureBudget> | undefined;
+  let budgetGrant: HostedTileLimits | undefined;
+  function trimUnusedModels() {
+    const grant = hostedSession?.current();
+    if (grant !== budgetGrant) {
+      budgetGrant = grant;
+      budget = grant?.maxGpuBytes && grant.maxEvictions && grant.maxEvictionChecks
+        ? createTileTextureBudget(tiles, grant) : undefined;
+      if (budget) for (const [tile, model] of loadedModels) budget.loaded(tile, model);
+    }
+    budget?.trim();
+  }
   const oceanNowMs = options.nowMs ?? (typeof performance !== "undefined" && typeof performance.now === "function" ? () => performance.now() : Date.now);
   const tileOceanCache = new WeakMap<Tile, { revision: number; maskVersion: number; bufferMeters: number; minFetchDepth: number; enabled: boolean; requested: boolean; sea: boolean; mode: OceanSurfaceMode; radius: number; retryAt: number }>();
   const tileRectCache = new WeakMap<Tile, ReturnType<typeof googleBoundsMercatorRect>>();
@@ -1386,6 +1501,17 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
     effectiveGeometricError,
     isOceanTile,
     getOceanMeasureRevision,
+    hostedSession,
+    (url, backlog) => {
+      if (!hostedSession || credential.kind !== "hosted") return;
+      const pending = hostedSession.prefetch(url, backlog, options.createAbortController(),
+        () => credential.authorization(), async (input, init) => {
+          options.recordMapRequest(url.href);
+          const response = await fetch(input, init);
+          return options.onDownloadBytes ? measureMapResponse(response, options.onDownloadBytes, options.responseRealm) : response;
+        });
+      if (pending) work.track(pending);
+    },
   );
   applyLoadingParameters(tiles, settings);
   const loadingIds = new Set<string>(GOOGLE_LOADING_IDS);
@@ -1464,7 +1590,7 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
   // traversal still uses the view-error and parse hooks above.
   tiles.optimizedLoadStrategy = true;
 
-  const hostedPlugin = credential.kind === "hosted" ? createHostedTilesPlugin(credential, fetch) : null;
+  const hostedPlugin = credential.kind === "hosted" ? createHostedTilesPlugin(credential, fetch, hostedSession) : null;
   const authPlugin = hostedPlugin ?? options.createAuthPlugin({
     apiToken: apiKey,
     autoRefreshToken: true,
@@ -1489,9 +1615,11 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
   const fetchFailures = new Map<string, GoogleTileHttpFailure>();
   const fetchData = downloader.fetchData.bind(downloader);
   downloader.fetchData = (uri, fetchOptions) => work.run(async () => {
-    options.recordMapRequest(uri);
+    if (!hostedSession) options.recordMapRequest(uri);
     const cache: RequestCache | undefined = isTilesRoot(uri, rootUrl) ? "no-cache" : fetchOptions.cache;
     const response = await fetchData(uri, { ...fetchOptions, cache, signal: options.combineSignals([drawableLifetime.signal, ...(fetchOptions.signal ? [fetchOptions.signal] : [])]) });
+    if (hostedSession?.isHit(response)) return response;
+    if (hostedSession) options.recordMapRequest(uri);
     if (response instanceof options.responseRealm.Response && !response.ok) {
       try {
         const pathname = new URL(uri, "https://tile.googleapis.com").pathname;
@@ -1538,7 +1666,10 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
 
   const handleLoadModel = (event: { scene: TransformNode; tile: Tile }): void => {
     if (disposed) return;
-    if (event.tile && event.scene) loadedModels.set(event.tile, event.scene);
+    if (event.tile && event.scene) {
+      loadedModels.set(event.tile, event.scene);
+      budget?.loaded(event.tile, event.scene);
+    }
     const mode = event.tile ? classifyTile(event.tile, false).mode : "land";
     const prepared = preparedModes.get(event.scene);
     // Adapters may also publish an already constructed model directly.
@@ -1548,13 +1679,20 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
     options.onSurfaceChange?.("loading");
   };
   const handleDisposeModel = (event: { tile?: Tile }): void => {
-    if (event?.tile) loadedModels.delete(event.tile);
+    if (event?.tile) {
+      loadedModels.delete(event.tile);
+      budget?.removed(event.tile);
+    }
     handleSurfaceChange();
   };
-  const handleAsyncLoadChange = (): void => { if (!disposed) options.onSurfaceChange?.("loading"); };
+  const handleAsyncLoadChange = (): void => {
+    resumeHeldDownloads();
+    if (!disposed) options.onSurfaceChange?.("loading");
+  };
 
   const handleLoadError = (event: { error: Error; url: string | URL }): void => {
     if (disposed) return;
+    resumeHeldDownloads();
     const url = String(event.url);
     let pathname = url;
     try {
@@ -1586,7 +1724,10 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
   tiles.addEventListener("dispose-model", handleDisposeModel);
 
   return {
-    tiles, whenSettled: () => work.whenSettled(),
+    tiles, async whenSettled() {
+      try { await work.whenSettled(); }
+      finally { await hostedSession?.settled(); }
+    },
     getRegionCoverage(demand, tier, outline) {
       const result: TerrainRegionCoverage = { readyTiles: 0, totalTiles: 0, pendingTiles: 0, unavailable: false };
       const target = demand[tier].googleErrorMeters;
@@ -1605,6 +1746,25 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
         if (loaded) { result.readyTiles++; return; }
         result.pendingTiles++;
         if (outline && bound.obb?.points?.length === 8) outline(bound.obb.points);
+      };
+      if (tiles.root) visit(tiles.root);
+      else { result.totalTiles = 1; result.pendingTiles = 1; }
+      return result;
+    },
+    getSupportCoverage(demand) {
+      const result: TerrainRegionCoverage = { readyTiles: 0, totalTiles: 0, pendingTiles: 0, unavailable: false };
+      const target = (demand.region.ground ?? demand.minimum).googleErrorMeters;
+      const visit = (tile: Tile): void => {
+        const bound = (tile as TileWithBabylonBounds).engineData?.boundingVolume;
+        if (!bound) { result.totalTiles++; result.pendingTiles++; return; }
+        if (!terrainRegionSupportIntersects(demand, point => bound.distanceToPoint(point))) return;
+        const node = (tile as Tile & { engineData?: { scene?: TransformNode } }).engineData?.scene;
+        const loaded = tiles.visibleTiles.has(tile) && tileDrawable(tile) && (!node || node.isEnabled());
+        if (loaded && effectiveGeometricError(tile, false) <= target) { result.totalTiles++; result.readyTiles++; return; }
+        if (tile.children?.length) { for (const child of tile.children) visit(child); return; }
+        result.totalTiles++;
+        if (loaded) { result.readyTiles++; return; }
+        result.pendingTiles++;
       };
       if (tiles.root) visit(tiles.root);
       else { result.totalTiles = 1; result.pendingTiles = 1; }
@@ -1666,6 +1826,8 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
     update() {
       if (suspended || disposed) return;
       tiles.update();
+      resumeHeldDownloads();
+      if (hostedSession) trimUnusedModels();
       if (filterStandIns(settings.get("map.terrain.hideCoarseStandIns") !== false)) handleSurfaceChange();
       const next = readLoadedError();
       if (next.worst !== loadedErrorTarget || next.distribution.revision !== loadedDistribution.revision) {
@@ -1678,6 +1840,7 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
     setSuspended(next) {
       if (suspended === next || disposed) return;
       suspended = next;
+      if (suspended) hostedSession?.cancelPredictions();
       applyLoadingParameters(tiles, settings, suspended);
       oceanLoader?.setPaused?.(suspended || !oceanEnabled());
       if (!suspended) {
@@ -1698,10 +1861,10 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
       surfaceRevision += 1;
       work.close();
       try { finishOwnedCleanup([
-        () => drawableLifetime.abort(), unsubscribeSettings, unsubscribeCoastline,
+        () => drawableLifetime.abort(), () => hostedSession?.dispose(), unsubscribeSettings, unsubscribeCoastline,
         () => oceanMask?.dispose(),
         () => oceanLoader?.dispose(),
-        () => loadedModels.clear(),
+        () => { budget = budgetGrant = undefined; loadedModels.clear(); },
         ...[tiles.downloadQueue, tiles.parseQueue, ...(childQueue ? [childQueue] : [])].map(queue => () => queue.removeByFilter?.(() => true)),
         () => tiles.removeEventListener("tiles-load-start", handleLoadStart),
         () => tiles.removeEventListener("tiles-load-end", handleLoadEnd),

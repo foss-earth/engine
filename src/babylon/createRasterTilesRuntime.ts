@@ -1,3 +1,4 @@
+import { projectAnchor, type AnchorMotion } from "./anchorMotion.js";
 import { createNativeMapSettlement } from "./nativeMapSettlement.js";
 import type { createMapTextureLoader } from "./imagery/mapTextureLoader.js";
 import type { BoundedMapTextureRequest, LoadedMapTexture } from "./imagery/boundedMapTextureLoader.js";
@@ -44,7 +45,7 @@ import { IMAGERY_TABLE_MAX_CELLS_LOG2 } from "../terrain/imagery/imageryAtlasLay
 import type { Material, MaterialPluginBase } from "@babylonjs/core";
 import type { ImageryLoader } from "../terrain/imagery/imageryResidency.js";
 import type { RasterBaseMapSource } from "../map/rasterBaseMaps.js";
-import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { IMAGERY_LIMIT_IDS, IMAGERY_TUNING_IDS, imageryLimitsFrom, imageryTuningFrom } from "../settings/imageryParameters.js";
 import { attachTerrainRegionHighlight } from "./terrainRegionHighlight.js";
 import { OceanSurfaceMaterialPlugin, type OceanSurfaceMode } from "./imagery/oceanSurfacePlugin.js";
@@ -220,7 +221,7 @@ export interface RasterTilesRuntime {
   /**
    * While suspended, nothing is selected and no request starts: `update`
    * returns at once and queued elevation waits. Downloads already running
-   * finish. Resuming selects again on the next frame.
+   * finish except for speculative imagery. Resuming selects again on the next frame.
    */
   setSuspended(suspended: boolean): void;
   getMetrics(): RasterTileMetrics;
@@ -232,6 +233,7 @@ export interface RasterTilesRuntime {
    * the box of each tile still to load.
    */
   getRegionCoverage(demand: TerrainRegionDemand, tier: "minimum" | "final", outline?: TerrainRegionOutlineSink): TerrainRegionCoverage;
+  getSupportCoverage(demand: TerrainRegionDemand): TerrainRegionCoverage;
   getRevision(): number;
   /**
    * Changes whenever what this map draws may have changed: a tile shown,
@@ -1306,7 +1308,6 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
   let computedProximity: TerrainProximityConfig | undefined;
   let proximityTuning: Omit<TerrainProximityConfig, "start" | "end" | "secondary" | "forward"> | undefined;
   let proximityAnchor: unknown, proximityLookahead = 1.5, proximityStationary = false;
-  type AnchorMotion = { position: { x: number; y: number; z: number }; at: number };
   let previousEye: AnchorMotion | null = null, previousFocus: AnchorMotion | null = null;
   let selectedAt = -Infinity;
   let selection: TerrainSelection | null = null;
@@ -1592,6 +1593,7 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
       limits: imageryLimitsFrom(settings),
       tuning: imageryTuningFrom(settings),
       getFocus: options.getFocus,
+      getPredictionFocus: options.getProximityFocusPoint,
       getRefinePoint: options.getRefinePoint,
       surface: imagerySurface,
       loader: options.imageryLoader ?? options.imageryPorts.loader,
@@ -1615,6 +1617,7 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
       // Explicit managed admission never silently falls back to hidden native
       // per-tile allocation. Keep its truthful unavailable/retry feedback.
       imageryRuntime = created;
+      if (settings.has("map.imagery.showPredictions") && settings.get("map.imagery.showPredictions") === true) created.setPredictionVisible(true);
     } else {
       // Report it rather than hide it: the map still draws, but detail is unavailable.
       imageryUnavailableReason = created.getFeedback().reason ?? "Projected imagery is not supported by this renderer.";
@@ -1683,6 +1686,7 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
     if (newTuning) { appliedTuning = JSON.stringify(tuning); imageryRuntime?.setTuning(tuning); }
     // A budget the renderer could not allocate says so where it was changed.
     if ((newLimits || newTuning) && imageryRuntime) settings.setNote("map.imagery.gpuBudget", imageryRuntime.getDiagnostics().allocationError);
+    if (changed.has("map.imagery.showPredictions")) imageryRuntime?.setPredictionVisible(settings.get("map.imagery.showPredictions") === true);
     if (changed.has("map.imagery.anisotropy")) {
       const samples = Math.round(setting("map.imagery.anisotropy"));
       for (const record of cache.values()) if (record.texture) record.texture.anisotropicFilteringLevel = samples;
@@ -2195,23 +2199,8 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
       };
     }
     const lookahead = proximityLookahead;
-    const capsule = (position: { x: number; y: number; z: number }, previous: AnchorMotion | null) => {
-      let vx = 0, vy = 0, vz = 0;
-      const seconds = previous ? (now - previous.at) / 1000 : 0;
-      if (previous && seconds > 0) {
-        const dx = position.x - previous.position.x, dy = position.y - previous.position.y, dz = position.z - previous.position.z;
-        const distance = Math.hypot(dx, dy, dz);
-        // A location jump must not sweep a safety capsule across the planet.
-        if (distance <= 2000) {
-          const speedScale = Math.min(1 / seconds, 1000 / Math.max(1e-9, distance));
-          vx = dx * speedScale; vy = dy * speedScale; vz = dz * speedScale;
-        }
-      }
-      const start = { ...position };
-      return { start, end: { x: start.x + vx * lookahead, y: start.y + vy * lookahead, z: start.z + vz * lookahead } };
-    };
-    const eye = capsule(view.camera, previousEye);
-    const focused = capsule(focusPosition, previousFocus);
+    const eye = projectAnchor(view.camera, previousEye, now, lookahead);
+    const focused = projectAnchor(focusPosition, previousFocus, now, lookahead);
     previousEye = { position: eye.start, at: now };
     previousFocus = { position: focused.start, at: now };
     const anchor = proximityAnchor;
@@ -2391,7 +2380,10 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
           const rank = terrainRegionTilePriority(demand, tile, heights);
           const support = terrainRegionSupportTilePriority(demand, tile, heights);
           if (rank === null && support === null) continue;
-          level = Math.max(level, rank === null ? demand.minimum.rasterZoom : demand.final.rasterZoom);
+          const supportZoom = demand.region.ground?.rasterZoom ?? demand.minimum.rasterZoom;
+          level = Math.max(level, rank === null ? supportZoom
+            : support === null ? demand.final.rasterZoom
+              : Math.max(demand.final.rasterZoom, supportZoom));
           priority = Math.min(priority, rank ?? support!);
         }
         return level < 0 ? null : { level, priority };
@@ -2466,7 +2458,11 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
     const dem = terrain.getMetrics();
     capture.recordResources({ adoptedTiles: visibleTileKeys.size, cachedTiles: cache.size, adoptedTriangles,
       cachedTriangles, meshBytes, textureBytes, decodedDemBytes: dem.decodedBytes, retainedDemBytes, pendingTiles: loadingCount,
-      activeDemRequests: dem.active, queuedDemRequests: dem.queued }, now);
+      activeDemRequests: dem.active, queuedDemRequests: dem.queued,
+      ...(dem.encodedBytes === undefined ? {} : { encodedDemBytes: dem.encodedBytes }),
+      ...(dem.reused === undefined ? {} : { reusedDemGrids: dem.reused }),
+      ...(dem.decodedDemTiles === undefined ? {} : { decodedDemTiles: dem.decodedDemTiles }),
+      ...(dem.redecodedDemTiles === undefined ? {} : { redecodedDemTiles: dem.redecodedDemTiles }) }, now);
   }
 
   return {
@@ -2496,6 +2492,32 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
         }
         if (ready) result.readyTiles++;
         else { result.pendingTiles++; outline?.(terrainRegionCellCorners(leaf.tile, bounds)); }
+      }
+      return result;
+    },
+    getSupportCoverage(demand) {
+      const result: TerrainRegionCoverage = { readyTiles: 0, totalTiles: 0, pendingTiles: 0, unavailable: false };
+      const level = Math.min((demand.region.ground ?? demand.minimum).rasterZoom, zoomLimits().maxZoom ?? 18);
+      const required = Math.min(Math.max(0, level - Math.max(0, Math.round(setting("map.terrain.coarserElevation")))), resolveTerrainSource(terrainSource).maxZoom);
+      if (!selection || selectedRegions !== regionDemandKey(options.getTerrainRegions?.() ?? [])) {
+        result.totalTiles = result.pendingTiles = 1; return result;
+      }
+      const supportDemand = { ...demand, bounds: demand.supportBounds };
+      for (const leaf of selection.leaves) {
+        const bounds = knownHeightBounds(leaf.tile) ?? { min: -500, max: 9000 };
+        if (terrainRegionTilePriority(supportDemand, leaf.tile, bounds) === null) continue;
+        result.totalTiles++;
+        let { z, x, y } = leaf.tile;
+        let ready = false;
+        while (z >= selection.rootLevel) {
+          const key = `${z}/${x}/${y}`, record = cache.get(key);
+          if (record && visibleTileKeys.has(key) && record.loaded && !record.failed
+            && record.appliedTerrainGeneration === terrainGeneration && !dirtyGeometryKeys.has(key)
+            && (record.mesh.metadata.terrainZoom ?? -1) >= required) { ready = true; break; }
+          z--; x = Math.floor(x / 2); y = Math.floor(y / 2);
+        }
+        if (ready) result.readyTiles++;
+        else result.pendingTiles++;
       }
       return result;
     },
@@ -2579,7 +2601,10 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
       if (disposed) return;
       // The same source with a key added or changed is a new source: its requests differ.
       if (source.id === imagerySource.id && source.version === imagerySource.version && source.urlTemplate === imagerySource.urlTemplate) {
-        if (!sameOceanColor(source.oceanColor, imagerySource.oceanColor)) {
+        const policyChanged = source.requestPolicy?.prefetch !== imagerySource.requestPolicy?.prefetch
+          || source.requestPolicy?.maxConcurrent !== imagerySource.requestPolicy?.maxConcurrent;
+        if (policyChanged) imageryRuntime?.setSource(source);
+        if (policyChanged || !sameOceanColor(source.oceanColor, imagerySource.oceanColor)) {
           oceanSources.set(source.id, source);
           imagerySource = source;
           syncOceanColors();
@@ -2609,6 +2634,7 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
       if (suspended === next || disposed) return;
       suspended = next;
       terrain.setPaused(next);
+      if (next) imageryRuntime?.resetPrediction();
       if (!next) {
         selectionDirty = true;
         options.requestRender?.();

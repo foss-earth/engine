@@ -9,7 +9,7 @@ export interface TerrainRegionDemand {
   final: TerrainRegionDetail;
   /** Conservative spheres covering the volume; first is the exact aircraft sphere. */
   bounds: readonly { center: Vector3; altitudeMeters: number; radiusMeters: number; priority: number }[];
-  /** Minimum-detail center-height discovery, separate from the formal safe volume. */
+  /** Ground-height discovery and requested detail, separate from the safe volume. */
   supportBounds: TerrainRegionDemand["bounds"];
   supportRequired: boolean;
 }
@@ -40,8 +40,9 @@ export function createTerrainRegionDemand(region: TerrainRegion, minimum: Terrai
     }
   }
   // A narrow vertical support column finds the center height even when an
-  // absolute provisional spawn is far above/below the actual surface. It is
-  // streamed only at minimum detail, and is not evidence for the safe volume.
+  // absolute provisional spawn is far above/below the actual surface. Explicit
+  // ground detail stays in demand until the host removes it. Otherwise the
+  // column only needs minimum detail until a height is known.
   const supportBounds = [];
   const low = -12_000, high = 12_000, count = 32, step = (high - low) / count;
   for (let i = 0; i < count; i++) {
@@ -95,8 +96,12 @@ export function terrainRegionCellCorners(tile: TileId, heights: { min: number; m
   return corners;
 }
 
+export function terrainRegionSupportIntersects(demand: TerrainRegionDemand, distanceToPoint: (point: Vector3) => number): boolean {
+  return demand.supportBounds.some(bound => distanceToPoint(bound.center) <= bound.radiusMeters);
+}
+
 export function terrainRegionSupportPriority(demand: TerrainRegionDemand, distanceToPoint: (point: Vector3) => number): number | null {
-  return demand.supportRequired && demand.supportBounds.some(bound => distanceToPoint(bound.center) <= bound.radiusMeters) ? 0 : null;
+  return demand.supportRequired && terrainRegionSupportIntersects(demand, distanceToPoint) ? 0 : null;
 }
 
 export function terrainRegionSupportTilePriority(demand: TerrainRegionDemand, tile: TileId, heights: { min: number; max: number }): number | null {

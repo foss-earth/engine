@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NullEngine, PBRMaterial, Scene, ShaderLanguage, StandardMaterial } from "@babylonjs/core";
-import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
+import { createSettingsRegistry } from "@g-ai/tabs-ui/settings";
 import {
   appendHostSections,
   checkChoice,
@@ -12,7 +12,7 @@ import {
   createParameterSection,
   createSectionsElement,
   createTrack,
-} from "@g-ai/3d-ui/browser";
+} from "@g-ai/tabs-ui/browser";
 import { createRasterOverlayCache, HydroOverlayMaterialPlugin } from "../src/babylon/imagery/hydroOverlayPlugin.js";
 import { TerrainHillshadeMaterialPlugin } from "../src/babylon/imagery/terrainHillshadePlugin.js";
 import {

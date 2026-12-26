@@ -1,4 +1,6 @@
 import { MAPTERHORN, type TerrainSource, type TerrainTile, type TerrainGrid } from "./terrainGrid.js";
+import { rememberNeighborBands } from "./ocean.js";
+export { neighborBandSource } from "./ocean.js";
 import type { NavigationAbortController, NavigationAbortSignal } from "../navigation/navigationLease.js";
 
 export interface TerrainLoaderLimits {
@@ -16,10 +18,12 @@ export interface TerrainLoaderLimits {
   /**
    * The most bytes of heights the cache keeps of tiles it has loaded, oldest
    * used going first, as with `cacheEntries` (audit L6). Tiles still loading
-   * and a tile under a missing one, which shares its ancestor's heights, are
-   * not counted. Absent: no bound but the count.
+   * are not counted. Shared heights count once until the final reference
+   * leaves. Absent: no bound but the count.
    */
   cacheBytes?: number;
+  /** Recently evicted raw tiles to look up weakly. No heights are pinned. Absent or 0 disables reuse. */
+  reuseEntries?: number;
   /**
    * The most bytes of downloaded tiles, as the source sent them, kept to be
    * decoded again without asking the transport, most recently decoded kept
@@ -66,7 +70,9 @@ export interface TerrainTileLoaderPorts<TBlob, TSignal extends NavigationAbortSi
   createAbortController(): NavigationAbortController<TSignal>;
   /** Host timeout/cancellation authority, shared with its transport. */
   requestSignal(signal: TSignal, timeoutMs: number): TSignal;
-  fetchTile(url: string, signal: TSignal): Promise<{ ok: boolean; status: number; blob(): Promise<TBlob> }>;
+  fetchTile(url: string, signal: TSignal): Promise<{ ok: boolean; status: number; blob(): Promise<TBlob>;
+    /** One owner for downloaded bytes, even when the transport has a session cache. */
+    sessionBody?: "hit" | "offered" }>;
   byteLength(blob: TBlob): number;
 }
 export interface TerrainTileLoaderOptions<TBlob, TSignal extends NavigationAbortSignal> {
@@ -92,12 +98,6 @@ const MAX_BAND_LEVELS = 4;
 /** A corner keeps a sub-tile this many pixels wide. */
 const CORNER_SIZE = 2;
 const bands = new WeakMap<TerrainGrid, Map<string, readonly TerrainGrid[]>>();
-const bandSources = new WeakMap<TerrainGrid, TerrainGrid>();
-
-/** The full neighbour grid a band sub-grid was sliced from, if any. */
-export function neighborBandSource(band: TerrainGrid): TerrainGrid | undefined {
-  return bandSources.get(band);
-}
 
 /**
  * The part of a neighbour at the patch's own zoom that the patch reads, as
@@ -135,9 +135,9 @@ export function neighborBand(neighbor: TerrainGrid, dx: number, dy: number, band
       part.set(heights.subarray(from, from + sub), line * sub);
     }
     const piece: TerrainGrid = { z: neighbor.z + levels, x: neighbor.x * split + column, y: neighbor.y * split + row, size: sub, heights: part };
-    bandSources.set(piece, neighbor);
     result.push(piece);
   }
+  rememberNeighborBands(neighbor, result);
   if (!made) bands.set(neighbor, made = new Map());
   made.set(side, result);
   return result;
@@ -152,9 +152,9 @@ export function createTerrainTileLoader<TBlob, TSignal extends NavigationAbortSi
   const { source = MAPTERHORN, decode: decodeTile, onBytes, trackMemory = false, ports } = options;
   const controller = ports.createAbortController();
   const cache = new Map<string, Promise<TerrainGrid>>();
-  const settled = new Set<string>();
-  // The bytes of heights of each settled tile that has its own, and their sum.
-  const settledBytes = new Map<string, number>();
+  // Missing children share their ancestor's heights and can outlive its cache key.
+  const settled = new Map<string, TerrainGrid>();
+  const references = new Map<Float32Array, number>();
   let cachedBytes = 0;
   // Downloaded tiles kept as they came, by tile, oldest decoded first, and their bytes.
   const encoded = new Map<string, { blob: TBlob; bytes: number }>();
@@ -174,13 +174,34 @@ export function createTerrainTileLoader<TBlob, TSignal extends NavigationAbortSi
       encoded.delete(oldest); encodedBytes -= entry.bytes;
     }
   }
-  const forget = (key: string): void => {
-    settled.delete(key); decodedArrays?.delete(key);
-    cachedBytes -= settledBytes.get(key) ?? 0; settledBytes.delete(key);
+  // Patches spread the raw grid into a fresh wrapper. Only the heights survive,
+  // and neither a patch's neighbours nor its flattened ocean copy belong here.
+  const evicted = new Map<string, { size: number; heights: WeakRef<Float32Array> }>();
+  let reused = 0;
+  function reuseLimit({ reuseEntries = 0, cacheEntries, cacheBytes = Infinity }: TerrainLoaderLimits): number {
+    return typeof WeakRef === "function" && cacheEntries > 0 && cacheBytes > 0
+      && Number.isSafeInteger(reuseEntries) && reuseEntries > 0 ? reuseEntries : 0;
+  }
+  function trimReuse(limit: number): void {
+    while (evicted.size > limit) evicted.delete(evicted.keys().next().value!);
+  }
+  const forget = (key: string, limit = 0): void => {
+    const grid = settled.get(key);
+    if (!grid) return;
+    const { heights, size } = grid;
+    // A missing child's key must never stand for a full-resolution tile.
+    if (limit && key === `${grid.z}/${grid.x}/${grid.y}`) {
+      evicted.set(key, { size, heights: new WeakRef(heights) });
+      trimReuse(limit);
+    }
+    settled.delete(key);
+    const count = references.get(heights)!;
+    if (count > 1) references.set(heights, count - 1);
+    else { references.delete(heights); cachedBytes -= heights.byteLength; }
   };
-  const decodedArrays = trackMemory ? new Map<string, Float32Array>() : null;
   // Tiles downloading, and tiles downloaded but not yet decoded.
   let downloading = 0, decoding = 0;
+  let decodedDemTiles = 0, redecodedDemTiles = 0;
   let paused = false;
   interface Waiting { key: string; start: () => void; reject: (reason: unknown) => void; withdrawn: boolean; ahead: boolean }
   // Tiles moved ahead wait in `ahead`, in the order they were moved, before
@@ -201,21 +222,35 @@ export function createTerrainTileLoader<TBlob, TSignal extends NavigationAbortSi
   const disposedError = (): unknown => controller.signal.reason ?? new Error("Terrain loader disposed");
   const requireCurrent = (): void => { if (controller.signal.aborted) throw disposedError(); };
   async function download(tile: TerrainTile, prioritize: boolean): Promise<TerrainGrid> {
+    const key = `${tile.z}/${tile.x}/${tile.y}`;
+    if (evicted.size) {
+      trimReuse(reuseLimit(options.limits()));
+      const entry = evicted.get(key);
+      if (entry) {
+        evicted.delete(key);
+        const heights = entry.heights.deref();
+        if (heights?.length) {
+          reused++;
+          return { ...tile, size: entry.size, heights };
+        }
+      }
+    }
     await new Promise<void>((resolve, reject) => {
-      const entry: Waiting = { key: `${tile.z}/${tile.x}/${tile.y}`, start: () => { prioritize = entry.ahead; resolve(); }, reject, withdrawn: false, ahead: prioritize };
+      const entry: Waiting = { key, start: () => { prioritize = entry.ahead; resolve(); }, reject, withdrawn: false, ahead: prioritize };
       waiting.set(entry.key, entry);
       (prioritize ? ahead : queue).push(entry);
       pump();
     });
-    const key = `${tile.z}/${tile.x}/${tile.y}`;
     let blob: TBlob;
+    let keepDownload = true;
+    let fromEncoded = false;
     try {
       requireCurrent();
       // An ancestor may have answered 404 while this tile waited.
       const absent = knownMissing(tile);
       if (absent) return awaitFallback(absent);
       const kept = encoded.get(key);
-      if (kept) blob = kept.blob;
+      if (kept) { blob = kept.blob; fromEncoded = true; }
       else {
         const url = source.urlTemplate.replace("{z}", String(tile.z)).replace("{x}", String(tile.x)).replace("{y}", String(tile.y));
         const response = await ports.fetchTile(url, ports.requestSignal(controller.signal, options.limits().timeoutMs));
@@ -226,14 +261,17 @@ export function createTerrainTileLoader<TBlob, TSignal extends NavigationAbortSi
         }
         blob = await response.blob();
         requireCurrent();
-        onBytes?.(ports.byteLength(blob));
+        keepDownload = !response.sessionBody;
+        if (response.sessionBody !== "hit") onBytes?.(ports.byteLength(blob));
       }
       decoding++;
     } finally { downloading--; pump(); }
     try {
       const decoded = await decodeTile(blob, { prioritize, signal: controller.signal });
       requireCurrent();
-      keepEncoded(key, blob);
+      decodedDemTiles++;
+      if (fromEncoded) redecodedDemTiles++;
+      if (keepDownload) keepEncoded(key, blob);
       return { ...tile, ...decoded };
     } catch (error) {
       // A download that would not decode is asked for again next time.
@@ -317,16 +355,20 @@ export function createTerrainTileLoader<TBlob, TSignal extends NavigationAbortSi
     void pending.then(grid => {
       if (cache.get(key) !== pending) return;
       claims.delete(key);
-      settled.add(key);
-      decodedArrays?.set(key, grid.heights);
-      if (grid.z === tile.z) { settledBytes.set(key, grid.heights.byteLength); cachedBytes += grid.heights.byteLength; }
+      settled.set(key, grid);
+      const count = references.get(grid.heights) ?? 0;
+      references.set(grid.heights, count + 1);
+      if (count === 0) cachedBytes += grid.heights.byteLength;
       const waiting = arrivals.get(key);
       arrivals.delete(key);
       for (const arrived of waiting ?? []) arrived();
-      const { cacheEntries, cacheBytes = Infinity } = options.limits();
+      const limits = options.limits();
+      const { cacheEntries, cacheBytes = Infinity } = limits;
+      // Outstanding promises deduplicate requests. Only completed grids use
+      // a decoded slot, even when the queue is larger than the entire LRU.
       for (const candidate of cache.keys()) {
-        if (cache.size <= cacheEntries && cachedBytes <= cacheBytes) break;
-        if (settled.has(candidate)) { cache.delete(candidate); forget(candidate); }
+        if (settled.size <= cacheEntries && cachedBytes <= cacheBytes) break;
+        if (settled.has(candidate)) { cache.delete(candidate); forget(candidate, reuseLimit(limits)); }
       }
     }, () => {});
     return pending;
@@ -408,13 +450,13 @@ export function createTerrainTileLoader<TBlob, TSignal extends NavigationAbortSi
      */
     setPaused(next: boolean) { paused = next; pump(); },
     /** `active`: tiles downloading or decoding. `cachedBytes` and `encodedBytes`: what the cache's two bounds count. */
-    getMetrics(): { active: number; decoding: number; queued: number; decodedBytes: number | null; cachedBytes?: number; encodedBytes?: number } { return { active: downloading + decoding, decoding, queued: waiting.size, cachedBytes, encodedBytes,
-      decodedBytes: decodedArrays ? [...new Set(decodedArrays.values())].reduce((sum, array) => sum + array.byteLength, 0) : null }; },
+    getMetrics(): { active: number; decoding: number; queued: number; decodedBytes: number | null; cachedBytes?: number; encodedBytes?: number; reused?: number; decodedDemTiles?: number; redecodedDemTiles?: number } { return { reused, active: downloading + decoding, decoding, queued: waiting.size, cachedBytes, encodedBytes, decodedDemTiles, redecodedDemTiles,
+      decodedBytes: trackMemory ? cachedBytes : null }; },
     dispose() {
       if (controller.signal.aborted) return;
       controller.abort(new Error("Terrain loader disposed"));
       for (const entry of [...ahead.splice(0), ...queue.splice(0)]) entry.reject(disposedError());
-      waiting.clear(); claims.clear(); wants.clear(); arrivals.clear(); cache.clear(); settled.clear(); decodedArrays?.clear(); missing.clear();
-      settledBytes.clear(); cachedBytes = 0; encoded.clear(); encodedBytes = 0;
+      waiting.clear(); claims.clear(); wants.clear(); arrivals.clear(); cache.clear(); settled.clear(); references.clear(); evicted.clear(); missing.clear();
+      cachedBytes = 0; encoded.clear(); encodedBytes = 0;
     } };
 }

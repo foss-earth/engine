@@ -5,10 +5,15 @@ import { DEFAULT_TOUCH_TWIST, TOUCH_TWIST_ID, TOUCH_TWIST_THRESHOLD_BOUNDS, TOUC
 import { DEFAULT_GLOBE_INTENT_RATES } from "../../input/globeIntentMotion.js";
 import { DEFAULT_GLOBE_STICK_DEADZONE } from "../../input/gamepadDefaults.js";
 import {
+  DEFAULT_SAFE_AREA_INDICATOR_FADE_IN_MS, DEFAULT_SAFE_AREA_INDICATOR_FADE_OUT_MS,
+  DEFAULT_SAFE_AREA_INDICATOR_HOLD_MS, SAFE_AREA_INDICATOR_FADE_IN_ID,
+  SAFE_AREA_INDICATOR_FADE_OUT_ID, SAFE_AREA_INDICATOR_HOLD_ID,
+} from "../../camera/safeAreaIndicatorSettings.js";
+import {
   DEFAULT_NAVIGATION_ANCHORS, NAVIGATION_ANCHOR_CHOICES, NAVIGATION_ANCHOR_PRESET_VALUES, SHOW_COMPASS_CENTER_ID, SHOW_NAVIGATION_ANCHORS_ID, ZOOM_CENTER_ID,
   navigationAnchorSettingId, type AnchorChoice, type AnchorFamily,
 } from "../../input/navigationAnchors.js";
-import type { ParameterSpec, ParameterUnit, SettingsPreset } from "@g-ai/3d-ui/settings";
+import type { ParameterSpec, ParameterUnit, SettingsPreset } from "@g-ai/tabs-ui/settings";
 
 export const CONTROLS_TAB = "controls";
 
@@ -92,6 +97,67 @@ export const CAMERA_PARAMETERS: readonly ParameterSpec[] = [
     home: { tab: CONTROLS_TAB, section: "camera", level: "main" },
     appliesLive: true,
     source: "src/settings/cameraSettings.ts",
+  },
+  {
+    id: "camera.centering",
+    label: "Centering",
+    description: "Safe area centres the view in the largest clear screen rectangle left by visible panels and instruments. Screen keeps the view centred on the screen as it is now.",
+    unit: "none",
+    kind: "choice",
+    choices: [
+      { id: "safe-area", label: "Safe area" },
+      { id: "screen", label: "Screen" },
+    ],
+    default: "safe-area",
+    defaultReason: "Keep the point the camera looks toward clear of visible panels and instruments.",
+    home: { tab: CONTROLS_TAB, section: "camera", level: "main" },
+    appliesLive: true,
+    source: "src/babylon/cameraSafeAreaFraming.ts",
+  },
+  {
+    id: SAFE_AREA_INDICATOR_FADE_IN_ID,
+    label: "Safe area outline fade in",
+    description: "How long the safe-area outline takes to fade in. Set to 0 for an instant change.",
+    unit: "s",
+    kind: "number",
+    bounds: () => ({ min: 0, max: 2 }),
+    step: 0.05,
+    scale: "linear",
+    default: DEFAULT_SAFE_AREA_INDICATOR_FADE_IN_MS / 1000,
+    defaultReason: "A brief quarter-second fade makes the changing safe area visible without lingering.",
+    home: { tab: "interface", section: "safe-area", level: "main" },
+    appliesLive: true,
+    source: "src/camera/safeAreaIndicatorSettings.ts",
+  },
+  {
+    id: SAFE_AREA_INDICATOR_FADE_OUT_ID,
+    label: "Safe area outline fade out",
+    description: "How long the safe-area outline takes to fade out. Set to 0 for an instant change.",
+    unit: "s",
+    kind: "number",
+    bounds: () => ({ min: 0, max: 2 }),
+    step: 0.05,
+    scale: "linear",
+    default: DEFAULT_SAFE_AREA_INDICATOR_FADE_OUT_MS / 1000,
+    defaultReason: "A half-second fade out makes the outline disappear gently after it has shown the change.",
+    home: { tab: "interface", section: "safe-area", level: "main" },
+    appliesLive: true,
+    source: "src/camera/safeAreaIndicatorSettings.ts",
+  },
+  {
+    id: SAFE_AREA_INDICATOR_HOLD_ID,
+    label: "Safe area outline hold",
+    description: "How long the outline stays at full opacity after fading in, before it fades out.",
+    unit: "s",
+    kind: "number",
+    bounds: () => ({ min: 0, max: 2 }),
+    step: 0.05,
+    scale: "linear",
+    default: DEFAULT_SAFE_AREA_INDICATOR_HOLD_MS / 1000,
+    defaultReason: "It starts fading out as soon as it finishes fading in.",
+    home: { tab: "interface", section: "safe-area", level: "main" },
+    appliesLive: true,
+    source: "src/camera/safeAreaIndicatorSettings.ts",
   },
   {
     id: "camera.projection",

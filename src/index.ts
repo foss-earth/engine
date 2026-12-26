@@ -2,6 +2,7 @@ export * from "./view.js";
 export * from "./camera/cameraMath.js";
 export * from "./camera/cameraLimits.js";
 export * from "./camera/cameraGlide.js";
+export * from "./camera/safeArea.js";
 export * from "./camera/glideSettling.js";
 export * from "./camera/geographicFrames.js";
 export * from "./camera/orbitMath.js";

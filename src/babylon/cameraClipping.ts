@@ -1,5 +1,5 @@
 import { GeospatialClippingBehavior, type GeospatialCamera } from "@babylonjs/core";
-import type { NumberRange, SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { NumberRange, SettingsRegistry } from "@g-ai/tabs-ui/settings";
 /** The camera consumes renderer's public clipping settings without owning their catalogue or backend. */
 export function createCameraClipping(camera: GeospatialCamera, settings: Pick<SettingsRegistry, "get">) {
   let behavior: GeospatialClippingBehavior | null = null;

@@ -1,5 +1,5 @@
-import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
-import { createExternalLinkIcon, createTabPresetSave } from "@g-ai/3d-ui/browser";
+import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
+import { createExternalLinkIcon, createTabPresetSave } from "@g-ai/tabs-ui/browser";
 import { attachSafariGestures, isSafariGestureSupported } from "../browser/safariGestures.js";
 import { createInertialCameraController } from "../input/inertialCameraController.js";
 import { DEFAULT_INPUT_RATES } from "../input/inputRates.js";

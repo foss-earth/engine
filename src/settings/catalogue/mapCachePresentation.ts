@@ -1,4 +1,4 @@
-import type { ParameterSpec } from "@g-ai/3d-ui/settings";
+import type { ParameterSpec } from "@g-ai/tabs-ui/settings";
 import { MAP_CACHE_PRESENTATION_DEFAULTS, MAP_CACHE_PRESENTATION_IDS } from "../../map/mapCachePresentation.js";
 import { BASEMAP_TAB } from "./map.js";
 

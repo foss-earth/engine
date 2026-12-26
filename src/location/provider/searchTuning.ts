@@ -1,4 +1,4 @@
-import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { SEARCH_DEFAULTS, type SearchTuning } from "./searchDefaults.js";
 
 function positive(settings: Pick<SettingsRegistry, "get">, id: string, fallback: number): number {

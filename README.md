@@ -23,11 +23,11 @@ Root, `/core` and `/imagery` are pure. Everything else is an explicit optional e
 | `/visualization-tuners` | Visualization tuner HUD. |
 | `/location-provider` | Location provider and cache. |
 | `/prepare-heights` | Node only, at build time, also as the `foss-earth-prepare-heights` command. Fixed heights above the WGS84 ellipsoid: the top of Google Photorealistic 3D Tiles' finest geometry on the vertical, or USGS 3DEP with GEOID18 where Google can't serve a point, with the reason recorded. Reads `GOOGLE_3D_TILES_KEY` (legacy `FOSS_EARTH_GOOGLE_KEY` fallback), sends it as a header and keeps no Google responses. |
-| `/input-mode.css`, `/map.css`, `/map-cache.css`, `/location.css`, `/visualization-tuners.css` | Engine-owned styles. Generic cache-section styles belong to [`@g-ai/3d-ui`](https://github.com/g-AI-org/3d-ui). |
+| `/input-mode.css`, `/map.css`, `/map-cache.css`, `/location.css`, `/visualization-tuners.css` | Engine-owned styles. Generic cache-section styles belong to [`@g-ai/tabs-ui`](https://github.com/g-AI-org/tabs-ui). |
 | `/raster-TS`, `/terrain-TS`, `/ground-TS` | TypeScript reference cores: Terrarium decoding, terrain surface geometry and the ground spatial index. |
 | `/raster-WASM`, `/terrain-WASM`, `/ground-WASM` | Their Rust/WebAssembly twins, loaded only on request in a worker. `/<name>-WASM/wasm` is the binary. |
 
-Other optional peers: `@foss-earth/renderer`, `@g-ai/3d-ui`, `@foss-earth/sky` and `3d-tiles-renderer`. Terrain and imagery code uses [`@foss-earth/images`](https://github.com/foss-earth/images). Terrain covers sources, grids, download, selection, refinement and displayed-height queries, plus Google and raster streaming runtimes.
+Other optional peers: `@foss-earth/renderer`, `@g-ai/tabs-ui`, `@foss-earth/sky` and `3d-tiles-renderer`. Terrain and imagery code uses [`@foss-earth/images`](https://github.com/foss-earth/images). Terrain covers sources, grids, download, selection, refinement and displayed-height queries, plus Google and raster streaming runtimes.
 
 A displayed geometry coordinate height does not establish a physical terrain datum conversion.
 

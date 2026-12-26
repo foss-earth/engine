@@ -35,6 +35,16 @@ describe("managed map cache", () => {
       "cache-control": "public, max-age=3600", date: new Date(now).toUTCString(), age: "0",
     } });
     expect(mapResponseExpiresAt(fresh, now)).toBe(now + 3600_000);
+    fresh.headers.set("cache-control", 'public, max-age="600"');
+    fresh.headers.set("age", "90");
+    expect(mapResponseExpiresAt(fresh, now)).toBe(now + 510_000);
+    fresh.headers.set("vary", "Origin, *");
+    expect(mapResponseExpiresAt(fresh, now)).toBeNull();
+    fresh.headers.delete("vary");
+    for (const value of ["max-age=60, Max-Age=0", "max-age=60, max-age=600", 'max-age="600', "max-age=600s"]) {
+      fresh.headers.set("cache-control", value);
+      expect(mapResponseExpiresAt(fresh, now)).toBeNull();
+    }
     expect(mapResponseExpiresAt(new Response("tile", { headers: { "cache-control": "no-store, max-age=3600" } }), now)).toBeNull();
     expect(mapResponseExpiresAt(new Response("tile", { headers: { "cache-control": "max-age=3600" } }), now)).toBeNull();
   });
@@ -148,5 +158,149 @@ describe("managed map cache", () => {
     const values: Record<string, unknown> = { "map.cache.httpBytes": 128, "map.cache.httpEntries": 1024.4, "map.cache.maxTileBytes": 0.25 };
     expect(mapCacheLimits(id => values[id])).toEqual({ maxBytes: 128 * 1024 * 1024, maxEntries: 1024, maxTileBytes: 256 * 1024 });
     expect(mapCacheLimits(() => undefined)).toEqual({ maxBytes: 0, maxEntries: 0, maxTileBytes: 0 });
+    Object.assign(values, {
+      "map.cache.writeJobs": 0, "map.cache.temporaryMemory": 2, "map.cache.temporaryStorage": 5,
+      "map.cache.temporaryEntries": 23, "map.cache.temporaryJobs": 3, "map.cache.compressionMinBytes": 2048,
+      "map.cache.compressionSavings": 0.25,
+    });
+    expect(mapCacheLimits(id => values[id])).toMatchObject({ maxWrites: 0, session: {
+      memoryBytes: 2 * 1024 * 1024, storageBytes: 5 * 1024 * 1024, maxTileBytes: 256 * 1024, maxEntries: 23,
+      maxPending: 3, minCompressBytes: 2048, minSavingsPercent: 25,
+    } });
+  });
+
+  it("keeps the temporary tier opt-in, compresses text payloads, and serves a temporary hit", async () => {
+    const body = new MemoryCache(), index = new MemoryCache();
+    const host = { Response, CompressionStream, DecompressionStream, now: () => 0 };
+    const fetcher = vi.fn(async () => new Response("x".repeat(4096), { headers: {
+      "cache-control": "max-age=3600", date: new Date(0).toUTCString(), age: "0", "content-type": "text/plain",
+    } }));
+    const cache = createMapCache({ Response, Request, Headers, storage: () => ({ open: async (name: string) => name.includes("index") ? index : body }) as unknown as CacheStorage,
+      fetcher, now: () => 0, maxBytes: 0, maxEntries: 0, maxTileBytes: 8192,
+      session: { memoryBytes: 8192, storageBytes: 0, maxTileBytes: 8192, maxEntries: 2, maxPending: 2, minCompressBytes: 1, minSavingsPercent: 10 }, payloadHost: host });
+    const url = "https://tiles.mapterhorn.com/7/1/2.png";
+    const first = await cache.fetch(url);
+    expect(await first.text()).toBe("x".repeat(4096));
+    expect(cache.sessionBody(first)).toBe("offered");
+    expect((await cache.inspect()).session).toMatchObject({ entries: 1, bytesSaved: expect.any(Number) });
+    const hit = await cache.fetch(url);
+    expect(cache.sessionBody(hit)).toBe("hit");
+    expect(await hit.text()).toBe("x".repeat(4096));
+    expect(fetcher).toHaveBeenCalledOnce();
+    await cache.clear();
+    expect((await cache.inspect()).session?.entries).toBe(0);
+    await cache.fetch(url);
+    expect((await cache.inspect()).session?.entries).toBe(1);
+    cache.setLimits({ maxBytes: 0, maxEntries: 0, maxTileBytes: 8192 });
+    expect((await cache.inspect()).session).toBeUndefined();
+    await cache.fetch(url);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+  });
+
+  it("can disable writes independently while still reading previously saved tiles", async () => {
+    const body = new MemoryCache(), index = new MemoryCache();
+    const fetcher = vi.fn(async () => new Response("tile", { headers: {
+      "cache-control": "max-age=3600", date: new Date(0).toUTCString(), age: "0",
+    } }));
+    const limits = { maxBytes: 32, maxEntries: 4, maxTileBytes: 8 };
+    const cache = createMapCache({ Response, Request, Headers, storage: () => ({
+      open: async (name: string) => name.includes("index") ? index : body,
+    }) as unknown as CacheStorage, fetcher, now: () => 0, ...limits });
+    const url = "https://tiles.mapterhorn.com/7/1/2.png";
+    await cache.fetch(url);
+    expect((await cache.inspect()).entries).toHaveLength(1);
+    cache.setLimits({ ...limits, maxWrites: 0 });
+    await cache.fetch(url);
+    await cache.fetch("https://tiles.mapterhorn.com/7/1/3.png");
+    expect((await cache.inspect()).entries.map(item => item.url)).toEqual([url]);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses storage-only limits and reports unavailable browser storage without failing fetches", async () => {
+    const body = new MemoryCache(), index = new MemoryCache();
+    const host = { Response, now: () => 0, openSwap: async () => body as unknown as Cache };
+    const mk = (storage: () => CacheStorage | undefined) => createMapCache({ Response, Request, Headers, storage,
+      fetcher: async () => new Response("tile", { headers: { "cache-control": "max-age=3600", date: new Date(0).toUTCString(), age: "0" } }), now: () => 0,
+      maxBytes: 0, maxEntries: 0, maxTileBytes: 20,
+      session: { memoryBytes: 0, storageBytes: 20, maxTileBytes: 20, maxEntries: 2, maxPending: 2, minCompressBytes: 100, minSavingsPercent: 10 }, payloadHost: host });
+    const available = mk(() => ({ open: async (name: string) => name.includes("index") ? index : body }) as unknown as CacheStorage);
+    await available.fetch("https://tiles.mapterhorn.com/7/2/3.png");
+    expect((await available.inspect()).session).toMatchObject({ storageBytes: 4, spills: 1 });
+    const unavailable = mk(() => undefined);
+    expect(await (await unavailable.fetch("https://tiles.mapterhorn.com/7/2/3.png")).text()).toBe("tile");
+    expect((await unavailable.inspect()).available).toBe(false);
+  });
+
+  it("bypasses both tiers for integrity, no-cors and redirected responses", async () => {
+    const body = new MemoryCache(), index = new MemoryCache();
+    const url = "https://tiles.mapterhorn.com/7/1/2.png";
+    const fresh = () => new Response("tile", { headers: { "cache-control": "max-age=3600", date: new Date(0).toUTCString(), age: "0" } });
+    const fetcher = vi.fn(async () => fresh());
+    const cache = createMapCache({ Response, Request, Headers, storage: () => ({ open: async (name: string) => name.includes("index") ? index : body }) as unknown as CacheStorage,
+      fetcher, now: () => 0, maxBytes: 10, maxEntries: 2, maxTileBytes: 8 });
+    fetcher.mockResolvedValueOnce(Object.defineProperty(fresh(), "redirected", { value: true }));
+    await cache.fetch(url);
+    expect((await cache.inspect()).entries).toHaveLength(0);
+    await cache.fetch(url);
+    expect((await cache.inspect()).entries).toHaveLength(1);
+    await cache.fetch(url, { integrity: "sha256-example" });
+    await cache.fetch(url, { mode: "no-cors" });
+    expect(fetcher).toHaveBeenCalledTimes(4);
+    expect((await cache.inspect()).hits).toBe(0);
+  });
+
+  it("bounds chunked bodies, skips disabled writes, and clears stalled reads without consuming the caller's stream", async () => {
+    const body = new MemoryCache(), index = new MemoryCache();
+    const headers = { "cache-control": "max-age=3600", date: new Date(0).toUTCString(), age: "0" };
+    const url = "https://tiles.mapterhorn.com/7/1/2.png";
+    const fetcher = vi.fn(async () => new Response("tile", { headers }));
+    const cache = createMapCache({ Response, Request, Headers, storage: () => ({ open: async (name: string) => name.includes("index") ? index : body }) as unknown as CacheStorage,
+      fetcher, now: () => 0, maxBytes: 0, maxEntries: 1, maxTileBytes: 4 });
+    const disabled = new Response("tile", { headers });
+    const clone = vi.spyOn(disabled, "clone");
+    fetcher.mockResolvedValueOnce(disabled);
+    await cache.fetch(url);
+    expect(clone).not.toHaveBeenCalled();
+    cache.setLimits({ maxBytes: 8, maxEntries: 1, maxTileBytes: 4 });
+    const large = new Response("large", { headers: { ...headers, "content-length": "5" } });
+    const largeClone = vi.spyOn(large, "clone");
+    fetcher.mockResolvedValueOnce(large);
+    await cache.fetch(url);
+    expect(largeClone).not.toHaveBeenCalled();
+    const chunked = new Response(new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(5)); } }), { headers });
+    fetcher.mockResolvedValueOnce(chunked);
+    await cache.fetch(url);
+    expect((await cache.inspect()).entries).toHaveLength(0);
+    await chunked.body?.cancel();
+    const stalled = new Response(new ReadableStream(), { headers });
+    fetcher.mockResolvedValueOnce(stalled);
+    await cache.fetch(url);
+    await cache.clear();
+    expect((await cache.inspect()).entries).toHaveLength(0);
+    expect(stalled.bodyUsed).toBe(false);
+    await stalled.body?.cancel();
+  });
+
+  it("sends ineligible methods and responses to fetch without persistent entries", async () => {
+    const body = new MemoryCache(), index = new MemoryCache();
+    const fetcher = vi.fn(async () => new Response("tile", { headers: {
+      "cache-control": "max-age=3600", date: new Date(0).toUTCString(), age: "0",
+    } }));
+    const cache = createMapCache({ Response, Request, Headers, storage: () => ({ open: async (name: string) => name.includes("index") ? index : body }) as unknown as CacheStorage,
+      fetcher, now: () => 0, maxBytes: 1000, maxEntries: 20, maxTileBytes: 100 });
+    const base = "https://tiles.mapterhorn.com/7/1/2.png";
+    await cache.fetch(base, { method: "POST" });
+    const cases: HeadersInit[] = [
+      { "cache-control": "no-store, max-age=3600" }, { "cache-control": "max-age=3600", vary: "*" },
+      { "cache-control": "max-age=3600", date: "bad-date", age: "0" }, { "cache-control": "max-age=3600", date: new Date(0).toUTCString(), age: "-1" },
+    ];
+    for (const headers of cases) {
+      fetcher.mockResolvedValueOnce(new Response("tile", { headers }));
+      await cache.fetch(base);
+    }
+    await cache.fetch("https://tile.googleapis.com/v1/3dtiles/root.json");
+    await cache.fetch("https://tiles.mapterhorn.com/7/1/2.png?sig=secret");
+    expect((await cache.inspect()).entries).toHaveLength(0);
+    expect(fetcher).toHaveBeenCalledTimes(7);
   });
 });

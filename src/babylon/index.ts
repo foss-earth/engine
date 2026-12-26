@@ -18,6 +18,7 @@ export * from "./imagery/terrainLightPlugin.js";
 export * from "./createRasterTilesRuntime.js";
 export * from "./createTilesRuntime.js";
 export * from "./globeCamera.js";
+export * from "./cameraSafeAreaFraming.js";
 export * from "./globeInertia.js";
 export * from "./navigationAnchorService.js";
 export * from "./cameraClipping.js";

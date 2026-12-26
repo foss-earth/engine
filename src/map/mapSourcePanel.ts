@@ -1,7 +1,7 @@
 import type { RasterBaseMapCategory, RasterBaseMapSource } from "./rasterBaseMaps.js";
 import type { TerrainSource } from "../terrain/terrainGrid.js";
-import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
-import type { checkChoice, createChoiceGroup, createChoiceNote, createHelpTooltip, createIconButton, Choice, appendHostSections, createParameterSection, createSectionsElement, ParameterSectionOptions } from "@g-ai/3d-ui/browser";
+import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
+import type { checkChoice, createChoiceGroup, createChoiceNote, createHelpTooltip, createIconButton, Choice, appendHostSections, createParameterSection, createSectionsElement, ParameterSectionOptions } from "@g-ai/tabs-ui/browser";
 import { BASEMAP_TAB } from "../settings/catalogue/map.js";
 import { createMapCacheSection, type MapCacheSectionPorts } from "./mapCacheSection.js";
 import { MAP_DETAIL_PARAMETER_IDS, type MapDetailController } from "./mapDetailController.js";
@@ -162,7 +162,11 @@ export function createMapSourcePanel(options: MapSourcePanelOptions): MapSourceP
 
   let shown: string | null = null;
   const update = (status: MapSourceStatus): void => {
-    const source = status.mode === "google-tiles" ? "google" : status.mode === "raster-basemap" ? status.rasterBaseMap?.id ?? null : null;
+    const activeSource = status.mode === "google-tiles" ? "google" : status.mode === "raster-basemap" ? status.rasterBaseMap?.id ?? null : null;
+    // Keep the saved choice selected while its runtime is preparing or using
+    // a fallback. The status chip and warning still describe what is on screen.
+    const preferredSource = settings.has("map.source.basemap") ? settings.get("map.source.basemap") : null;
+    const source = typeof preferredSource === "string" ? preferredSource : activeSource;
     const terrain = status.terrainSource?.id ?? null;
     const error = status.lastError ?? "";
     const key = `${status.mode}|${source}|${terrain}|${error}`;

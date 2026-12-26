@@ -5,8 +5,8 @@ export interface MapDetailLogRuntime {
   onRasterDetailFeedback(listener: () => void): () => void;
   getRasterDetailFeedback(): RasterDetailFeedback | null;
 }
-import type { GameLog, GameLogLine } from "@g-ai/3d-ui/browser";
-import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { GameLog, GameLogLine } from "@g-ai/tabs-ui/browser";
+import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import type { ImageryConstraint, ImageryConstraintCause } from "../terrain/imagery/imageryConstraints.js";
 import { constraintIdentity, describeImageryBudget, describeImageryConstraint, describeImageryRecovery } from "./mapDetailExplanations.js";
 

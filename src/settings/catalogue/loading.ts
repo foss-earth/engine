@@ -1,6 +1,8 @@
 import { DEFAULT_RETRY_DELAY_MS } from "../../terrain/retryDelay.js";
-import type { DeviceContext, ParameterBounds, ParameterSpec } from "@g-ai/3d-ui/settings";
+import { FORECAST_DEFAULTS, MAX_LOOKAHEAD_MS, MAX_PREDICTION_SLOTS } from "../../terrain/imagery/forecastLimits.js";
+import type { DeviceContext, ParameterBounds, ParameterSpec } from "@g-ai/tabs-ui/settings";
 import { BASEMAP_TAB } from "./map.js";
+import { DEFAULT_SAVED_TILE_JOBS } from "../mapCacheParameters.js";
 
 const MiB = 1024 * 1024;
 /** One atlas page slot: 288 px square with its gutter, RGBA, with mips. */
@@ -86,6 +88,7 @@ function quantity(spec: Quantity): ParameterSpec {
 }
 
 const IMAGERY_RUNTIME = "src/babylon/imagery/createImageryRuntime.ts";
+const IMAGERY_FORECAST = "src/babylon/imagery/imageryPrediction.ts";
 const RASTER_RUNTIME = "src/babylon/createRasterTilesRuntime.ts";
 const GOOGLE_RUNTIME = "src/babylon/createTilesRuntime.ts";
 const MAP_CACHE = "src/browser/mapCache.ts";
@@ -353,12 +356,99 @@ export const MAP_LOADING_PARAMETERS: readonly ParameterSpec[] = [
   }),
   quantity({
     id: "map.cache.maxTileBytes", label: "Largest saved tile", unit: "MiB", min: 0.25, max: 64, fallback: 8, scale: "log2",
-    description: "A tile larger than this is not kept between visits.",
+    description: "The largest public tile the temporary or saved cache can take, measured before compression.",
     reason: "The limit the cache had before this became a setting.", source: MAP_CACHE,
+  }),
+  quantity({
+    id: "map.cache.writeJobs", label: "Pending saved tiles", unit: "count", min: 0, max: 32, fallback: DEFAULT_SAVED_TILE_JOBS, step: 1,
+    description: "Limit how many public tiles are being measured or written for later visits. Zero still allows reads of saved tiles.",
+    reason: "Limit extra response copies when browser storage is slow.", source: MAP_CACHE,
+  }),
+  quantity({
+    id: "map.cache.temporaryMemory", label: "Temporary tiles in memory", unit: "MiB", min: 0, max: 2048, fallback: 0, step: 1,
+    description: "Space for public tiles that permit reuse. Eligible new tiles stay in this session instead of being saved between visits. Images keep their original encoding. Set both temporary budgets to zero to turn this off.",
+    reason: "Opt in only when retaining tile bodies helps more than the extra memory costs.", source: MAP_CACHE,
+  }),
+  quantity({
+    id: "map.cache.temporaryStorage", label: "Temporary tiles in browser storage", unit: "MiB", min: 0, max: 4096, fallback: 0, step: 1,
+    description: "When temporary memory fills, move older eligible tiles to browser storage for this session. With no memory budget, tiles go straight to storage. Changing temporary limits clears these tiles.",
+    reason: "Avoid extra storage writes until a budget is chosen.", source: MAP_CACHE,
+  }),
+  quantity({
+    id: "map.cache.temporaryEntries", label: "Temporary tile count", unit: "count", min: 0, max: 100000, fallback: 1024, step: 1,
+    description: "Maximum number of temporary public tile bodies across memory and browser storage.",
+    reason: "Matches the starting saved tile count and bounds the size of the index.", source: MAP_CACHE,
+  }),
+  quantity({
+    id: "map.cache.temporaryJobs", label: "Pending temporary tiles", unit: "count", min: 0, max: 32, fallback: 2, step: 1,
+    description: "Maximum number of bodies waiting for compression or storage. Extra tiles bypass the temporary cache.",
+    reason: "Allows one tile to arrive while another is being stored.", source: MAP_CACHE,
+  }),
+  quantity({
+    id: "map.cache.compressionMinBytes", label: "Compress tiles from", unit: { id: "bytes", text: "B" }, min: 0, max: 1048576, fallback: 4096, step: 256,
+    description: "Try lossless gzip for non-image bodies at or above this size. A provider can forbid transformation.",
+    reason: "Skip the stream setup cost for small replies.", source: MAP_CACHE,
+  }),
+  quantity({
+    id: "map.cache.compressionSavings", label: "Minimum compression saving", unit: "fraction", min: 0, max: 1, fallback: 0.1, step: 0.01,
+    description: "Keep gzip only when it saves at least this much of the original size. At 100% compression stays off.",
+    reason: "Avoid decompression work for small savings.", source: MAP_CACHE,
   }),
 ];
 
 export const MAP_SELECTION_PARAMETERS: readonly ParameterSpec[] = [
+  quantity({
+    id: "map.imagery.focusLookaheadMs", label: "Focus lookahead", unit: "ms", min: 0, max: MAX_LOOKAHEAD_MS, fallback: 0, step: 25, section: "selection",
+    description: "On 2D maps that allow prefetch, estimate where the moving focus or orbit target will be. Try 1500 ms when tracking an aircraft. Zero turns this off.",
+    reason: "Keep extra network requests off until requested.", source: IMAGERY_RUNTIME,
+  }),
+  quantity({
+    id: "map.imagery.eyeLookaheadMs", label: "Camera lookahead", unit: "ms", min: 0, max: MAX_LOOKAHEAD_MS, fallback: 0, step: 100, section: "selection",
+    description: "On 2D maps that allow prefetch, estimate where the camera will be. Try 200 ms for orbiting. Zero turns this off.",
+    reason: "Keep extra network requests off until requested.", source: IMAGERY_RUNTIME,
+  }),
+  quantity({
+    id: "map.imagery.orbitShare", label: "Orbit alternatives", unit: "fraction", min: 0, max: 1, fallback: FORECAST_DEFAULTS.orbitShare, step: 0.05, section: "selection",
+    description: "Share of the eye's weight given to three other positions around its orbit. Zero turns these alternatives off.",
+    reason: "Begin with the camera's current motion alone.", source: IMAGERY_FORECAST,
+  }),
+  quantity({
+    id: "map.imagery.turnDegrees", label: "Turn spread", unit: "deg", min: 0, max: 90, fallback: FORECAST_DEFAULTS.turnDegrees, step: 1, section: "selection",
+    description: "How far the two predicted paths turn to either side of the current course. Zero follows the course only.",
+    reason: "Begin with a straight course.", source: IMAGERY_FORECAST,
+  }),
+  quantity({
+    id: "map.imagery.turnShare", label: "Turn weight", unit: "fraction", min: 0, max: 1, fallback: FORECAST_DEFAULTS.turnShare, step: 0.05, section: "selection",
+    description: "Share of the focus weight given to the two turned paths when Turn spread is above zero.",
+    reason: "Give the straight path as much weight as both turns together.", source: IMAGERY_FORECAST,
+  }),
+  quantity({
+    id: "map.imagery.eyeShare", label: "Camera weight", unit: "fraction", min: 0, max: 1, fallback: FORECAST_DEFAULTS.eyeShare, step: 0.05, section: "selection",
+    description: "Share of total priority given to the predicted camera position when both camera and focus predictions are available.",
+    reason: "Favour the near-term camera estimate when both are available.", source: IMAGERY_FORECAST,
+  }),
+  quantity({
+    id: "map.imagery.predictionSlots", label: "Extra predicted images", unit: "count", min: 0, max: MAX_PREDICTION_SLOTS, fallback: FORECAST_DEFAULTS.predictionSlots, step: 1, section: "selection",
+    description: "Maximum additional images requested for each selection. Zero lets you preview predictions without downloading extra images.",
+    reason: "Leave space for one camera and one focus image when the map has spare capacity.", source: IMAGERY_RUNTIME,
+  }),
+  quantity({
+    id: "map.imagery.predictionMaxAgeMs", label: "Motion sample age", unit: "ms", min: 25, max: MAX_LOOKAHEAD_MS, fallback: FORECAST_DEFAULTS.predictionMaxAgeMs, step: 25, section: "selection",
+    description: "Largest allowed time gap between motion samples used to predict the camera, focus and turns.",
+    reason: "Discard stale motion after a pause or a stalled frame.", source: IMAGERY_FORECAST,
+  }),
+  {
+    id: "map.imagery.showPredictions",
+    label: "Show predicted tiles",
+    description: "On a 2D map that allows prefetch, enable a lookahead to see predicted tiles. Brighter outlines have more weight. Cyan follows the camera and amber follows the focus. Solid outlines indicate an extra request. Dashed outlines added no request.",
+    kind: "boolean",
+    unit: "none",
+    default: false,
+    defaultReason: "Keep diagnostic outlines hidden during ordinary viewing.",
+    home: { tab: BASEMAP_TAB, section: "selection", level: "all" },
+    appliesLive: true,
+    source: IMAGERY_RUNTIME,
+  },
   quantity({
     id: "map.imagery.refineAbove", label: "Refine above", unit: "ratio", min: 1, max: 4, fallback: 1.2, step: 0.05, section: "selection",
     description: "While the view moves, a region shown at one level asks for a finer one when its pixels exceed the target by this much. Above 1, the view does not flicker between levels at the threshold.",

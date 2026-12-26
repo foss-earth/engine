@@ -1,4 +1,4 @@
-import type { ParameterSpec } from "@g-ai/3d-ui/settings";
+import type { ParameterSpec } from "@g-ai/tabs-ui/settings";
 import { BASEMAP_TAB } from "./map.js";
 
 const CONTROLLER = "src/terrain/autoDetail.ts";

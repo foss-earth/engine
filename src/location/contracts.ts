@@ -7,6 +7,8 @@ export interface GeodeticLocation {
   lonDeg: number;
   zoomMeters?: number;
   altMeters?: number;
+  /** Requested height above ground at `(latDeg, lonDeg)`, when entered as AGL. */
+  altitudeAboveGroundMeters?: number;
   /** Host-owned preset data; the globe applies no aircraft or tour policy to it. */
   hostData?: unknown;
 }

@@ -1,6 +1,6 @@
 /** Source-only host fixtures. No production singleton, scheduler or device is created by engine. */
 import { type Scene } from "@babylonjs/core";
-import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
+import { createSettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { createTextureDevicePorts } from "@foss-earth/renderer/babylon";
 import { RENDERER_PARAMETERS } from "@foss-earth/renderer/settings";
 import { CameraController as EngineCameraController } from "../../src/babylon/cameraState.js";

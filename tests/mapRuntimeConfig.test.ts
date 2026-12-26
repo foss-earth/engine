@@ -1,4 +1,4 @@
-import { createSettingsRegistry, SETTINGS_STORAGE_KEY } from "@g-ai/3d-ui/settings";
+import { createSettingsRegistry, SETTINGS_STORAGE_KEY } from "@g-ai/tabs-ui/settings";
 import { describe, expect, it } from "vitest";
 import { createEngineSettings } from "../fixtures/composition/runtimeHost.js";
 import { DEFAULT_RASTER_BASE_MAP_ID, RASTER_BASE_MAP_SOURCES, resolveRasterBaseMapSource } from "../src/map/rasterBaseMaps.js";

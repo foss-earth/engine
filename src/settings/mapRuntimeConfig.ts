@@ -6,7 +6,7 @@ import {
   type RasterBaseMapSource,
 } from "../map/rasterBaseMaps.js";
 import { resolveTerrainSource, type TerrainSource } from "../terrain/terrainGrid.js";
-import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
 
 export interface MapRuntimeConfig {
   googleApiKey: string | null;

@@ -1,6 +1,6 @@
 /** CPU-only borrowed-authority fixture; timers never run implicitly. */
 import { FreeCamera, NullEngine, Scene, TransformNode, Vector3 } from "@babylonjs/core";
-import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { SKY_PARAMETERS } from "@foss-earth/sky/settings";
 import { createFrameProfiler, createFrameProfileSession } from "@foss-earth/renderer/profiling";
 import { createBabylonRendererLifecycle, type RendererSelection } from "@foss-earth/renderer/babylon";

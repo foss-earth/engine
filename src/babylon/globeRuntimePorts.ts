@@ -1,6 +1,6 @@
 import type { CoastlineSdfRunner } from "../terrain/coastline/coastlineSdfJob.js";
 import type { AbstractMesh, Matrix, Scene, TransformNode } from "@babylonjs/core";
-import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import type { RendererSelection, BabylonRendererLifecycle, FrameProfileSession } from "@foss-earth/renderer/babylon";
 import type { SkyRuntime } from "@foss-earth/sky/babylon";
 import type { NavigationHost } from "../navigation/navigationLease.js";

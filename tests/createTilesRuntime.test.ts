@@ -8,7 +8,7 @@ vi.mock("3d-tiles-renderer/babylonjs", () => ({
     group = { getWorldMatrix: () => Matrix.Identity() };
     visibleTiles = new Set();
     activeTiles = new Set();
-    lruCache = { minSize: 0, maxSize: 0, minBytesSize: 0, maxBytesSize: 0, itemSet: new Set(), cachedBytes: 0 };
+    lruCache = { minSize: 0, maxSize: 0, minBytesSize: 0, maxBytesSize: 0, itemSet: new Set(), cachedBytes: 0, has: () => false };
     downloadQueue = { maxJobs: 0, currJobs: 0, items: [] as unknown[] };
     parseQueue = { maxJobs: 0, currJobs: 0, items: [] as unknown[] };
     processNodeQueue = { maxJobs: 25, currJobs: 0, items: [] as unknown[] };
@@ -539,6 +539,81 @@ describe("Google proximity detail", () => {
     return { runtime, eye, scene, measure, advance: (ms: number) => { at += ms; runtime.update(); } };
   };
 
+  it("admits extra off-camera candidates only within the granted distance, work budget and token lifetime", async () => {
+    const rootUrl = "https://login.foss.earth/v1/3dtiles/root.json";
+    const granted = { expiresAt: 20_000, predictionSeconds: 3, predictionRadiusMeters: 25, maxPredictionMeters: 450,
+      maxPredictionBacklog: 1, predictionErrorMeters: 4, memoryBytes: 512, maxTileBytes: 512, maxPending: 2, maxEntries: 4,
+      maxBufferedModels: 8 };
+    let wall = 1000, expire!: () => void;
+    const host = { Response, now: () => wall, after: (fn: () => void) => { expire = fn; return () => {}; } };
+    const fetcher = vi.fn(async (input: URL) => input.href === rootUrl
+      ? new Response("{}", { headers: { "cache-control": "private, no-store", "x-earth-tile-evaluation": JSON.stringify(granted) } })
+      : new Response("model", { headers: { "cache-control": "max-age=60", date: new Date(wall).toUTCString(), age: "0" } }));
+    vi.stubGlobal("fetch", fetcher);
+    let plugin!: { fetchData(uri: string, init: RequestInit): Promise<Response> };
+    let traverse = () => {};
+    const batches: number[] = [];
+    const resume = vi.fn();
+    const focus = new Vector3(EARTH + 20, 0, 0);
+    const f = setup({
+      responseRealm: { Response, TransformStream, payloadHost: host }, getProximityFocus: () => focus,
+      credential: { kind: "hosted", rootUrl, authorization: async () => "Bearer test-token" },
+      createTilesRenderer: (url, scene) => {
+        const tiles = new TilesRenderer(url, scene);
+        tiles.registerPlugin = (next: unknown) => { plugin = next as typeof plugin; };
+        tiles.update = () => traverse();
+        tiles.downloadQueue.tryRunJobs = () => { batches.push(tiles.downloadQueue.maxJobs); };
+        tiles.downloadQueue.scheduleJobRun = resume;
+        return tiles;
+      },
+    });
+    const ahead = (meters: number) => ({ ...sphereTile(new Vector3(EARTH + 20, focus.y + meters, 0), 4),
+      internal: { basePath: new URL(".", rootUrl).href.slice(0, -1) }, content: { uri: focus.y + "-" + meters + ".glb" } });
+    const stats = (f.runtime.tiles as unknown as { stats: { parsing: number; downloading: number } }).stats;
+    stats.downloading = stats.parsing = 0;
+    traverse = () => {
+      expect(f.measure(ahead(800)).inView).toBe(false);
+      expect(f.measure(sphereTile(focus, 1, true, 123)).error).toBe(123);
+      expect(f.measure(ahead(321)).inView).toBe(false);
+      expect(f.measure(ahead(320)).inView).toBe(false);
+    };
+    try {
+      f.runtime.update();
+      focus.y += 320; f.advance(1000);
+      expect(fetcher).not.toHaveBeenCalled();
+      f.runtime.tiles.downloadQueue.tryRunJobs();
+      expect(batches).toEqual([25]);
+      await plugin.fetchData(rootUrl, {});
+      f.runtime.update();
+      focus.y += 320; f.advance(1000);
+      await f.runtime.whenSettled();
+      const uri = new URL("640-320.glb", rootUrl).href;
+      expect(fetcher.mock.calls.map(([url]) => url.href)).toEqual([rootUrl, uri]);
+      expect(await (await plugin.fetchData(uri, {})).text()).toBe("model");
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      stats.parsing = 7;
+      f.runtime.tiles.downloadQueue.tryRunJobs();
+      stats.parsing = 8;
+      f.runtime.tiles.downloadQueue.tryRunJobs();
+      expect(batches).toEqual([25, 1, 0]);
+      expect(f.runtime.tiles.downloadQueue.maxJobs).toBe(25);
+      focus.y += 320; f.advance(1000);
+      expect(resume).not.toHaveBeenCalled();
+      await f.runtime.whenSettled();
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      stats.parsing = 2;
+      f.runtime.update();
+      expect(resume).toHaveBeenCalledOnce();
+      wall = granted.expiresAt; expire();
+      f.runtime.tiles.downloadQueue.tryRunJobs();
+      expect(batches.at(-1)).toBe(25);
+      stats.parsing = 0;
+      focus.y += 320; f.advance(1000);
+      await f.runtime.whenSettled();
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    } finally { f.runtime.dispose(); vi.unstubAllGlobals(); }
+  });
+
   it("refines off-frustum ground from the real eye distance even with a 10 km focus-distance clamp", () => {
     settings.set("map.terrain.robustOrbitLOD", true);
     settings.set("map.terrain.proximityAnchor", "eye");
@@ -904,6 +979,17 @@ describe("hosted Google tiles", () => {
     }
   });
 
+  it("rejects foreign origins and paths before requesting or forwarding a bearer token", async () => {
+    const session = hosted(["Bearer session-token"], [200]);
+    try {
+      for (const uri of ["https://elsewhere.test/v1/3dtiles/a.glb", "https://login.foss.earth/other"]) {
+        await expect(session.plugin()!.fetchData(uri, {})).rejects.toThrow("Unrecognized hosted tile");
+      }
+      expect(session.refreshes).toEqual([]);
+      expect(session.seen).toEqual([]);
+    } finally { session.runtime.dispose(); vi.unstubAllGlobals(); }
+  });
+
   it("stops with the budget message when the account refuses a root", async () => {
     const session = hosted(["Bearer session-token"], [402]);
     try {
@@ -967,6 +1053,88 @@ it("loads center-height support at minimum detail when the spawn sphere is far a
     demand.supportRequired = false;
     renderer.calculateTileViewError(tile, target); expect(target.inView).toBe(false);
   } finally { runtime.dispose(); }
+});
+
+it("refines center-height support to region.ground detail and reports support coverage for airborne regions", async () => {
+  const { createTerrainRegionDemand } = await import("../src/babylon/terrainRegionBounds.js");
+  const demand = createTerrainRegionDemand(
+    { center: { latDeg: 0, lonDeg: 0, altitudeMeters: 100 }, radiusMeters: 15, ground: { googleErrorMeters: 1, rasterZoom: 16 } },
+    { googleErrorMeters: 8, rasterZoom: 14 },
+    { googleErrorMeters: 1, rasterZoom: 16 },
+  );
+  const runtime = createGoogleTilesRuntime({ scene: { activeCamera: null } as unknown as Scene, apiKey: "test", getTerrainRegions: () => [demand] });
+  const groundPoint = new Vector3(6378137, 0, 0);
+  const child = {
+    geometricError: 1,
+    engineData: { boundingVolume: { distanceToPoint: (center: Vector3) => Vector3.Distance(center, groundPoint) } },
+    children: [],
+  };
+  const coarse = {
+    geometricError: 32,
+    engineData: { boundingVolume: { distanceToPoint: (center: Vector3) => Vector3.Distance(center, groundPoint) } },
+    children: [child],
+  };
+  const renderer = runtime.tiles as unknown as {
+    root: object;
+    calculateTileViewError(tile: object, target: { inView: boolean; error: number; distanceFromCamera: number }): void;
+  };
+  try {
+    runtime.update();
+    const target = { inView: false, error: 0, distanceFromCamera: 999 };
+    renderer.calculateTileViewError(coarse, target);
+    expect(target.inView).toBe(true);
+    expect(target.error).toBeCloseTo(runtime.tiles.errorTarget * 32 / 1 * 1.001);
+
+    renderer.root = coarse;
+    runtime.tiles.visibleTiles.add(coarse as never);
+    // The 15 m sphere at 100 m AGL touches zero ground tiles, so getRegionCoverage is empty,
+    // while getSupportCoverage still waits for the unloaded 1 m child directly beneath the center.
+    expect(runtime.getRegionCoverage(demand, "minimum")).toMatchObject({ readyTiles: 0, totalTiles: 0, pendingTiles: 0 });
+    expect(runtime.getSupportCoverage(demand)).toMatchObject({ readyTiles: 0, totalTiles: 1, pendingTiles: 1 });
+
+    runtime.tiles.visibleTiles.add(child as never);
+    expect(runtime.getSupportCoverage(demand)).toMatchObject({ readyTiles: 1, totalTiles: 1, pendingTiles: 0 });
+  } finally { runtime.dispose(); }
+});
+
+it("keeps the fine ground drawn while an airborne destination waits for other tiles", async () => {
+  const { createTerrainRegions } = await import("../src/surface/terrainRegionController.js");
+  const point = new Vector3(6378137 + 240, 0, 0);
+  const bounds = { distanceToPoint: (center: Vector3) => Vector3.Distance(center, point) };
+  const fine = { geometricError: 1, engineData: { boundingVolume: bounds }, children: [] };
+  const coarse = { geometricError: 32, nativeInView: true, nativeError: 1, engineData: { boundingVolume: bounds }, children: [fine] };
+  const owner = createTerrainRegions({
+    nowMs: () => 0, sourceGeneration: () => 1, unavailableReason: () => null,
+    beginContinuous() {}, endContinuous() {}, requestRender() {},
+    coverage: () => ({ readyTiles: 0, totalTiles: 1, pendingTiles: 1, unavailable: false }),
+    groundCoverage: demand => runtime.getSupportCoverage(demand),
+    groundHeight: () => runtime.tiles.visibleTiles.has(fine as never) ? 240.4 : 240,
+  });
+  const runtime = createGoogleTilesRuntime({ scene: { activeCamera: null } as unknown as Scene, apiKey: "test", getTerrainRegions: owner.demands });
+  const renderer = runtime.tiles as unknown as {
+    root: object;
+    calculateTileViewError(tile: object, target: { inView: boolean; error: number; distanceFromCamera: number }): void;
+  };
+  const region = { center: { latDeg: 0, lonDeg: 0, altitudeMeters: 740 }, radiusMeters: 200 };
+  const lease = owner.prepare({
+    region: { ...region, ground: { googleErrorMeters: 1, rasterZoom: 16 } },
+    minimum: { googleErrorMeters: 32, rasterZoom: 12 }, final: { googleErrorMeters: 8, rasterZoom: 14 },
+  });
+  const traverse = (now: number) => {
+    runtime.update();
+    const target = { inView: false, error: 0, distanceFromCamera: 999 };
+    renderer.calculateTileViewError(coarse, target);
+    runtime.tiles.visibleTiles.clear();
+    runtime.tiles.visibleTiles.add((target.error > runtime.tiles.errorTarget ? fine : coarse) as never);
+    owner.tick(now);
+    return lease.read().groundHeightMeters;
+  };
+  try {
+    renderer.root = coarse;
+    expect([200, 400, 600, 800].map(traverse)).toEqual([240.4, 240.4, 240.4, 240.4]);
+    lease.update(region);
+    expect(traverse(1000)).toBe(240);
+  } finally { owner.dispose(); runtime.dispose(); }
 });
 
 describe("Google horizon culling (map.terrain.horizonCull)", () => {

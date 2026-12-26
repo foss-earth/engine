@@ -78,12 +78,17 @@ export function LocationPanel({ initialLocation, getCurrentLocation, onApply, de
   const refreshLocation = useEffectEvent(() => {
     const next = getCurrentLocation?.() ?? initialLocation;
     setCurrentLocation((current) => current.latDeg === next.latDeg && current.lonDeg === next.lonDeg
-      && current.altMeters === next.altMeters && current.zoomMeters === next.zoomMeters ? current : next);
+      && current.altMeters === next.altMeters && current.zoomMeters === next.zoomMeters
+      && current.altitudeAboveGroundMeters === next.altitudeAboveGroundMeters ? current : next);
   });
   useEffect(() => {
     return observeLocation(() => refreshLocation());
   }, [observeLocation]);
-  const currentAltitude = currentLocation.altMeters ?? currentLocation.zoomMeters;
+  const [altitudeReference, setAltitudeReference] = useState<AltitudeReferenceChoice>(altitudeReferenceProp ?? "asl");
+  const reference = altitudeReferenceProp ?? altitudeReference;
+  const currentAltitude = reference === "agl" && currentLocation.altitudeAboveGroundMeters !== undefined
+    ? currentLocation.altitudeAboveGroundMeters
+    : currentLocation.altMeters ?? currentLocation.zoomMeters;
   const [saved] = useState(() => draft.read());
   const initialLat = unsignedDraft(saved.lat, saved.latHemisphere, initialLocation.latDeg, "S", "N");
   const initialLon = unsignedDraft(saved.lon, saved.lonHemisphere, initialLocation.lonDeg, "W", "E");
@@ -91,7 +96,6 @@ export function LocationPanel({ initialLocation, getCurrentLocation, onApply, de
   const [lon, setLon] = useState(initialLon.text);
   const [latHemisphere, setLatHemisphere] = useState<LatitudeHemisphere>(initialLat.hemisphere);
   const [lonHemisphere, setLonHemisphere] = useState<LongitudeHemisphere>(initialLon.hemisphere);
-  const [altitudeReference, setAltitudeReference] = useState<AltitudeReferenceChoice>(altitudeReferenceProp ?? "asl");
   const [altitude, setAltitude] = useState(saved.altitude);
   const [hostData, setHostData] = useState<unknown>(saved.hostData);
   const [resolving, setResolving] = useState(false);
@@ -244,7 +248,6 @@ export function LocationPanel({ initialLocation, getCurrentLocation, onApply, de
     if (stopGps.current) releaseDevice(null);
     else startDevice();
   };
-  const reference = altitudeReferenceProp ?? altitudeReference;
   const chooseReference = (value: AltitudeReferenceChoice) => {
     setAltitudeReference(value);
     onAltitudeReferenceChange?.(value);
@@ -293,14 +296,28 @@ export function LocationPanel({ initialLocation, getCurrentLocation, onApply, de
       if (!Number.isFinite(latDeg) || !Number.isFinite(lonDeg) || Math.abs(latDeg) > 90 || Math.abs(lonDeg) > 180) {
         setMessage("Enter latitude from −90 to 90 and longitude from −180 to 180."); return;
       }
-      const altitudeMeters = altitude.trim() ? Number(altitude) : currentAltitude;
+      const typedAltitude = altitude.trim();
+      const altitudeMeters = typedAltitude ? Number(altitude) : currentAltitude;
       if (altitudeMeters !== undefined && !Number.isFinite(altitudeMeters)) {
         setMessage("Enter a valid altitude in meters."); return;
       }
       try {
-        const location = { latDeg, lonDeg, ...(altitudeMeters === undefined ? {} : currentLocation.altMeters !== undefined ? { altMeters: altitudeMeters } : { zoomMeters: altitudeMeters }) };
+        const useAgl = reference === "agl"
+          && currentLocation.altMeters !== undefined
+          && (typedAltitude !== "" || currentLocation.altitudeAboveGroundMeters !== undefined);
+        const location: GeodeticLocation = {
+          latDeg,
+          lonDeg,
+          ...(altitudeMeters === undefined
+            ? {}
+            : useAgl
+              ? { altitudeAboveGroundMeters: altitudeMeters }
+              : currentLocation.altMeters !== undefined
+                ? { altMeters: altitudeMeters }
+                : { zoomMeters: altitudeMeters }),
+        };
         onApply(location);
-        setCurrentLocation(location);
+        setCurrentLocation((current) => useAgl ? { ...current, latDeg, lonDeg, altitudeAboveGroundMeters: altitudeMeters } : location);
         setMessage("Location applied.");
       }
       catch (error) { setMessage(error instanceof Error ? error.message : "Unable to apply location."); }

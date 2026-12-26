@@ -1,4 +1,4 @@
-import type { ParameterSpec, SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { ParameterSpec, SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import type { TerrainImageDecodeLimits } from "../../browser/terrainImageDecoder.js";
 import { BASEMAP_TAB } from "./map.js";
 export const TERRAIN_IMAGE_MAX_TILE_SIDE_ID = "map.terrain.maxDecodedTileSide";

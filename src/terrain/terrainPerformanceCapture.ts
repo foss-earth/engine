@@ -12,6 +12,10 @@ export interface TerrainResourceEstimate {
   decodedDemBytes: number | null;
   /** Unique backing buffers retained by terrain records, including their neighbors. Overlaps the loader cache estimate. */
   retainedDemBytes: number;
+  encodedDemBytes?: number;
+  reusedDemGrids?: number;
+  decodedDemTiles?: number;
+  redecodedDemTiles?: number;
   pendingTiles: number;
   activeDemRequests: number | null;
   queuedDemRequests: number | null;
@@ -25,6 +29,8 @@ export function createTerrainPerformanceCapture(capacity = 3600) {
   let cursor = 0, count = 0, previousFrame: number | null = null, interval = 0;
   let resources: TerrainResourceEstimate | null = null, resourcesAt = -Infinity;
   let peakMeshBytes = 0, peakTextureBytes = 0;
+  let modelQueues: { queued: number; downloading: number; parsing: number; waitingToParse: number;
+    preparingChildren: number; cachedTiles: number; visibleTiles: number; peakWaitingToParse: number; samples: number } | null = null;
   return {
     counters,
     beginFrame(now: number): void {
@@ -42,9 +48,18 @@ export function createTerrainPerformanceCapture(capacity = 3600) {
     },
     needsResources(now: number): boolean { return now - resourcesAt >= 1000; },
     recordResources(value: TerrainResourceEstimate, now: number): void {
-      resources = value; resourcesAt = now;
+      resources = { ...value }; resourcesAt = now;
       peakMeshBytes = Math.max(peakMeshBytes, value.meshBytes);
       peakTextureBytes = Math.max(peakTextureBytes, value.textureBytes);
+    },
+    recordModelQueues(value: { queued: number; downloading: number; parsing: number; waitingToParse: number;
+      preparingChildren: number; cachedTiles: number; visibleTiles: number }): void {
+      const previous = modelQueues;
+      const peakWaitingToParse = Math.max(previous?.peakWaitingToParse ?? 0, value.waitingToParse);
+      modelQueues = { queued: value.queued, downloading: value.downloading, parsing: value.parsing,
+        waitingToParse: value.waitingToParse, preparingChildren: value.preparingChildren,
+        cachedTiles: value.cachedTiles, visibleTiles: value.visibleTiles,
+        peakWaitingToParse, samples: (previous?.samples ?? 0) + 1 };
     },
     snapshot() {
       const metrics = {} as Record<Field, { mean: number; p95: number; p99: number; max: number }>;
@@ -55,6 +70,7 @@ export function createTerrainPerformanceCapture(capacity = 3600) {
           p99: values[Math.max(0, Math.ceil(count * 0.99) - 1)] ?? 0, max: values[count - 1] ?? 0 };
       }
       return { frames: count, capacity, metrics, resources: resources ? { ...resources } : null,
+        modelQueues: modelQueues ? { ...modelQueues } : null,
         sampledPeakMeshBytes: peakMeshBytes, sampledPeakTextureBytes: peakTextureBytes,
         gpuTimeMs: null, processMemoryBytes: null, pendingDecodeBytes: null, drawCalls: null,
         note: "CPU submission times; resource estimates exclude driver/decoder overhead. Resource snapshots at most once per second." };

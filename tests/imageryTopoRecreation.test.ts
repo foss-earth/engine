@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from "vitest";
 import { NullEngine, Scene, ShaderLanguage, StandardMaterial } from "@babylonjs/core";
-import { createSettingsRegistry } from "@g-ai/3d-ui/settings";
+import { createSettingsRegistry } from "@g-ai/tabs-ui/settings";
 import {
   attachHydroOverlayPlugin,
   isTileInUsgsHydroBounds,

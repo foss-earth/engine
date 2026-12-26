@@ -1,12 +1,22 @@
-import type { NumberRange, SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { NumberRange, SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { DEFAULT_CAMERA_LIMITS, DEFAULT_EYE_CONTACT, type CameraLimits, type EyeContact, type GroundFollow } from "../camera/cameraLimits.js";
 import { DEG_TO_RAD } from "../camera/cameraMath.js";
 import { isFieldOfViewAxis, verticalFovForAxis, type FieldOfViewAxis } from "../camera/fieldOfView.js";
 import type { GlobeIntentRates } from "../input/globeIntentMotion.js";
 import { DEFAULT_INPUT_RATES, type InputRates } from "../input/inputRates.js";
 import { INPUT_RATE_IDS } from "./catalogue/controls.js";
+import {
+  DEFAULT_SAFE_AREA_INDICATOR_FADE_IN_MS, DEFAULT_SAFE_AREA_INDICATOR_FADE_OUT_MS,
+  DEFAULT_SAFE_AREA_INDICATOR_HOLD_MS, MAX_SAFE_AREA_INDICATOR_DURATION_MS,
+  SAFE_AREA_INDICATOR_FADE_IN_ID, SAFE_AREA_INDICATOR_FADE_OUT_ID, SAFE_AREA_INDICATOR_HOLD_ID,
+} from "../camera/safeAreaIndicatorSettings.js";
 const numberRange = (value: unknown): value is NumberRange => !!value && typeof value === "object"
   && typeof (value as NumberRange).min === "number" && typeof (value as NumberRange).max === "number";
+function durationMs(settings: Pick<SettingsRegistry, "get" | "has">, id: string, fallbackMs: number): number {
+  const seconds = settings.has(id) ? settings.get<number>(id) : fallbackMs / 1000;
+  if (typeof seconds !== "number" || !Number.isFinite(seconds)) return fallbackMs;
+  return Math.min(MAX_SAFE_AREA_INDICATOR_DURATION_MS, Math.max(0, seconds * 1000));
+}
 /** Pure reads from the one host registry; no default registry or device observation. */
 export function createCameraSettings(settings: Pick<SettingsRegistry, "get" | "has">) {
   const fieldOfViewAxis = (): FieldOfViewAxis => {
@@ -14,6 +24,10 @@ export function createCameraSettings(settings: Pick<SettingsRegistry, "get" | "h
     return isFieldOfViewAxis(axis) ? axis : "vertical";
   };
   return {
+    centering: (): "safe-area" | "screen" => settings.has("camera.centering") && settings.get("camera.centering") === "safe-area" ? "safe-area" : "screen",
+    safeAreaIndicatorFadeInMs: (): number => durationMs(settings, SAFE_AREA_INDICATOR_FADE_IN_ID, DEFAULT_SAFE_AREA_INDICATOR_FADE_IN_MS),
+    safeAreaIndicatorFadeOutMs: (): number => durationMs(settings, SAFE_AREA_INDICATOR_FADE_OUT_ID, DEFAULT_SAFE_AREA_INDICATOR_FADE_OUT_MS),
+    safeAreaIndicatorHoldMs: (): number => durationMs(settings, SAFE_AREA_INDICATOR_HOLD_ID, DEFAULT_SAFE_AREA_INDICATOR_HOLD_MS),
     fieldOfViewAxis,
     /** The camera's vertical field of view for a picture of this aspect (width / height). */
     fieldOfViewRad: (aspect: number) => verticalFovForAxis(settings.get<number>("camera.fieldOfView") * DEG_TO_RAD, fieldOfViewAxis(), aspect),

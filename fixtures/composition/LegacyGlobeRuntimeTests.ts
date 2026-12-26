@@ -2,7 +2,7 @@
 
 import { FreeCamera, MeshBuilder, PointLight, TransformNode, Vector3 } from "@babylonjs/core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { SettingsRegistry } from "@g-ai/3d-ui/settings";
+import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import type { GlobeRuntime } from "@foss-earth/engine/babylon";
 import type { RasterBaseMapSource, TerrainSource } from "@foss-earth/engine/core";
 
