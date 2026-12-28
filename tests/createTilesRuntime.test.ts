@@ -101,7 +101,7 @@ describe("Google drawable tile publication", () => {
   it("reuses cached models after a reload, revalidates the root, and renews an expired session from the network", async () => {
     const fetchData = vi.fn<(uri: string, init: RequestInit) => Promise<Response>>(async () => new Response("{}"));
     const refreshToken = vi.fn<(init: RequestInit) => Promise<unknown>>(async () => ({}));
-    const plugin = { fetchData, auth: { refreshToken } };
+    const plugin = { fetchData, auth: { sessionToken: "fixture-session", refreshToken } };
     const runtime = createGoogleTilesRuntime({ scene: {} as Scene, apiKey: "test", createAuthPlugin: () => plugin as unknown as GoogleCloudAuthPlugin });
     try {
       expect(runtime.tiles.optimizedLoadStrategy).toBe(true);
@@ -114,6 +114,241 @@ describe("Google drawable tile publication", () => {
       expect(refreshToken).toHaveBeenCalledWith(expect.objectContaining({ cache: "reload", mode: "cors" }));
       expect(options.cache).toBe("force-cache");
     } finally { runtime.dispose(); }
+  });
+
+  it.each([401, 403, 404, 429])("does one cold-root request for HTTP %i and leaves automatic 4xx refresh disabled", async status => {
+    const fetchData = vi.fn<(uri: string, init: RequestInit) => Promise<Response>>();
+    const refreshToken = vi.fn(async () => { throw new Error(`GoogleCloudAuth: Failed to load data with error code ${status}`); });
+    const plugin = { fetchData, auth: { sessionToken: null as string | null, refreshToken } };
+    let autoRefreshToken: boolean | undefined;
+    const runtime = createGoogleTilesRuntime({
+      scene: {} as Scene,
+      apiKey: "test",
+      createAuthPlugin: options => {
+        autoRefreshToken = options.autoRefreshToken;
+        return plugin as unknown as GoogleCloudAuthPlugin;
+      },
+    });
+    try {
+      await expect(plugin.fetchData("https://tile.googleapis.com/v1/3dtiles/root.json", {})).rejects.toMatchObject({ status });
+      expect(autoRefreshToken).toBe(false);
+      expect(fetchData).not.toHaveBeenCalled();
+      expect(refreshToken).toHaveBeenCalledOnce();
+      expect(refreshToken).toHaveBeenCalledWith(expect.objectContaining({ cache: "no-cache" }));
+    } finally { runtime.dispose(); }
+  });
+
+  it("uses the single revalidating cold-root response as the renderer response", async () => {
+    const fetchData = vi.fn<(uri: string, init: RequestInit) => Promise<Response>>();
+    const refreshToken = vi.fn<(init: RequestInit) => Promise<unknown>>();
+    const auth = {
+      sessionToken: null as string | null,
+      refreshToken,
+    };
+    refreshToken.mockImplementation(async init => {
+      expect(init.cache).toBe("no-cache");
+      auth.sessionToken = "fixture-session-ready";
+      return { root: { asset: { version: "1.1" } } };
+    });
+    const plugin = { fetchData, auth };
+    const runtime = createGoogleTilesRuntime({
+      scene: {} as Scene,
+      apiKey: "test",
+      createAuthPlugin: () => plugin as unknown as GoogleCloudAuthPlugin,
+    });
+    try {
+      const response = await plugin.fetchData("https://tile.googleapis.com/v1/3dtiles/root.json", {});
+      expect(await response.json()).toEqual({ root: { asset: { version: "1.1" } } });
+      expect(refreshToken).toHaveBeenCalledOnce();
+      expect(fetchData).not.toHaveBeenCalled();
+    } finally { runtime.dispose(); }
+  });
+
+  it.each([404, 429])("does not renew a content session for HTTP %i", async status => {
+    const fetchData = vi.fn<(uri: string, init: RequestInit) => Promise<Response>>(async () => new Response("denied", { status }));
+    const refreshToken = vi.fn(async () => ({}));
+    const plugin = { fetchData, auth: { sessionToken: "fixture-session", refreshToken } };
+    const runtime = createGoogleTilesRuntime({
+      scene: {} as Scene,
+      apiKey: "test",
+      createAuthPlugin: () => plugin as unknown as GoogleCloudAuthPlugin,
+    });
+    try {
+      await expect(plugin.fetchData("https://tile.googleapis.com/v1/3dtiles/content.glb", {})).rejects.toMatchObject({ status });
+      expect(fetchData).toHaveBeenCalledOnce();
+      expect(refreshToken).not.toHaveBeenCalled();
+    } finally { runtime.dispose(); }
+  });
+
+  it.each([401, 403])("shares one session renewal across concurrent HTTP %i failures", async status => {
+    const auth: { sessionToken: string | null; refreshToken: (init: RequestInit) => Promise<unknown>; _tokenRefreshPromise: Promise<unknown> | null } = {
+      sessionToken: "fixture-session-old",
+      refreshToken: async () => ({}),
+      _tokenRefreshPromise: null,
+    };
+    const refreshToken = vi.fn(async (init: RequestInit) => {
+      expect(init.cache).toBe("reload");
+      await Promise.resolve();
+      auth.sessionToken = "fixture-session-new";
+      return {};
+    });
+    auth.refreshToken = refreshToken;
+    const fetchData = vi.fn<(uri: string, init: RequestInit) => Promise<Response>>(async () => auth.sessionToken === "fixture-session-old"
+      ? new Response("expired", { status })
+      : new Response("tile"));
+    const plugin = { fetchData, auth };
+    const runtime = createGoogleTilesRuntime({
+      scene: {} as Scene,
+      apiKey: "test",
+      createAuthPlugin: () => plugin as unknown as GoogleCloudAuthPlugin,
+    });
+    try {
+      const responses = await Promise.all([
+        plugin.fetchData("https://tile.googleapis.com/v1/3dtiles/a.glb", {}),
+        plugin.fetchData("https://tile.googleapis.com/v1/3dtiles/b.glb", {}),
+        plugin.fetchData("https://tile.googleapis.com/v1/3dtiles/c.glb", {}),
+      ]);
+      expect(responses.map(response => response.status)).toEqual([200, 200, 200]);
+      expect(fetchData).toHaveBeenCalledTimes(6);
+      expect(refreshToken).toHaveBeenCalledOnce();
+    } finally { runtime.dispose(); }
+  });
+
+  it("retries a late child rejection with the renewed session without starting another renewal", async () => {
+    const auth = {
+      sessionToken: "fixture-session-old" as string | null,
+      _tokenRefreshPromise: null as Promise<unknown> | null,
+      refreshToken: async () => ({}),
+    };
+    const refreshToken = vi.fn(async () => {
+      auth.sessionToken = "fixture-session-new";
+      return {};
+    });
+    auth.refreshToken = refreshToken;
+    let finishLateRequest!: (response: Response) => void;
+    let markStarted!: () => void;
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+    let firstLateCall = true;
+    const fetchData = vi.fn<(uri: string, init: RequestInit) => Promise<Response>>(async uri => {
+      if (uri.endsWith("/late.glb") && firstLateCall) {
+        firstLateCall = false;
+        markStarted();
+        return new Promise(resolve => { finishLateRequest = resolve; });
+      }
+      if (uri.endsWith("/refresh.glb")) {
+        return auth.sessionToken === "fixture-session-old" ? new Response("expired", { status: 403 }) : new Response("tile");
+      }
+      return new Response("tile");
+    });
+    const plugin = { fetchData, auth };
+    const runtime = createGoogleTilesRuntime({ scene: {} as Scene, apiKey: "test", createAuthPlugin: () => plugin as unknown as GoogleCloudAuthPlugin });
+    try {
+      const late = plugin.fetchData("https://tile.googleapis.com/v1/3dtiles/late.glb", {});
+      await started;
+      const refreshResponse = await plugin.fetchData("https://tile.googleapis.com/v1/3dtiles/refresh.glb", {});
+      expect(refreshResponse.status).toBe(200);
+      finishLateRequest(new Response("expired", { status: 403 }));
+      expect((await late).status).toBe(200);
+      expect(refreshToken).toHaveBeenCalledOnce();
+      expect(fetchData).toHaveBeenCalledTimes(4);
+    } finally { runtime.dispose(); }
+  });
+
+  it("caps renewal churn when successive content failures arrive with new session ids", async () => {
+    const auth = {
+      sessionToken: "fixture-session-a" as string | null,
+      _tokenRefreshPromise: null as Promise<unknown> | null,
+      refreshToken: async () => ({}),
+    };
+    const refreshToken = vi.fn(async () => {
+      auth.sessionToken = "fixture-session-b";
+      return {};
+    });
+    auth.refreshToken = refreshToken;
+    const fetchData = vi.fn<(uri: string, init: RequestInit) => Promise<Response>>(async uri => {
+      if (uri.endsWith("/first.glb") && auth.sessionToken === "fixture-session-a") return new Response("expired", { status: 403 });
+      if (uri.endsWith("/first.glb")) return new Response("tile");
+      return new Response("denied", { status: 403 });
+    });
+    const plugin = { fetchData, auth };
+    const runtime = createGoogleTilesRuntime({ scene: {} as Scene, apiKey: "test", createAuthPlugin: () => plugin as unknown as GoogleCloudAuthPlugin });
+    try {
+      expect((await plugin.fetchData("https://tile.googleapis.com/v1/3dtiles/first.glb", {})).status).toBe(200);
+      expect(refreshToken).toHaveBeenCalledOnce();
+      auth.sessionToken = "fixture-session-c";
+      await expect(plugin.fetchData("https://tile.googleapis.com/v1/3dtiles/second.glb", {})).rejects.toMatchObject({ status: 403 });
+      auth.sessionToken = "fixture-session-d";
+      await expect(plugin.fetchData("https://tile.googleapis.com/v1/3dtiles/third.glb", {})).rejects.toMatchObject({ status: 403 });
+      expect(refreshToken).toHaveBeenCalledOnce();
+      expect(fetchData).toHaveBeenCalledTimes(4);
+    } finally { runtime.dispose(); }
+  });
+
+  it("does not loop after a failed content-session renewal", async () => {
+    const refreshToken = vi.fn(async () => { throw new Error("GoogleCloudAuth: Failed to load data with error code 403"); });
+    const auth = {
+      sessionToken: "fixture-session-expired" as string | null,
+      _tokenRefreshPromise: null as Promise<unknown> | null,
+      refreshToken,
+    };
+    const fetchData = vi.fn<(uri: string, init: RequestInit) => Promise<Response>>(async () => new Response("expired", { status: 403 }));
+    const plugin = { fetchData, auth };
+    const runtime = createGoogleTilesRuntime({
+      scene: {} as Scene,
+      apiKey: "test",
+      createAuthPlugin: () => plugin as unknown as GoogleCloudAuthPlugin,
+    });
+    try {
+      const outcomes = await Promise.allSettled([
+        plugin.fetchData("https://tile.googleapis.com/v1/3dtiles/a.glb", {}),
+        plugin.fetchData("https://tile.googleapis.com/v1/3dtiles/b.glb", {}),
+        plugin.fetchData("https://tile.googleapis.com/v1/3dtiles/c.glb", {}),
+      ]);
+      expect(outcomes.every(outcome => outcome.status === "rejected")).toBe(true);
+      await expect(plugin.fetchData("https://tile.googleapis.com/v1/3dtiles/d.glb", {})).rejects.toMatchObject({ status: 403 });
+      expect(fetchData).toHaveBeenCalledTimes(4);
+      expect(refreshToken).toHaveBeenCalledOnce();
+    } finally { runtime.dispose(); }
+  });
+
+  it("does not replay a denied child when renewal leaves the session unchanged", async () => {
+    const refreshToken = vi.fn(async () => ({}));
+    const auth = {
+      sessionToken: "fixture-session-unchanged" as string | null,
+      _tokenRefreshPromise: null as Promise<unknown> | null,
+      refreshToken,
+    };
+    const fetchData = vi.fn<(uri: string, init: RequestInit) => Promise<Response>>(async () => new Response("denied", { status: 401 }));
+    const plugin = { fetchData, auth };
+    const runtime = createGoogleTilesRuntime({ scene: {} as Scene, apiKey: "test", createAuthPlugin: () => plugin as unknown as GoogleCloudAuthPlugin });
+    try {
+      await expect(plugin.fetchData("https://tile.googleapis.com/v1/3dtiles/a.glb", {})).rejects.toMatchObject({ status: 401 });
+      await expect(plugin.fetchData("https://tile.googleapis.com/v1/3dtiles/b.glb", {})).rejects.toMatchObject({ status: 401 });
+      expect(refreshToken).toHaveBeenCalledOnce();
+      expect(fetchData).toHaveBeenCalledTimes(2);
+    } finally { runtime.dispose(); }
+  });
+
+  it("uses loadAncestors on renderers that expose it without emitting the deprecated setter warning", () => {
+    const engine = new NullEngine();
+    const scene = new Scene(engine);
+    const tiles = new TilesRenderer("https://tile.googleapis.com/v1/3dtiles/root.json", scene) as unknown as TilesRenderer & { loadAncestors: boolean };
+    tiles.loadAncestors = true;
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const runtime = createGoogleTilesRuntime({
+      scene,
+      apiKey: "test",
+      createTilesRenderer: () => tiles,
+    });
+    try {
+      expect(tiles.loadAncestors).toBe(false);
+      expect(warning).not.toHaveBeenCalled();
+    } finally {
+      runtime.dispose();
+      warning.mockRestore();
+      scene.dispose();
+      engine.dispose();
+    }
   });
 
   it("keeps parsing pending until hidden tile meshes can draw, so traversal retains the previous LOD", async () => {

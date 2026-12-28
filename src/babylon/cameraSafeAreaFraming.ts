@@ -8,6 +8,12 @@ import {
 /** A small inset keeps a large aircraft or marker clear of nearby controls. */
 const SAFE_AREA_CLEARANCE_PX = 12;
 const CAMERA_OBSTRUCTIONS = "[data-occlude-world], [data-camera-occluder], #app-log, .hud-bar :is(.hud-chip, .hud-circle-button)";
+const NON_LAYOUT_TRANSITION_PROPS = new Set([
+  "color", "background-color", "border-color",
+  "border-top-color", "border-right-color", "border-bottom-color", "border-left-color",
+  "outline-color", "box-shadow", "text-shadow", "text-decoration-color",
+  "fill", "stroke", "caret-color", "accent-color", "filter", "backdrop-filter",
+]);
 const GLIDE_FRAME_MS = 1000 / 60;
 const SETTLED_NDC = 0.0005;
 
@@ -77,6 +83,7 @@ export function attachCameraSafeAreaFraming(
   let obstacles: ScreenRect[] = [];
   let cachedViewport: ScreenRect | null = null;
   let cachedArea: SafeArea | null = null;
+  let lastMutationSignature: string | null = null;
   let currentOffset = { x: 0, y: 0 };
   let targetOffset = { x: 0, y: 0 };
   let framedCamera: Camera | null = null;
@@ -124,10 +131,31 @@ export function attachCameraSafeAreaFraming(
     }, fadeInMs + holdMs);
   };
 
+  const computeObstructionSignature = (): string => {
+    const elements = Array.from(document.querySelectorAll(CAMERA_OBSTRUCTIONS));
+    const parts: string[] = [];
+    const box = canvas.getBoundingClientRect();
+    parts.push(`${box.left},${box.top},${box.width},${box.height}`);
+    for (const element of elements) {
+      if (!isVisible(element, view)) continue;
+      const rect = rectOf(element);
+      if (rect) parts.push(`${rect.x},${rect.y},${rect.width},${rect.height}`);
+    }
+    return parts.join("|");
+  };
   const requestUpdate = (): void => {
     if (disposed) return;
     dirty = true;
     options.requestRender();
+  };
+  const requestUpdateIfLayoutChanged = (): void => {
+    if (disposed) return;
+    // Ignore class/style toggles (e.g. active-state tint on #perfMetricsPill)
+    // that do not alter the canvas box or any visible obstruction rectangle.
+    if (cachedViewport !== null && lastMutationSignature !== null && computeObstructionSignature() === lastMutationSignature) {
+      return;
+    }
+    requestUpdate();
   };
   const relevantNode = (node: Node): boolean => {
     if (node.nodeType !== 1) return false;
@@ -139,12 +167,17 @@ export function attachCameraSafeAreaFraming(
     if (!target || typeof (target as Element).nodeType !== "number" || (target as Element).nodeType !== 1) return false;
     return relevantNode(target as Element);
   };
+  const isNonLayoutTransition = (event: Event): boolean => {
+    const propertyName = (event as TransitionEvent).propertyName;
+    return typeof propertyName === "string" && NON_LAYOUT_TRANSITION_PROPS.has(propertyName);
+  };
   const onTransitionStart = (event: Event): void => {
-    if (!relevantTarget(event.target)) return;
+    if (isNonLayoutTransition(event) || !relevantTarget(event.target)) return;
     transitionCounts.set(event.target, (transitionCounts.get(event.target) ?? 0) + 1);
     requestUpdate();
   };
   const onTransitionEnd = (event: Event): void => {
+    if (isNonLayoutTransition(event)) return;
     const target = event.target;
     if (!target) return;
     const count = transitionCounts.get(target);
@@ -161,10 +194,10 @@ export function attachCameraSafeAreaFraming(
   if (typeof MutationObserver === "function") {
     mutationObserver = new MutationObserver(records => {
       for (const record of records) {
-        if (record.type === "attributes" && relevantNode(record.target)) { requestUpdate(); return; }
+        if (record.type === "attributes" && relevantNode(record.target)) { requestUpdateIfLayoutChanged(); return; }
         if (record.type === "childList") {
           for (const node of [...record.addedNodes, ...record.removedNodes]) {
-            if (relevantNode(node)) { requestUpdate(); return; }
+            if (relevantNode(node)) { requestUpdateIfLayoutChanged(); return; }
           }
         }
       }
@@ -196,11 +229,17 @@ export function attachCameraSafeAreaFraming(
       const elements = Array.from(document.querySelectorAll(CAMERA_OBSTRUCTIONS));
       syncObserved(elements);
       obstacles = [];
+      const box = canvas.getBoundingClientRect();
+      const sigParts: string[] = [`${box.left},${box.top},${box.width},${box.height}`];
       for (const element of elements) {
         if (!isVisible(element, view)) continue;
         const rect = rectOf(element);
-        if (rect) obstacles.push(rect);
+        if (rect) {
+          obstacles.push(rect);
+          sigParts.push(`${rect.x},${rect.y},${rect.width},${rect.height}`);
+        }
       }
+      lastMutationSignature = sigParts.join("|");
       cachedArea = largestSafeArea(viewport, obstacles, SAFE_AREA_CLEARANCE_PX);
       cachedViewport = { ...viewport };
       dirty = false;

@@ -225,4 +225,57 @@ describe("camera safe area", () => {
 
     framing.dispose(); scene.dispose(); engine.dispose();
   });
+
+  it("ignores non-layout class toggles on obstruction ancestors while still reacting to moved panels", async () => {
+    class ResizeObserverStub { observe() {} unobserve() {} disconnect() {} }
+    vi.stubGlobal("ResizeObserver", ResizeObserverStub);
+    const engine = new NullEngine();
+    const scene = new Scene(engine);
+    scene.activeCamera = new FreeCamera("camera", Vector3.Zero(), scene);
+    const canvas = document.createElement("canvas");
+    const hudBar = document.createElement("div");
+    hudBar.className = "hud-bar";
+    const pill = document.createElement("span");
+    pill.id = "perfMetricsPill";
+    pill.className = "hud-chip-group";
+    const chip = document.createElement("span");
+    chip.className = "hud-chip";
+    pill.append(chip);
+    hudBar.append(pill);
+    let chipLeft = 10;
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(box(0, 0, 1000, 600));
+    vi.spyOn(chip, "getBoundingClientRect").mockImplementation(() => box(chipLeft, 10, 80, 24));
+    document.body.append(canvas, hudBar);
+    const requestRender = vi.fn();
+    const framing = attachCameraSafeAreaFraming(scene, canvas, {
+      mode: () => "screen", glideKeepPerFrame: () => 0,
+      requestRender, beginContinuous() {}, endContinuous() {},
+    });
+    framing.update();
+    expect(requestRender).not.toHaveBeenCalled();
+
+    // Toggling active tint class without changing obstruction rects must not wake the renderer.
+    pill.classList.toggle("is-active", true);
+    await Promise.resolve();
+    pill.classList.toggle("is-active", false);
+    await Promise.resolve();
+    expect(requestRender).not.toHaveBeenCalled();
+
+    // Non-layout color transitions (e.g. .perf-chip active green tint) must not hold continuous rendering or request frames.
+    const colorStart = new Event("transitionstart", { bubbles: true });
+    Object.defineProperty(colorStart, "propertyName", { value: "background-color" });
+    chip.dispatchEvent(colorStart);
+    const colorEnd = new Event("transitionend", { bubbles: true });
+    Object.defineProperty(colorEnd, "propertyName", { value: "background-color" });
+    chip.dispatchEvent(colorEnd);
+    expect(requestRender).not.toHaveBeenCalled();
+
+    // Actually moving the chip must still trigger a framing update render.
+    chipLeft = 240;
+    pill.classList.toggle("is-active", true);
+    await Promise.resolve();
+    expect(requestRender).toHaveBeenCalledTimes(1);
+
+    framing.dispose(); scene.dispose(); engine.dispose();
+  });
 });

@@ -56,7 +56,7 @@ export function describeImageryBudget(constraint: ImageryConstraint, settings?: 
     case "host": origin = sentence(`The app sets this budget: ${state.layers.forced?.reason ?? "required by the app"}`); break;
   }
   const note = state.note ? ` ${sentence(state.note)}` : "";
-  const location = `Map → Loading and memory → ${state.spec.label}`;
+  const location = `Basemap → Loading and memory → ${state.spec.label}`;
   const action = state.provenance === "host" || state.spec.readOnly ? `See ${location}.` : `Change it in ${location}.`;
   return `${origin}${note} ${action}`;
 }

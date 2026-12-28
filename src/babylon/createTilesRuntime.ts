@@ -1,4 +1,4 @@
-import { describeGoogleTileFailure, readGoogleTileHttpFailure, type GoogleTileHttpFailure } from "../browser/describeGoogleTileFailure.js";
+import { describeGoogleTileFailure, GoogleTileError, readGoogleTileHttpFailure, safeGoogleTileError } from "../browser/describeGoogleTileFailure.js";
 import { measureMapResponse } from "../browser/mapDownloadMeter.js";
 import type { TilePayloadHost } from "../browser/tilePayloadCache.js";
 import { createHostedTileSession, type HostedTileLimits } from "../browser/hostedTileSession.js";
@@ -19,6 +19,7 @@ import { finishOwnedCleanup } from "./ownedCleanup.js";
 import { createGoogleDetailDistribution, unavailableDetailDistribution } from "../terrain/detailDistribution.js";
 import type { DetailDistribution } from "../terrain/mapDetailPolicy.js";
 import { terrainRegionPriority, terrainRegionSupportIntersects, terrainRegionSupportPriority, type TerrainRegionDemand, type TerrainRegionOutlineSink } from "./terrainRegionBounds.js";
+import { attachTerrainDecal } from "./terrainDecal.js";
 import { attachTerrainRegionHighlight } from "./terrainRegionHighlight.js";
 import type { TerrainRegionCoverage } from "../surface/terrainRegion.js";
 import { blendTerrainErrors, TERRAIN_PROXIMITY_DEFAULTS } from "../terrain/terrainSelector.js";
@@ -100,7 +101,9 @@ export interface GoogleTilesRuntimeOptions {
   /** Monotonic clock for anchor prediction. Without a clock, velocity is zero. */
   nowMs?: () => number;
   onDownloadBytes?: (bytes: number) => void;
-  onLoadError?: (error: Error, url: string) => void;
+  /** A diagnostic stage, never a provider URI or signed session. */
+  onLoadError?: (error: Error, stage: "root" | "content") => void;
+  onStartupProgress?: (stage: "root" | "content" | "model") => void;
   onLoadStart?: () => void;
   onLoadEnd?: (visibleTiles: number, activeTiles: number) => void;
   /** The camera-visible loaded geometric error changed after a traversal. */
@@ -117,6 +120,11 @@ export interface GoogleTilesRuntimeOptions {
   ) => GoogleOceanTerrainLoaderPort;
   /** Request another rendered frame when async ocean mask arrivals or setting changes alter shading/refinement. */
   requestRender?: () => void;
+  /**
+   * Run `update` again soon without forcing a scene draw: the host draws when
+   * `getRevision` changes. Defaults to `requestRender`.
+   */
+  requestWork?: () => void;
   /** The registry holding `map.google.*`, followed live. Required from the host. */
   settings: SettingsRegistry;
   /** Third-party map traversal/parser consumes the supplied scene/device. */
@@ -194,6 +202,8 @@ export interface GoogleLoadingState {
 }
 
 const MiB = 1024 * 1024;
+// Caps repeated root renewals even if every response supplies a new session ID.
+const GOOGLE_SESSION_RENEWAL_COOLDOWN_MS = 30_000;
 export const GOOGLE_LOADING_IDS = ["map.google.cacheTiles", "map.google.cacheBytes", "map.google.downloads", "map.google.parses"] as const;
 
 /** The renderer's cache and queues as the `map.google.*` parameters say. */
@@ -569,12 +579,16 @@ function prepareDrawableTiles(
   const renderer = tiles as GoogleTilesRendererWithParsing;
   const parseTile = renderer.parseTile.bind(renderer);
   renderer.parseTile = (buffer, tile, extension, uri, tileSignal) => work.run(async () => {
-    await parseTile(buffer, tile, extension, uri, ports.combineSignals([tileSignal, signal]));
-    const model = tile.engineData.scene;
-    if (!model || tileSignal.aborted || signal.aborted) return;
-    // The adapter keeps the model disabled. Resolving parse marks the tile
-    // LOADED and allows its parent to disappear on the next traversal.
-    await ports.whenMeshesReady(prepare(tile, model), { signal: ports.combineSignals([tileSignal, signal]) });
+    try {
+      await parseTile(buffer, tile, extension, uri, ports.combineSignals([tileSignal, signal]));
+      const model = tile.engineData.scene;
+      if (!model || tileSignal.aborted || signal.aborted) return;
+      // The adapter keeps the model disabled. Resolving parse marks the tile
+      // LOADED and allows its parent to disappear on the next traversal.
+      await ports.whenMeshesReady(prepare(tile, model), { signal: ports.combineSignals([tileSignal, signal]) });
+    } catch (error) {
+      throw safeGoogleTileError(error, "renderer");
+    }
   });
 }
 
@@ -605,6 +619,7 @@ function applyViewMeasure(
   isOceanTile: (tile: Tile, requestLoad: boolean) => boolean,
   getOceanRevision: () => number,
   session: ReturnType<typeof createHostedTileSession> | undefined,
+  privateUris: WeakMap<Tile, string>,
   warmModel: (url: URL, backlog: number) => void,
 ): () => void {
   const renderer = tiles as GoogleTilesRendererWithViewError;
@@ -641,7 +656,7 @@ function applyViewMeasure(
     // Never follow an external tileset to discover further candidates.
     tried.add(tile);
     let url: URL;
-    try { url = new URL(tile.content.uri, tile.internal.basePath + "/"); } catch { return; }
+    try { url = new URL(privateUris.get(tile) ?? tile.content.uri, tile.internal.basePath + "/"); } catch { return; }
     warmModel(url, work);
   }
   // The adapter's preprocessNode constructs a fresh immutable volume for each
@@ -968,8 +983,9 @@ function applyViewMeasure(
       // Sphere first; the cone follows predicted time to arrival.
       target.distanceFromCamera = Math.min(target.distanceFromCamera, priority ?? support!);
     }
-    if (!prediction || target.inView || !tile.content?.uri || tile.geometricError > prediction.predictionErrorMeters
-      || !/\.glb(?:\?|$)/.test(tile.content.uri) || tried.has(tile) || tiles.lruCache.has(tile)) return;
+    const candidateUri = privateUris.get(tile) ?? tile.content?.uri;
+    if (!prediction || target.inView || !candidateUri || tile.geometricError > prediction.predictionErrorMeters
+      || !/\.glb(?:\?|$)/.test(candidateUri) || tried.has(tile) || tiles.lruCache.has(tile)) return;
     const distance = capsuleDistance(tile, predicted, prediction.predictionRadiusMeters);
     if (distance > prediction.predictionRadiusMeters) return;
     const sphere = tileSphere(tile);
@@ -1175,11 +1191,19 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
   const rootOwner = tiles as GoogleTilesRenderer & { loadRootTileset?: () => Promise<unknown> };
   if (typeof rootOwner.loadRootTileset === "function") {
     const root = rootOwner.loadRootTileset.bind(tiles);
-    rootOwner.loadRootTileset = () => work.run(() => root());
+    rootOwner.loadRootTileset = () => work.run(async () => {
+      try { return await root(); }
+      catch (error) { throw safeGoogleTileError(error, "renderer"); }
+    });
   }
   const settings = options.settings;
   let suspended = false;
   let disposed = false;
+  let inTilesUpdate = false;
+  const requestWork = (): void => {
+    if (disposed || suspended) return;
+    (options.requestWork ?? options.requestRender)?.();
+  };
   const payloadHost = options.responseRealm.payloadHost;
   const hostedSession = credential.kind === "hosted" && payloadHost
     ? createHostedTileSession(rootUrl, payloadHost, (callback, ms) => payloadHost.after(callback, ms)) : undefined;
@@ -1210,6 +1234,7 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
     if (!limit || (state && state.downloading + state.parsing < limit)) {
       held = false;
       downloads.scheduleJobRun();
+      if (!inTilesUpdate) requestWork();
     }
   }
 
@@ -1474,7 +1499,10 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
       // A tile whose material comes unlit is shown under the sky's light on the ground, as 2D imagery is.
       if (mesh.material) options.lighting.followTerrainLight(mesh.material);
       // Its surface inside a shown aircraft region is tinted red.
-      if (mesh.material) attachTerrainRegionHighlight(mesh.material);
+      if (mesh.material) {
+        attachTerrainRegionHighlight(mesh.material);
+        attachTerrainDecal(mesh.material);
+      }
     }
     return meshes;
   };
@@ -1489,6 +1517,7 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
   const readLoadedError = observeLoadedError(tiles);
   let loadedErrorTarget: number | null = null;
   let loadedDistribution: DetailDistribution = unavailableDetailDistribution("google", "google", 1, "Loaded detail has not been measured.");
+  const privateUris = new WeakMap<Tile, string>();
   refreshViewSettings = applyViewMeasure(
     tiles,
     scene,
@@ -1502,6 +1531,7 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
     isOceanTile,
     getOceanMeasureRevision,
     hostedSession,
+    privateUris,
     (url, backlog) => {
       if (!hostedSession || credential.kind !== "hosted") return;
       const pending = hostedSession.prefetch(url, backlog, options.createAbortController(),
@@ -1585,19 +1615,24 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
   // still owns HTTP storage and no-store.
   tiles.fetchOptions.cache = "force-cache";
   // Traverse directly to the requested detail, so cached leaf models draw
-  // without loading every coarse parent first. Experimental in 0.4; compatible
-  // here because nothing splits tiles or shares this cache or its queues, and
-  // traversal still uses the view-error and parse hooks above.
-  tiles.optimizedLoadStrategy = true;
+  // without loading every coarse parent first. Newer renderer releases expose
+  // this through loadAncestors. Older releases only expose optimizedLoadStrategy.
+  if (typeof (tiles as GoogleTilesRenderer & { loadAncestors?: unknown }).loadAncestors === "boolean") {
+    (tiles as GoogleTilesRenderer & { loadAncestors: boolean }).loadAncestors = false;
+  } else {
+    tiles.optimizedLoadStrategy = true;
+  }
 
   const hostedPlugin = credential.kind === "hosted" ? createHostedTilesPlugin(credential, fetch, hostedSession) : null;
   const authPlugin = hostedPlugin ?? options.createAuthPlugin({
     apiToken: apiKey,
-    autoRefreshToken: true,
+    // GoogleCloudAuth refreshes on every 4xx when enabled, including missing
+    // tiles and rate limits. Renewal is handled below only for content 401/403.
+    autoRefreshToken: false,
     useRecommendedSettings: true,
   });
   if (hostedPlugin) setupCleanup.push(() => hostedPlugin.dispose());
-  // The plugin owns authenticated fetch and retries. Wrap its existing response
+  // The plugin owns authentication and request dispatch. Wrap its response
   // rather than replacing authentication or patching global fetch.
   const downloader = authPlugin as GoogleCloudAuthPlugin & {
     fetchData(uri: string, options: RequestInit): Promise<Response>;
@@ -1607,26 +1642,146 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
   // it must skip the cache, or it gets the expired session back and every
   // uncached model keeps failing. Hosted sessions refresh through the account
   // token instead, so they have no Google refresh hook.
-  const auth = (authPlugin as { auth?: { refreshToken?: (init: RequestInit) => Promise<unknown> } }).auth;
+  const auth = (authPlugin as {
+    auth?: {
+      sessionToken?: string | null;
+      refreshToken?: (init: RequestInit) => Promise<unknown>;
+      _tokenRefreshPromise?: Promise<unknown> | null;
+    };
+  }).auth;
+  let failedSessionToken: string | null = null;
+  let pendingSessionRefresh: { sessionToken: string; promise: Promise<void> } | null = null;
+  let lastSessionRefreshAt = Number.NEGATIVE_INFINITY;
+  const refreshExpiredSession = (sessionToken: string, init: RequestInit): Promise<void> => {
+    if (!auth?.refreshToken || auth.sessionToken !== sessionToken) return Promise.resolve();
+    if (failedSessionToken === sessionToken) return Promise.resolve();
+    if (pendingSessionRefresh?.sessionToken === sessionToken) return pendingSessionRefresh.promise;
+    if (pendingSessionRefresh) return pendingSessionRefresh.promise;
+    if (performance.now() - lastSessionRefreshAt < GOOGLE_SESSION_RENEWAL_COOLDOWN_MS) {
+      failedSessionToken = sessionToken;
+      return Promise.resolve();
+    }
+    lastSessionRefreshAt = performance.now();
+
+    const promise = Promise.resolve().then(async () => {
+      await auth.refreshToken!({
+        ...init,
+        cache: "reload",
+        // A tile eviction must not cancel a renewal shared by other requests.
+        signal: drawableLifetime.signal,
+      });
+      if (auth.sessionToken === sessionToken) failedSessionToken = sessionToken;
+    }).catch(error => {
+      failedSessionToken = sessionToken;
+      throw error;
+    }).finally(() => {
+      if (pendingSessionRefresh?.promise === promise) pendingSessionRefresh = null;
+    });
+    pendingSessionRefresh = { sessionToken, promise };
+    return promise;
+  };
   if (auth?.refreshToken) {
     const refreshToken = auth.refreshToken.bind(auth);
-    auth.refreshToken = init => refreshToken({ ...init, cache: "reload" });
+    auth.refreshToken = init => refreshToken({
+      ...init,
+      cache: init.cache === "no-cache" ? "no-cache" : "reload",
+    }).catch((error: unknown) => {
+      if ("_tokenRefreshPromise" in auth) auth._tokenRefreshPromise = null;
+      throw error;
+    });
   }
-  const fetchFailures = new Map<string, GoogleTileHttpFailure>();
+  // Both supported renderer versions print tile.content.uri to the console
+  // *before* dispatching load-error. Keep session-bearing paths off the public
+  // tile. The renderer's URL hook restores the exact address for transport.
+  const pluginHooks = authPlugin as {
+    preprocessNode?: (tile: Tile, tilesetDir: string, parentTile: Tile | null) => void;
+    preprocessURL?: (url: string, tile: Tile | null) => string;
+  };
+  const basePreprocessNode = pluginHooks.preprocessNode?.bind(authPlugin);
+  const basePreprocessURL = pluginHooks.preprocessURL?.bind(authPlugin);
+  Object.assign(authPlugin, {
+    preprocessNode(tile: Tile, tilesetDir: string, parentTile: Tile | null) {
+      basePreprocessNode?.(tile, tilesetDir, parentTile);
+      const uri = tile.content?.uri;
+      if (!uri || !tile.content || privateUris.has(tile)) return;
+      privateUris.set(tile, uri);
+      tile.content.uri = /\.json(?:[?#]|$)/i.test(uri) ? "tileset.json" : "model.glb";
+    },
+    preprocessURL(url: string, tile: Tile | null) {
+      const uri = tile && privateUris.get(tile);
+      const restored = uri ? new URL(uri, url).href : url;
+      return basePreprocessURL ? basePreprocessURL(restored, tile) : restored;
+    },
+  });
+  const stages = new Set<string>();
+  const progress = (stage: "root" | "content" | "model") => {
+    if (disposed || stages.has(stage)) return;
+    stages.add(stage);
+    options.onStartupProgress?.(stage);
+  };
   const fetchData = downloader.fetchData.bind(downloader);
   downloader.fetchData = (uri, fetchOptions) => work.run(async () => {
     if (!hostedSession) options.recordMapRequest(uri);
-    const cache: RequestCache | undefined = isTilesRoot(uri, rootUrl) ? "no-cache" : fetchOptions.cache;
-    const response = await fetchData(uri, { ...fetchOptions, cache, signal: options.combineSignals([drawableLifetime.signal, ...(fetchOptions.signal ? [fetchOptions.signal] : [])]) });
+    const root = isTilesRoot(uri, rootUrl);
+    const cache: RequestCache | undefined = root ? "no-cache" : fetchOptions.cache;
+    progress(root ? "root" : "content");
+    let response: Response;
+    let sessionAtStart = auth?.sessionToken ?? null;
+    try {
+      const signal = options.combineSignals([drawableLifetime.signal, ...(fetchOptions.signal ? [fetchOptions.signal] : [])]);
+      if (root && !hostedSession && auth?.refreshToken && sessionAtStart === null) {
+        // GoogleCloudAuth normally fetches root.json once to discover its
+        // session, then fetches root.json again for the renderer. Use that
+        // single revalidating response for both jobs. refreshToken checks
+        // response.ok before parsing, so a cold 4xx is reported as one
+        // bounded root failure instead of triggering another auth attempt.
+        const tileset = await auth.refreshToken({ ...fetchOptions, cache: "no-cache", signal });
+        response = new options.responseRealm.Response(JSON.stringify(tileset), {
+          status: 200,
+          headers: { "cache-control": "no-store", "content-type": "application/json" },
+        });
+      } else {
+        // If another content failure is still renewing, wait for the session
+        // to settle before recording which token this request will use.
+        if (auth?._tokenRefreshPromise) await auth._tokenRefreshPromise;
+        sessionAtStart = auth?.sessionToken ?? null;
+        response = await fetchData(uri, { ...fetchOptions, cache, signal });
+      }
+    } catch (error) {
+      throw safeGoogleTileError(error, "network");
+    }
+    let failure: Awaited<ReturnType<typeof readGoogleTileHttpFailure>> | null = null;
+    if (!root && response instanceof options.responseRealm.Response && (response.status === 401 || response.status === 403) && auth?.refreshToken) {
+      failure = await readGoogleTileHttpFailure(response);
+      // A late response belongs to the token this request started with. The
+      // shared session may already have advanced while that response arrived.
+      const rejectedSession = sessionAtStart ?? auth.sessionToken ?? null;
+      if (rejectedSession && failedSessionToken !== rejectedSession) {
+        try {
+          if (sessionAtStart === rejectedSession) await refreshExpiredSession(rejectedSession, fetchOptions);
+          if (auth.sessionToken && auth.sessionToken !== rejectedSession && failedSessionToken !== auth.sessionToken) {
+            response = await fetchData(uri, {
+              ...fetchOptions,
+              cache,
+              signal: options.combineSignals([drawableLifetime.signal, ...(fetchOptions.signal ? [fetchOptions.signal] : [])]),
+            });
+            failure = null;
+            if (response instanceof options.responseRealm.Response && (response.status === 401 || response.status === 403)) {
+              // This token has already had its one retry. Later failures for it
+              // stop here instead of causing another createSession request.
+              failedSessionToken = auth.sessionToken;
+            }
+          }
+        } catch (error) {
+          throw safeGoogleTileError(error, "network");
+        }
+      }
+    }
     if (hostedSession?.isHit(response)) return response;
     if (hostedSession) options.recordMapRequest(uri);
     if (response instanceof options.responseRealm.Response && !response.ok) {
-      try {
-        const pathname = new URL(uri, "https://tile.googleapis.com").pathname;
-        fetchFailures.set(pathname, await readGoogleTileHttpFailure(response.clone()));
-      } catch {
-        // The status line is still on the response the renderer will reject.
-      }
+      const { status, body } = failure ?? await readGoogleTileHttpFailure(response);
+      throw new GoogleTileError(`HTTP ${status}. ${body ?? "Tile request failed."}`, status);
     }
     return options.onDownloadBytes ? measureMapResponse(response, options.onDownloadBytes, options.responseRealm) : response;
   });
@@ -1637,6 +1792,11 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
   const defaultErrorTarget = tiles.errorTarget;
   let overrideErrorTarget: number | null = null;
   let surfaceRevision = 0;
+  const handleNeedsUpdate = (): void => {
+    if (disposed || suspended || inTilesUpdate) return;
+    requestWork();
+  };
+
   const handleSurfaceChange = (): void => {
     if (disposed) return;
     surfaceRevision += 1;
@@ -1666,6 +1826,7 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
 
   const handleLoadModel = (event: { scene: TransformNode; tile: Tile }): void => {
     if (disposed) return;
+    progress("model");
     if (event.tile && event.scene) {
       loadedModels.set(event.tile, event.scene);
       budget?.loaded(event.tile, event.scene);
@@ -1677,6 +1838,7 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
     else if (prepared !== mode) syncModelOcean(event.scene, mode);
     preparedModes.delete(event.scene);
     options.onSurfaceChange?.("loading");
+    if (!inTilesUpdate) requestWork();
   };
   const handleDisposeModel = (event: { tile?: Tile }): void => {
     if (event?.tile) {
@@ -1687,32 +1849,29 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
   };
   const handleAsyncLoadChange = (): void => {
     resumeHeldDownloads();
-    if (!disposed) options.onSurfaceChange?.("loading");
+    if (!disposed) {
+      options.onSurfaceChange?.("loading");
+      if (!inTilesUpdate) requestWork();
+    }
   };
 
   const handleLoadError = (event: { error: Error; url: string | URL }): void => {
     if (disposed) return;
     resumeHeldDownloads();
     const url = String(event.url);
-    let pathname = url;
-    try {
-      pathname = new URL(url).pathname;
-    } catch {
-      // The library sometimes reports a relative tile uri.
-    }
     const report = describeGoogleTileFailure({
       error: event.error,
       url,
-      http: fetchFailures.get(pathname) ?? null,
       resource: options.resourceTiming(url),
       online: options.online(),
       origin: options.origin(),
     });
     options.log.error("[tiles] Failed to load Google 3D tile resource", report);
-    onLoadError?.(new Error(report), url);
+    onLoadError?.(new Error(report), isTilesRoot(url, rootUrl) ? "root" : "content");
     if (!disposed) options.onSurfaceChange?.("loading");
   };
 
+  tiles.addEventListener("needs-update", handleNeedsUpdate);
   tiles.addEventListener("tiles-load-start", handleLoadStart);
   tiles.addEventListener("tiles-load-end", handleLoadEnd);
   tiles.addEventListener("load-error", handleLoadError);
@@ -1825,7 +1984,12 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
     },
     update() {
       if (suspended || disposed) return;
-      tiles.update();
+      inTilesUpdate = true;
+      try {
+        tiles.update();
+      } finally {
+        inTilesUpdate = false;
+      }
       resumeHeldDownloads();
       if (hostedSession) trimUnusedModels();
       if (filterStandIns(settings.get("map.terrain.hideCoarseStandIns") !== false)) handleSurfaceChange();
@@ -1852,6 +2016,7 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
         }
         // Queued jobs wait for an addition or a completion to run; start them now.
         for (const queue of [tiles.downloadQueue, tiles.parseQueue]) (queue as unknown as { scheduleJobRun?: () => void }).scheduleJobRun?.();
+        requestWork();
       }
       options.onSurfaceChange?.("status");
     },
@@ -1866,6 +2031,7 @@ export function createGoogleTilesRuntime(options: GoogleTilesRuntimeOptions): Se
         () => oceanLoader?.dispose(),
         () => { budget = budgetGrant = undefined; loadedModels.clear(); },
         ...[tiles.downloadQueue, tiles.parseQueue, ...(childQueue ? [childQueue] : [])].map(queue => () => queue.removeByFilter?.(() => true)),
+        () => tiles.removeEventListener("needs-update", handleNeedsUpdate),
         () => tiles.removeEventListener("tiles-load-start", handleLoadStart),
         () => tiles.removeEventListener("tiles-load-end", handleLoadEnd),
         () => tiles.removeEventListener("load-error", handleLoadError),

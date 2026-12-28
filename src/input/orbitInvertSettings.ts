@@ -22,6 +22,9 @@ export const ORBIT_INVERT_PARAMETER_IDS = {
   recenterMode: "input.orbit.recenterMode",
 } as const;
 
+/** Reverses only the primary mouse drag used to orbit a tracked map target. */
+export const PRIMARY_MOUSE_DRAG_INVERT_PITCH_ID = "input.orbit.primaryMouseDragInvertPitch";
+
 export function normalizeOrbitInvertSettings(
   partial: Partial<OrbitInvertSettings> | null | undefined,
 ): OrbitInvertSettings {

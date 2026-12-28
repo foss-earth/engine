@@ -14,6 +14,7 @@ import type { PassToWorldOptions } from "../browser/passToWorld.js";
 import type { MapCacheLimits } from "../browser/mapCache.js";
 import type { VectorTileDecoder } from "../vector/client.js";
 import type { GoogleTilesCredential, GoogleTilesRuntimeOptions } from "./createTilesRuntime.js";
+import type { GoogleTilesKeyProvider } from "../settings/mapRuntimeConfig.js";
 import type { RasterTilesRuntimeOptions } from "./createRasterTilesRuntime.js";
 import type { BabylonRuntimeStatus } from "./createGlobeRuntime.js";
 import type { BorrowedGlobeScheduler } from "./borrowedRuntimeAuthority.js";
@@ -117,7 +118,7 @@ export interface GlobeRuntimeOptions {
    * key only saved on the device does not replace it. `googleApiKey` still
    * wins when the visit supplied one.
    */
-  googleCredential?: Extract<GoogleTilesCredential, { kind: "hosted" }> | null;
+  googleCredential?: Extract<GoogleTilesCredential, { kind: "hosted" }> | GoogleTilesKeyProvider | null;
   preferGoogleTiles?: boolean;
   rasterBaseMap?: RasterBaseMapSource | null;
   getSurfaceHeightMeters?: (latDeg: number, lonDeg: number) => number | null;

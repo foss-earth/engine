@@ -6,7 +6,19 @@ import {
   type RasterBaseMapSource,
 } from "../map/rasterBaseMaps.js";
 import { resolveTerrainSource, type TerrainSource } from "../terrain/terrainGrid.js";
+import { SPHERE_MIN_CLEARANCE_SETTING_ID, validateSphereMinClearanceM } from "../terrain/surfaceRepresentationPolicy.js";
 import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
+
+/** A host-owned credential never enters URL, preference or settings export layers. */
+export type GoogleTilesAccess =
+  | { status: "ready"; apiKey: string }
+  | { status: "pending" | "auth" | "denied" | "missing" | "timeout" | "network" | "service" };
+
+export interface GoogleTilesKeyProvider {
+  kind: "provider";
+  /** Publish current access and subsequent changes only while Google is wanted. */
+  subscribe(listener: (access: GoogleTilesAccess) => void): () => void;
+}
 
 export interface MapRuntimeConfig {
   googleApiKey: string | null;
@@ -36,6 +48,8 @@ export const DEFAULT_RASTER_IMAGERY: RasterImageryMode = "atlas";
 
 export interface ResolveMapRuntimeConfigOptions {
   googleApiKey?: string | null;
+  /** An authenticated host owns credentials for this visit, including recovery. */
+  googleCredential?: GoogleTilesKeyProvider | { kind: "hosted" } | null;
   baseMap?: string | RasterBaseMapSource | null;
   preferGoogleTiles?: boolean;
   terrainSource?: string | TerrainSource | null;
@@ -108,11 +122,13 @@ export function resolveMapRuntimeConfig(
   const settings = options.settings;
   const configuredBaseMap = resolveRasterBaseMapSource(options.baseMap ?? DEFAULT_RASTER_BASE_MAP_ID);
   const savedKey = settings.get("map.source.googleKey");
-  const googleApiKey = options.googleApiKey?.trim()
-    || (!options.ignoreSavedGoogleKey && typeof savedKey === "string" && savedKey.trim() ? savedKey.trim() : null);
+  const provider = options.googleCredential?.kind === "provider";
+  const googleApiKey = provider ? null : options.googleApiKey?.trim()
+    || (!options.googleCredential && !options.ignoreSavedGoogleKey && typeof savedKey === "string" && savedKey.trim() ? savedKey.trim() : null);
   const preferGoogleTiles = options.preferGoogleTiles !== false;
-  if (preferGoogleTiles && googleApiKey) {
-    settings.setHostDefault("map.source.basemap", "google", "a Google Maps API key was given");
+  if (preferGoogleTiles && (googleApiKey || options.googleCredential)) {
+    settings.setHostDefault("map.source.basemap", "google",
+      googleApiKey ? "a Google Maps API key was given" : "the app provides access to Google 3D Tiles");
   } else if (options.baseMap && isKnownRasterBaseMapId(configuredBaseMap.id)) {
     settings.setHostDefault("map.source.basemap", configuredBaseMap.id, "the app's basemap");
   }
@@ -131,6 +147,23 @@ export function resolveMapRuntimeConfig(
     rasterImagery: options.rasterImagery ?? (imagery === "legacy" ? "legacy" : DEFAULT_RASTER_IMAGERY),
     preferGoogleTiles: shouldUseGoogle,
   };
+}
+
+/**
+ * Reads `map.preview.sphereMinClearanceM` from the shared registry in metres.
+ * Returns null while the setting is missing/pending or invalid so callers
+ * withhold sphere stand-ins until a valid value is known.
+ */
+export function getSphereMinClearanceM(settings: Pick<SettingsRegistry, "get" | "has">): number | null {
+  if (!settings.has(SPHERE_MIN_CLEARANCE_SETTING_ID)) return null;
+  return validateSphereMinClearanceM(settings.get(SPHERE_MIN_CLEARANCE_SETTING_ID));
+}
+
+/** Formats a `map.preview.sphereMinClearanceM` metre value for display in kilometres. */
+export function formatSphereMinClearanceKm(meters: number): string {
+  if (!Number.isFinite(meters) || meters < 0) return "—";
+  const km = meters / 1_000;
+  return Number.isInteger(km) ? `${km} km` : `${km.toFixed(1)} km`;
 }
 
 export function getActiveMapSourceId(

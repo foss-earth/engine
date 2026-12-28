@@ -1,4 +1,10 @@
 import { DEFAULT_RETRY_DELAY_MS } from "../../terrain/retryDelay.js";
+import {
+  DEFAULT_SPHERE_MIN_CLEARANCE_M,
+  MAX_SPHERE_MIN_CLEARANCE_M,
+  MIN_SPHERE_MIN_CLEARANCE_M,
+  SPHERE_MIN_CLEARANCE_SETTING_ID,
+} from "../../terrain/surfaceRepresentationPolicy.js";
 import { FORECAST_DEFAULTS, MAX_LOOKAHEAD_MS, MAX_PREDICTION_SLOTS } from "../../terrain/imagery/forecastLimits.js";
 import type { DeviceContext, ParameterBounds, ParameterSpec } from "@g-ai/tabs-ui/settings";
 import { BASEMAP_TAB } from "./map.js";
@@ -9,10 +15,23 @@ const MiB = 1024 * 1024;
 const SLOT_BYTES = 288 * 288 * 4 * (4 / 3);
 /** The smallest atlas the imagery runtime can use: 24 slots and a page table. */
 const MIN_ATLAS_MIB = 32;
+/** Bounded default when a browser omits deviceMemory on a capable modern non-touch renderer. */
+const CAPABLE_DESKTOP_UNKNOWN_MEMORY_MIB = 256;
+/** Conservative uplift for high-core touch devices when deviceMemory is omitted. */
+const CAPABLE_TOUCH_UNKNOWN_MEMORY_MIB = 192;
+/** Conservative fallback when renderer capabilities or device class are unknown or constrained. */
+const CONSERVATIVE_UNKNOWN_MEMORY_MIB = 128;
 /** Maximum 2D texture array layers guaranteed by WebGL 2 and WebGPU. */
 const MAX_ATLAS_LAYERS = 256;
 /** Maximum page slots addressable by a 16-bit RG page-table entry. */
 const MAX_ATLAS_SLOTS = 65536;
+
+function rendererModeLabel(mode: string | null): string {
+  if (mode === "webgpu") return "WebGPU";
+  if (mode === "webgl2") return "WebGL 2";
+  if (mode === "webgl") return "WebGL";
+  return "the renderer";
+}
 
 /**
  * The largest single-layer and multi-layer atlas a renderer can hold, in MiB:
@@ -38,15 +57,31 @@ function gpuBudgetBounds(context: DeviceContext): ParameterBounds {
   return { min: MIN_ATLAS_MIB, max: Math.max(MIN_ATLAS_MIB, limit.maxMib), reason: `the largest atlas a ${limit.side} px texture holds` };
 }
 
-function gpuBudgetDefault(context: DeviceContext): { value: number; derivedFrom: string } {
+export function gpuBudgetDefault(context: DeviceContext): { value: number; derivedFrom: string } {
   const bounds = gpuBudgetBounds(context);
   const limit = atlasLimitMiB(context);
   const singleLayerMax = limit ? Math.max(MIN_ATLAS_MIB, limit.mib) : bounds.max;
-  const share = context.deviceMemoryGiB ? Math.round((context.deviceMemoryGiB * 1024) / 32) : 128;
+  let share: number;
+  let origin: string;
+  if (context.deviceMemoryGiB) {
+    share = Math.round((context.deviceMemoryGiB * 1024) / 32);
+    origin = `1/32 of the ${context.deviceMemoryGiB} GiB the browser reports`;
+  } else {
+    const modern = context.rendererMode === "webgpu" || context.rendererMode === "webgl2";
+    const largeTexture = typeof context.maxTextureSize === "number" && context.maxTextureSize >= 8192;
+    const cores = typeof context.hardwareConcurrency === "number" ? context.hardwareConcurrency : 0;
+    if (modern && largeTexture && !context.touch && cores >= 4) {
+      share = CAPABLE_DESKTOP_UNKNOWN_MEMORY_MIB;
+      origin = `${share} MiB, because this browser does not report device memory, using ${rendererModeLabel(context.rendererMode)} (${context.maxTextureSize} px textures) and ${cores} threads`;
+    } else if (modern && largeTexture && context.touch && cores >= 8) {
+      share = CAPABLE_TOUCH_UNKNOWN_MEMORY_MIB;
+      origin = `${share} MiB, because this browser does not report device memory, using ${rendererModeLabel(context.rendererMode)} (${context.maxTextureSize} px textures) and ${cores} threads on a touch device`;
+    } else {
+      share = CONSERVATIVE_UNKNOWN_MEMORY_MIB;
+      origin = `${share} MiB, because this browser does not say how much memory the device has`;
+    }
+  }
   const value = Math.max(bounds.min, Math.min(singleLayerMax, share));
-  const origin = context.deviceMemoryGiB
-    ? `1/32 of the ${context.deviceMemoryGiB} GiB the browser reports`
-    : "128 MiB, because this browser does not say how much memory the device has";
   return {
     value,
     derivedFrom: `${origin}${value !== share ? `, limited to ${value} MiB by ${bounds.reason ?? "the bounds"}` : ""}`,
@@ -108,6 +143,21 @@ export const MAP_LOADING_PARAMETERS: readonly ParameterSpec[] = [
     home: { tab: BASEMAP_TAB, section: "loading", level: "all" },
     appliesLive: true,
     source: "src/babylon/createGlobeRuntime.ts",
+  },
+  {
+    id: SPHERE_MIN_CLEARANCE_SETTING_ID,
+    label: "Minimum sphere preview altitude (km)",
+    description: "Minimum eye clearance above conservative ground before the temporary globe preview or fallback sphere may appear (0–2,000 km; stored in metres). Zero disables only this distance cutoff; projected shape-error checks still apply.",
+    unit: "m",
+    kind: "number",
+    bounds: () => ({ min: MIN_SPHERE_MIN_CLEARANCE_M, max: MAX_SPHERE_MIN_CLEARANCE_M }),
+    scale: "linear",
+    step: 1_000,
+    default: DEFAULT_SPHERE_MIN_CLEARANCE_M,
+    defaultReason: "100 km prevents low and mid-altitude views from sitting inside or clipping against a spherical stand-in before terrain loads.",
+    home: { tab: BASEMAP_TAB, section: "loading", level: "main" },
+    appliesLive: true,
+    source: "src/terrain/surfaceRepresentationPolicy.ts",
   },
   {
     id: "map.terrain.proximityAnchor",
@@ -205,7 +255,7 @@ export const MAP_LOADING_PARAMETERS: readonly ParameterSpec[] = [
     scale: "log2",
     step: 0.05,
     default: gpuBudgetDefault,
-    defaultReason: "A share of the device's memory, bounded by the renderer's texture limit. Includes both physical table versions used for managed transactional publication.",
+    defaultReason: "A share of the browser's reported memory, or a bounded renderer-capability default (up to 256 MiB on non-touch WebGPU/WebGL 2 with at least 8192 px textures and 4 threads) when deviceMemory is unavailable, bounded by the renderer's single-layer texture limit. Includes both physical table versions used for managed transactional publication.",
     home: { tab: BASEMAP_TAB, section: "loading", level: "main" },
     alsoIn: [{ tab: "renderer", section: "main", level: "main" }],
     appliesLive: true,

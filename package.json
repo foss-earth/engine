@@ -42,6 +42,16 @@
       "types": "./dist/src/terrain/imagery/index.d.ts",
       "import": "./dist/src/terrain/imagery/index.js"
     },
+    "./surface-policy": {
+      "source": "./src/terrain/surfaceRepresentationPolicy.ts",
+      "types": "./dist/src/terrain/surfaceRepresentationPolicy.d.ts",
+      "import": "./dist/src/terrain/surfaceRepresentationPolicy.js"
+    },
+    "./global-relief": {
+      "source": "./src/terrain/globalReliefSurface.ts",
+      "types": "./dist/src/terrain/globalReliefSurface.d.ts",
+      "import": "./dist/src/terrain/globalReliefSurface.js"
+    },
     "./panels": {
       "source": "./src/panels.ts",
       "types": "./dist/src/panels.d.ts",

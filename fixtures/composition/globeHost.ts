@@ -36,6 +36,7 @@ export function createGlobeHostFixture(document: Document, configure: GlobeHostC
     isPreparingFrame: () => state.runtime?.isPreparingFrame() ?? false,presentationLayer: NAVIGATION_PRESENTATION_LAYER });
   let skyUpdates = 0, skyDetached = 0;
   const sky = { update() { skyUpdates += 1; },getEnvironment: () => null,getNightLights: () => null,isLighting: () => false,
+    getPresentedUtcMs: () => null,setTimePreview() {},
     subscribe: () => () => undefined,setGroundLights() {},setGroundLightReceiver() {},setFog() {},setClouds() {},setPrecipitation() {} };
   const never = (): never => { throw new Error("No map transport/device selected in this fallback-only fixture."); };
   const budgets = createGlobeRuntimeBudgets(settings);

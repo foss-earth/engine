@@ -13,6 +13,7 @@ import {
   DEFAULT_NAVIGATION_ANCHORS, NAVIGATION_ANCHOR_CHOICES, NAVIGATION_ANCHOR_PRESET_VALUES, SHOW_COMPASS_CENTER_ID, SHOW_NAVIGATION_ANCHORS_ID, ZOOM_CENTER_ID,
   navigationAnchorSettingId, type AnchorChoice, type AnchorFamily,
 } from "../../input/navigationAnchors.js";
+import { PRIMARY_MOUSE_DRAG_INVERT_PITCH_ID } from "../../input/orbitInvertSettings.js";
 import type { ParameterSpec, ParameterUnit, SettingsPreset } from "@g-ai/tabs-ui/settings";
 
 export const CONTROLS_TAB = "controls";
@@ -776,6 +777,18 @@ export const CONTROLS_PARAMETERS: readonly ParameterSpec[] = [
     kind: "boolean",
     default: false,
     defaultReason: "The view tilts the way the pointer or stick moves.",
+    home: { tab: CONTROLS_TAB, section: "orbit", level: "main" },
+    appliesLive: true,
+    source: "src/input/orbitInvertSettings.ts",
+  },
+  {
+    id: PRIMARY_MOUSE_DRAG_INVERT_PITCH_ID,
+    label: "Invert tracked mouse drag pitch",
+    description: "Reverse up/down only for primary-button mouse drags while orbiting a tracked point. Does not affect two-finger swipes, right-button or Cmd-left orbit, touch or keyboard pitch.",
+    unit: "none",
+    kind: "boolean",
+    default: false,
+    defaultReason: "The camera pitches in the direction the pointer moves; reversing it is opt-in.",
     home: { tab: CONTROLS_TAB, section: "orbit", level: "main" },
     appliesLive: true,
     source: "src/input/orbitInvertSettings.ts",

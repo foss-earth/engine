@@ -29,6 +29,8 @@ export interface InputControllerOptions {
   loadGlobeAnchorRotationPreference(): boolean;
   saveGlobeAnchorRotationPreference(enabled: boolean): void;
   isOrbitMode?: () => boolean;
+  /** Opts primary mouse drags into the former reversed pitch direction for tracked targets. */
+  primaryMouseDragInvertPitch?: () => boolean;
   attachAnchorPanDebugOverlay?: NonNullable<Parameters<typeof attachMouseController>[2]>["attachAnchorPanDebugOverlay"];
   attachTouchDebugOverlay?: NonNullable<Parameters<typeof attachTouchController>[2]>["attachTouchDebugOverlay"];
   /** Pick point: while it is armed, a click or tap on the globe picks a point and does nothing else, and Escape cancels it. */
@@ -136,7 +138,7 @@ export function createInputController(
       attachWheelController(canvas, camera, { nowMs: options.realm.nowMs, isSafariWithGestures: hasSafariGestures, isOrbitMode: options.isOrbitMode, getSettings: () => settings, ...(keepWheel ? {} : { precedingWheelMs: wheels.lastEventMs() }) }),
       hasSafariGestures ? attachSafariGestures(canvas, camera, { getSettings: () => settings }) : (): void => undefined,
       attachTouchController(canvas, camera, { attachTouchDebugOverlay: options.attachTouchDebugOverlay, isOrbitMode: options.isOrbitMode, getSettings: () => settings, heldTouches: handback?.touches ?? null }),
-      attachMouseController(canvas, camera, { attachAnchorPanDebugOverlay: options.attachAnchorPanDebugOverlay, isOrbitMode: options.isOrbitMode, getSettings: () => settings, heldPress: handback?.press ?? null, pointSelection: options.pointSelection ?? null }),
+      attachMouseController(canvas, camera, { attachAnchorPanDebugOverlay: options.attachAnchorPanDebugOverlay, isOrbitMode: options.isOrbitMode, primaryMouseDragInvertPitch: options.primaryMouseDragInvertPitch, getSettings: () => settings, heldPress: handback?.press ?? null, pointSelection: options.pointSelection ?? null }),
     ];
     return () => { for (const detach of detachers) detach(); };
   };

@@ -7,6 +7,7 @@ import { whenMeshesReady, type RendererSelection, type createNativeImageResource
 import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { createTerrainTileLoader, type TerrainLoaderLimits } from "../terrain/terrainLoader.js";
 import { createTerrainImageDecodeLimits, loadGlobeAnchorRotationPreference, saveGlobeAnchorRotationPreference } from "../settings/index.js";
+import { PRIMARY_MOUSE_DRAG_INVERT_PITCH_ID } from "../input/orbitInvertSettings.js";
 import { createBoundedMapTextureLoader } from "../babylon/imagery/boundedMapTextureLoader.js";
 import { createManagedImageryAtlasResources } from "../babylon/managedImageryAtlas.js";
 import { hasPickablePointAt } from "../sprites/picking.js";
@@ -237,7 +238,8 @@ export function createBrowserGlobeBindings(options: BrowserGlobeBindingOptions) 
       input: { realm: { document: realm.document, window: realm.window, userAgent: realm.window.navigator.userAgent,
         hasGestureEvent: "GestureEvent" in realm.window, nowMs: () => options.clock.nowMs() },
         loadGlobeAnchorRotationPreference: () => loadGlobeAnchorRotationPreference(settings),
-        saveGlobeAnchorRotationPreference: enabled => saveGlobeAnchorRotationPreference(settings, enabled) },
+        saveGlobeAnchorRotationPreference: enabled => saveGlobeAnchorRotationPreference(settings, enabled),
+        primaryMouseDragInvertPitch: () => settings.get(PRIMARY_MOUSE_DRAG_INVERT_PITCH_ID) === true },
       passToWorld: { realm: { window: realm.window, Node: realm.Node, Element: realm.Element, HTMLInputElement: realm.HTMLInputElement,
         WheelEvent: realm.WheelEvent, Event: realm.Event, getComputedStyle: element => realm.window.getComputedStyle(element),
         userAgent: realm.window.navigator.userAgent, hasGestureEvent: "GestureEvent" in realm.window, nowMs: () => options.clock.nowMs() } },

@@ -1,9 +1,10 @@
-import { Camera, Color3, Color4, HemisphericLight, CreateSphere, Matrix, StandardMaterial, UniversalCamera, Vector3, type AbstractMesh, type Engine, type GeospatialCamera, type Scene, type TransformNode, type WebGPUEngine } from "@babylonjs/core";
+import { Camera, Color3, Color4, HemisphericLight, CreateSphere, Matrix, Mesh, StandardMaterial, UniversalCamera, Vector3, VertexData, type AbstractMesh, type Engine, type GeospatialCamera, type Scene, type TransformNode, type WebGPUEngine } from "@babylonjs/core";
 import { clampPaniniShape, isPaniniIdentity, paniniOutputToSourceNdc, type PaniniProjection, type PaniniShape, type RendererMode } from "@foss-earth/renderer";
 import { createPaniniGeometry, createPaniniPass, paniniProjectionForCamera, type MotionVectorHostPort, type RendererSelection, type FrameProfileSession } from "@foss-earth/renderer/babylon";
 import type { SkyRuntime } from "@foss-earth/sky/babylon";
 import type { ParameterReading } from "@g-ai/tabs-ui/settings";
 import { createMapDownloadMeter } from "../browser/mapDownloadMeter.js";
+import { redactProviderUrls } from "../browser/describeGoogleTileFailure.js";
 import { mapCacheLimits } from "../browser/mapCache.js";
 import { MAP_CACHE_PARAMETERS } from "../settings/mapCacheParameters.js";
 import { createSurfaceQuery } from "./surfaceQuery.js";
@@ -35,7 +36,23 @@ import {
 } from "../map/rasterOverlays.js";
 import { finishOwnedCleanup } from "./ownedCleanup.js";
 import type { ImageryConstraint, ImageryConstraintCause } from "../terrain/imagery/imageryConstraints.js";
-import { DEFAULT_RASTER_IMAGERY } from "../settings/mapRuntimeConfig.js";
+import { DEFAULT_RASTER_IMAGERY, getSphereMinClearanceM, type GoogleTilesAccess } from "../settings/mapRuntimeConfig.js";
+import {
+  SPHERE_MIN_CLEARANCE_SETTING_ID,
+  conservativeSphereErrorBoundM,
+  decideSurfaceRepresentation,
+  ellipsoidVsSphereRadiusDeltaM,
+  verticalFocalLengthPx,
+  type SurfacePolicyDecision,
+  type SurfaceRepresentation,
+} from "../terrain/surfaceRepresentationPolicy.js";
+import {
+  GLOBAL_RELIEF_MAX_LAT_DEG,
+  evaluateGlobalReliefCandidate,
+  globalReliefHypsometricRgb,
+  globalReliefMeshSagittaM,
+  sampleGlobalReliefHeightM,
+} from "../terrain/globalReliefSurface.js";
 import { isKnownRasterBaseMapId, resolveRasterBaseMapSource, withSourceKey, type RasterBaseMapSource } from "../map/rasterBaseMaps.js";
 import {
   createSourceRetirementMonitor,
@@ -222,6 +239,15 @@ export interface GlobeRuntime {
   setViewState(partial: Partial<GlobeViewState>): void;
   /** Configure the surface height and starting offset used by the camera orbit target. */
   configureOrbitTargetHeight(options: OrbitTargetHeightOptions | null): void;
+  /** Latest surface representation decision guarding the fallback sphere, or null when fallback is inactive. */
+  /** Last fallback surface representation policy decision, or null when fallback is inactive. */
+  getFallbackSurfaceDecision?(): SurfacePolicyDecision | null;
+  /** Whether the user has enabled the temporary view-scoped "Show anyway" coarse relief override. */
+  getFallbackShowAnyway?(): boolean;
+  /** Toggle the view-scoped coarse relief override (never bypasses sphere or eye-safety rules). */
+  setFallbackShowAnyway?(enabled: boolean): void;
+  /** Subscribe to meaningful changes in the fallback surface representation decision. */
+  onFallbackSurfacePolicyChange?(listener: (decision: SurfacePolicyDecision | null) => void): () => void;
   /** Return current base-map tile counts, or null when no tile runtime is active. */
   getTileMetrics(): BabylonTileMetrics | null;
   /** Visible raster sea and land tiles. Null outside raster-basemap mode. Structural doubles may omit it. */
@@ -461,43 +487,127 @@ function getErrorMessage(error: unknown): string {
   return String(error);
 }
 
+const FALLBACK_RELIEF_LON_SEGMENTS = 128;
+const FALLBACK_RELIEF_LAT_SEGMENTS = 64;
+const FALLBACK_RELIEF_SAGITTA_M = globalReliefMeshSagittaM(FALLBACK_RELIEF_LON_SEGMENTS);
+
 interface FallbackExperience {
   globeMesh: AbstractMesh;
+  reliefMesh: Mesh;
   light: HemisphericLight;
+}
+
+function createFallbackReliefMesh(scene: Scene, worldRoot: TransformNode | null): Mesh {
+  const mesh = new Mesh("fallback-global-relief", scene);
+  let material: StandardMaterial | null = null;
+  try {
+    const cols = FALLBACK_RELIEF_LON_SEGMENTS;
+    const rows = FALLBACK_RELIEF_LAT_SEGMENTS;
+    const stride = cols + 1;
+    const vertexCount = (rows + 1) * stride;
+    const positions = new Float32Array(vertexCount * 3);
+    const colors = new Float32Array(vertexCount * 4);
+    const indices = new Uint32Array(rows * cols * 6);
+
+    const maxLat = GLOBAL_RELIEF_MAX_LAT_DEG;
+    let vp = 0;
+    let cp = 0;
+    for (let r = 0; r <= rows; r += 1) {
+      const latDeg = maxLat - (2 * maxLat * r) / rows;
+      const latRad = latDeg * DEG_TO_RAD;
+      for (let c = 0; c <= cols; c += 1) {
+        const lonDeg = -180 + (360 * c) / cols;
+        const heightM = sampleGlobalReliefHeightM(latDeg, lonDeg) ?? 0;
+        const p = geodeticToEcef(latRad, lonDeg * DEG_TO_RAD, heightM);
+        positions[vp++] = p.x;
+        positions[vp++] = p.y;
+        positions[vp++] = p.z;
+        const [cr, cg, cb] = globalReliefHypsometricRgb(heightM);
+        const shade = 0.85 + 0.15 * Math.cos(latRad * 0.5);
+        colors[cp++] = Math.min(1, cr * shade);
+        colors[cp++] = Math.min(1, cg * shade);
+        colors[cp++] = Math.min(1, cb * shade);
+        colors[cp++] = 1;
+      }
+    }
+    let ip = 0;
+    for (let r = 0; r < rows; r += 1) {
+      for (let c = 0; c < cols; c += 1) {
+        const a = r * stride + c;
+        const b = a + 1;
+        const d = a + stride;
+        const e = d + 1;
+        indices[ip++] = a; indices[ip++] = d; indices[ip++] = b;
+        indices[ip++] = b; indices[ip++] = d; indices[ip++] = e;
+      }
+    }
+    const vd = new VertexData();
+    vd.positions = positions;
+    vd.colors = colors;
+    vd.indices = indices;
+    vd.applyToMesh(mesh, false);
+
+    material = new StandardMaterial("fallback-global-relief-material", scene);
+    material.disableLighting = true;
+    material.emissiveColor = Color3.White();
+    material.specularColor = Color3.Black();
+    material.backFaceCulling = false;
+    mesh.material = material;
+    mesh.useVertexColors = true;
+    mesh.isPickable = false;
+    mesh.metadata = { isFallbackSurface: true };
+    mesh.setEnabled(false);
+    if (worldRoot) mesh.parent = worldRoot;
+    else mesh.freezeWorldMatrix();
+    return mesh;
+  } catch (error) {
+    finishOwnedCleanup([() => mesh.dispose(false, false), () => material?.dispose()], "Fallback relief mesh cleanup failed.", [error]);
+    throw error;
+  }
 }
 
 function createFallbackExperience(scene: Scene, worldRoot: TransformNode | null, ambientFillMultiplier: number, fillLightsOn: boolean, segments: number): FallbackExperience {
   scene.clearColor = DEFAULT_FALLBACK_BACKGROUND;
 
   const light = new HemisphericLight("fallback-light", new Vector3(0, 1, 0), scene);
-  let ownedMesh: AbstractMesh | null = null; let ownedMaterial: StandardMaterial | null = null;
+  let ownedMesh: AbstractMesh | null = null;
+  let ownedRelief: Mesh | null = null;
+  let ownedMaterial: StandardMaterial | null = null;
   try {
-  light.intensity = 0.95 * ambientFillMultiplier;
-  light.setEnabled(fillLightsOn);
+    light.intensity = 0.95 * ambientFillMultiplier;
+    light.setEnabled(fillLightsOn);
 
-  const globeMesh = CreateSphere(
-    "fallback-globe",
-    { diameter: PLANET_RADIUS_METERS * 2, segments },
-    scene,
-  );
-  ownedMesh = globeMesh;
-  globeMesh.isPickable = false;
-  // Incoming tiles compile while the fallback is still visible. Its light
-  // must not enter their material variants, then disappear at the handoff.
-  light.includedOnlyMeshes = [globeMesh];
-  if (worldRoot) {
-    globeMesh.parent = worldRoot;
-  }
+    const globeMesh = CreateSphere(
+      "fallback-globe",
+      { diameter: PLANET_RADIUS_METERS * 2, segments },
+      scene,
+    );
+    ownedMesh = globeMesh;
+    globeMesh.isPickable = false;
+    globeMesh.metadata = { isFallbackSurface: true };
+    // Incoming tiles compile while the fallback is still visible. Its light
+    // must not enter their material variants, then disappear at the handoff.
+    light.includedOnlyMeshes = [globeMesh];
+    if (worldRoot) {
+      globeMesh.parent = worldRoot;
+    }
 
-  const globeMaterial = new StandardMaterial("fallback-globe-material", scene);
-  ownedMaterial = globeMaterial;
-  globeMaterial.diffuseColor = Color3.FromHexString("#355f8f");
-  globeMaterial.specularColor = Color3.FromHexString("#1f2937");
-  globeMesh.material = globeMaterial;
+    const globeMaterial = new StandardMaterial("fallback-globe-material", scene);
+    ownedMaterial = globeMaterial;
+    globeMaterial.diffuseColor = Color3.FromHexString("#355f8f");
+    globeMaterial.specularColor = Color3.FromHexString("#1f2937");
+    globeMesh.material = globeMaterial;
 
-  return { globeMesh, light };
+    ownedRelief = createFallbackReliefMesh(scene, worldRoot);
+
+    return { globeMesh, reliefMesh: ownedRelief, light };
   } catch (error) {
-    finishOwnedCleanup([() => ownedMesh?.dispose(), () => ownedMaterial?.dispose(), () => light.dispose()], "Fallback allocation and resource cleanup failed.", [error]);
+    finishOwnedCleanup([
+      () => ownedRelief?.dispose(false, true),
+      () => ownedMesh?.dispose(),
+      () => ownedMaterial?.dispose(),
+      () => light.dispose(),
+    ], "Fallback allocation and resource cleanup failed.", [error]);
     throw error;
   }
 }
@@ -508,6 +618,35 @@ const ANCHOR_OCCLUSION_REACH = 0.995;
 /** A load's hold on the scheduler: frames drawn, or work passes that draw only what changed. */
 type MapHold = "frames" | "work";
 const DRAW_ONLY_CHANGES_ID = "map.loading.drawOnlyChanges";
+/** Brief startup grace while an authenticated host checks Google 3D Tiles access before falling back to 2D. */
+const PROVIDER_PENDING_GRACE_MS = 1_500;
+
+function providerAccessFailureMessage(status: Exclude<GoogleTilesAccess["status"], "ready" | "pending">): string {
+  switch (status) {
+    case "auth":
+      return "Sign in to use Google 3D Tiles.";
+    case "denied":
+      return "This account does not have access to Google 3D Tiles.";
+    case "missing":
+      return "Google 3D Tiles are not configured for this environment.";
+    case "timeout":
+      return "Timed out checking Google 3D Tiles access.";
+    case "network":
+      return "Could not reach the server to check Google 3D Tiles access.";
+    case "service":
+      return "Map credential service failed while checking Google 3D Tiles access.";
+  }
+}
+
+function googleWatchdogMessage(stage: "none" | "root" | "content" | "model"): string {
+  if (stage === "content") {
+    return "Google 3D Tiles timed out while loading tile content. Check network access or tile renderer errors.";
+  }
+  if (stage === "model") {
+    return "Google 3D Tiles timed out after decoding models before any tile became visible. Check the camera view or renderer readiness.";
+  }
+  return "No Google tiles became visible after startup. Confirm your API key is valid, Map Tiles API is enabled, and this page's origin is allowed in key restrictions.";
+}
 
 export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRuntimeOptions): SettledGlobeRuntime {
   const { renderer, scene, settings, clock, platform } = options;
@@ -519,10 +658,14 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
   const previousActiveCamera = scene.activeCamera;
   try {
   const savedGoogleKey = settings.get("map.source.googleKey");
-  let normalizedApiKey = options.googleApiKey?.trim() || (typeof savedGoogleKey === "string" ? savedGoogleKey.trim() : "");
   const hostedCredential = options.googleCredential?.kind === "hosted" ? options.googleCredential : null;
+  const keyProvider = options.googleCredential?.kind === "provider" ? options.googleCredential : null;
   const visitSuppliedKey = Boolean(options.googleApiKey?.trim());
   const useHosted = Boolean(hostedCredential) && !visitSuppliedKey;
+  const useProvider = Boolean(keyProvider) && !visitSuppliedKey;
+  let normalizedApiKey = visitSuppliedKey
+    ? options.googleApiKey!.trim()
+    : useHosted || useProvider ? "" : (typeof savedGoogleKey === "string" ? savedGoogleKey.trim() : "");
   const mapDebugEnabled = options.observations?.mapDebug === true;
   const mapDebugEvents: MapDebugEvent[] = [];
   const recordMapDebugEvent = (event: string, detail?: Record<string, unknown>): void => {
@@ -531,7 +674,7 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     while (mapDebugEvents.length > Math.max(0, Math.floor(options.budgets.debugEventCapacity()))) mapDebugEvents.shift();
   };
   const hasGoogleApiKey = normalizedApiKey.length > 0 || useHosted;
-  const shouldStartGoogle = hasGoogleApiKey && options.preferGoogleTiles !== false;
+  const shouldStartGoogle = (hasGoogleApiKey || useProvider) && options.preferGoogleTiles !== false;
   const simMode = options.external !== undefined;
   // Relative display controls preserve the existing material-processing path.
   // They neither change physical source emission nor introduce a postprocess.
@@ -658,6 +801,12 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
   let tilesRuntime: ReturnType<typeof createGoogleTilesRuntime> | null = null;
   // Counts map selections, so that Google mode waiting for the host's 3D Tiles code yields to a later one.
   let mapSelection = 0;
+  let googleWanted = shouldStartGoogle;
+  let providerUnsubscribe: (() => void) | null = null;
+  let providerPendingTimer: (() => void) | null = null;
+  let activeProviderKey: string | null = null;
+  let failedProviderKey: string | null = null;
+  let googleStartupStage: "none" | "root" | "content" | "model" = "none";
   let googleTerrainDetailTarget: number | null = null;
   const anchorForRefinement = (value: unknown): GoogleTerrainDetailAnchor => (value === "focus" ? "focus-point" : "camera");
   let googleTerrainDetailAnchor: GoogleTerrainDetailAnchor = anchorForRefinement(settings.get("map.focus.refineFrom"));
@@ -665,6 +814,52 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
   let googleTilesStartupWatchdog: (() => void) | null = null;
   let fallbackExperienceCreated = false;
   let fallbackExperience: FallbackExperience | null = null;
+  let fallbackWanted = false;
+  let fallbackGuardDecision: SurfacePolicyDecision | null = null;
+  let fallbackGuardRepresentation: SurfaceRepresentation | null = null;
+  let fallbackShowAnyway = false;
+  const fallbackCompilingMeshes = new WeakSet<AbstractMesh>();
+  const fallbackCompiledMeshes = new WeakSet<AbstractMesh>();
+  const ensureFallbackMeshCompiled = (mesh: AbstractMesh): void => {
+    if (fallbackCompiledMeshes.has(mesh) || fallbackCompilingMeshes.has(mesh)) return;
+    const mat = mesh.material as {
+      forceCompilation?: (
+        mesh: AbstractMesh,
+        onCompiled?: () => void,
+        options?: { clipPlane?: boolean },
+        onError?: () => void,
+      ) => void;
+    } | null;
+    if (typeof mat?.forceCompilation !== "function") return;
+    fallbackCompilingMeshes.add(mesh);
+    const onCompiled = (): void => {
+      fallbackCompilingMeshes.delete(mesh);
+      fallbackCompiledMeshes.add(mesh);
+      if (!disposed && fallbackWanted && mesh.isEnabled()) {
+        scheduler.requestRender();
+      }
+    };
+    const onError = (): void => {
+      fallbackCompilingMeshes.delete(mesh);
+    };
+    try {
+      mat.forceCompilation(mesh, onCompiled, undefined, onError);
+    } catch {
+      fallbackCompilingMeshes.delete(mesh);
+    }
+  };
+  let fallbackPolicyKey = "null";
+  const fallbackPolicyListeners = new Set<(decision: SurfacePolicyDecision | null) => void>();
+  const decisionKey = (d: SurfacePolicyDecision | null): string => d
+    ? `${d.representation}|${d.approximate}|${d.canShowAnyway}|${d.showAnywayHint ?? ""}|${d.message}`
+    : "null";
+  const publishFallbackDecision = (next: SurfacePolicyDecision | null): void => {
+    fallbackGuardDecision = next;
+    const key = decisionKey(next);
+    if (key === fallbackPolicyKey) return;
+    fallbackPolicyKey = key;
+    for (const listener of [...fallbackPolicyListeners]) listener(next);
+  };
   let googleLight: HemisphericLight | null = null;
   let clipping: ReturnType<typeof createCameraClipping> | null = null;
   let geospatialCamera: GeospatialCamera | null = null;
@@ -903,7 +1098,12 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
   });
   authority.own(() => {
     const owned = fallbackExperience; fallbackExperience = null;
-    finishOwnedCleanup([() => owned?.globeMesh.dispose(false, true), () => owned?.light.dispose()], "Fallback globe cleanup failed.");
+    fallbackPolicyListeners.clear();
+    finishOwnedCleanup([
+      () => owned?.reliefMesh.dispose(false, true),
+      () => owned?.globeMesh.dispose(false, true),
+      () => owned?.light.dispose(),
+    ], "Fallback globe cleanup failed.");
   });
   authority.own(() => { googleLight?.dispose(); googleLight = null; });
   // Focus points: the built-in orbit target and those a host registers.
@@ -1135,9 +1335,16 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     && (!settings.has(DRAW_ONLY_CHANGES_ID) || settings.get(DRAW_ONLY_CHANGES_ID) !== false);
   let mapWorkHolds = 0;
   let mapWorkRequested = false;
+  let workCapTimer: (() => void) | null = null;
+  const clearWorkCapTimer = (): void => {
+    const stop = workCapTimer;
+    workCapTimer = null;
+    stop?.();
+  };
+  authority.own(clearWorkCapTimer);
   /** The maps have work for their next update; a frame is drawn for it only if what is drawn changes. */
   const requestMapWork = (): void => {
-    if (disposed) return;
+    if (disposed || mapsSuspended || platform.isHidden()) return;
     if (!mapsUpdateInWork()) { scheduler.requestRender(); return; }
     mapWorkRequested = true;
     scheduler.requestWork!();
@@ -1153,14 +1360,10 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     else if (hold === "work") mapWorkHolds = Math.max(0, mapWorkHolds - 1);
   };
 
-  // Held while Google tiles are initializing so the scheduler pumps
-  // tiles.update() every frame even when the user hasn't moved the camera.
-  // Without this the render-on-demand scheduler idles after the very first
-  // frame and the tile-load loop stalls until a camera gesture wakes it.
+  // Held while Google tiles are initializing when work-pass event wakes are
+  // unavailable (legacy frame-driven mode or terrain captures). In work-pass
+  // mode, 3d-tiles-renderer's `needs-update` and completion events drive wakes.
   let startupHeld = false;
-  // How the startup and streaming holds keep the maps updating: drawing every
-  // frame, or, where the host runs work passes and `map.loading.drawOnlyChanges`
-  // is on, updating in work passes and drawing only what changed (P-112).
   let startupHold: MapHold | null = null;
   const releaseStartupHold = (): void => {
     if (!startupHeld) return;
@@ -1169,9 +1372,9 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     startupHold = null;
     releaseMaps(hold);
   };
-  const holdStartup = (): void => {
+  const holdStartup = (acquireHold = !mapsUpdateInWork()): void => {
     startupHeld = true;
-    startupHold = holdMaps();
+    startupHold = acquireHold ? holdMaps() : null;
   };
 
   // Streaming signal: shared between the tiles event wiring (which sets it via
@@ -1184,9 +1387,9 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
   // inertia is still active or while a continuous-mode caller (e.g. tile load)
   // holds a reference, and idles otherwise.
   const status: BabylonRuntimeStatus = {
-    mode: shouldStartGoogle ? "google-tiles" : "fallback",
+    mode: shouldStartGoogle && !useProvider ? "google-tiles" : "fallback",
     message: shouldStartGoogle
-      ? "Google Photorealistic 3D Tiles are initializing."
+      ? useProvider ? "Checking Google 3D Tiles access." : "Google Photorealistic 3D Tiles are initializing."
       : "Fallback mode active.",
     googleApiKeyProvided: hasGoogleApiKey,
     rasterBaseMap: activeRasterBaseMap,
@@ -1214,17 +1417,32 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
   let drawnState = "";
   let vectorOverlay: VectorOverlay | null = null;
   const vectorGeo = { latRad: 0, lonRad: 0, altMeters: 0 };
-  const drawState = (): string => `${mapGeneration}:${fallbackExperience?.globeMesh.isEnabled() === true}:${surfaceRevision() ?? "-"}`
+  const drawState = (): string => `${mapGeneration}:${fallbackExperience?.globeMesh.isEnabled() === true}:${fallbackExperience?.reliefMesh.isEnabled() === true}:${surfaceRevision() ?? "-"}`
     + `:${rasterTilesRuntime?.getDrawRevision() ?? "-"}:${tilesRuntime?.getRevision() ?? "-"}:${coastlineRuntime.getRevision()}:${worldRasterOverlayRuntime.getRevision()}:${vectorOverlay?.revision() ?? "-"}`;
   const prepareWork = (workNow: number, frame?: { readonly presenting: boolean }): void => {
     if (disposed || inFrame || (mapWorkHolds === 0 && !mapWorkRequested)) return;
+    // Avoid spinning work passes while suspended, hidden, or when no map runtime exists.
+    if ((!tilesRuntime && !rasterTilesRuntime) || mapsSuspended || platform.isHidden()) {
+      clearWorkCapTimer();
+      mapWorkRequested = false;
+      return;
+    }
     // A held load keeps the host's work passes coming while nothing is drawn.
     if (mapWorkHolds > 0) scheduler.requestWork?.();
     // The frame drawn now updates the maps itself, after the camera has moved.
-    if (frame?.presenting) return;
+    if (frame?.presenting) { clearWorkCapTimer(); return; }
     const interval = minFrameIntervalMs();
-    // At most as often as frames would be drawn.
-    if (interval > 0 && workNow - pumpedAt < interval - 1) { scheduler.requestWork?.(); return; }
+    // At most as often as frames would be drawn: wait via one cancellable deadline.
+    if (interval > 0 && workNow - pumpedAt < interval - 1) {
+      if (!workCapTimer) {
+        workCapTimer = clock.after(() => {
+          workCapTimer = null;
+          if (!disposed && !mapsSuspended && !platform.isHidden()) requestMapWork();
+        }, Math.max(1, interval - (workNow - pumpedAt)));
+      }
+      return;
+    }
+    clearWorkCapTimer();
     // A frame boundary for the maps' focus position; meshes added now are not
     // this frame's to draw, so they still ask for a frame of their own.
     inFrame = true; focusCache = null;
@@ -1241,6 +1459,7 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
       pumpMaps(workNow);
       adoptRasterCoverage();
       refreshCurrentSurface();
+      if (fallbackWanted) syncFallbackSphereGuard();
       const vectorStarted = profiler.clock();
       vectorOverlay?.update(workNow);
       profiler.add("map/vector", vectorStarted);
@@ -1299,10 +1518,13 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
       // A view set before the ground under it was known goes onto it now it is; the next frame picks tiles for it there.
       // Eye contact, when it is on, pushes the eye up instead of copying the ground height.
       if (!skipWorld && !simMode && !navigationHeld) {
-        const followingGround = cameraController?.settleOnGround(surfaceRevision()) ?? false;
+        const rev = surfaceRevision();
+        const followingGround = cameraController?.settleOnGround(rev) ?? false;
+        const lifted = cameraController?.guardEyeAboveGround(rev, { nearPlaneMeters: geospatialCamera?.minZ ?? 0 }).lifted ?? false;
         const eyeContact = cameraController?.stepEyeContact() ?? false;
-        if (followingGround || eyeContact) scheduler.requestRender();
+        if (followingGround || lifted || eyeContact) scheduler.requestRender();
       }
+      if (fallbackWanted) syncFallbackSphereGuard();
       const vectorStarted = profiler.clock();
       vectorOverlay?.update(frameNow);
       profiler.add("map/vector", vectorStarted);
@@ -1375,7 +1597,7 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
   // The sky model: while it is on, the Sun's and the sky's light take the place
   // of the fill lights, which are relative and know no hour.
   const skyAttachment = options.sky.attach({
-    isGround: mesh => isMapSurface(mesh) || mesh === fallbackExperience?.globeMesh,
+    isGround: mesh => isMapSurface(mesh) || mesh === fallbackExperience?.globeMesh || mesh === fallbackExperience?.reliefMesh,
     getWorldMatrix: worldMatrix,
     requestRender: scheduler.requestRender,
     onDownloadBytes: downloadMeter.addBytes,
@@ -1466,11 +1688,11 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
   // An opaque presentation pauses map loading and its continuous-render holds.
   let mapsSuspended = false;
   let navigationHeld = false;
-  const beginStreaming = (): void => {
+  const beginStreaming = (acquireHold = !mapsUpdateInWork()): void => {
     if (streamingHeld || mapsSuspended) return;
     streamingHeld = true;
     streamingActiveRef.value = true;
-    streamingHold = holdMaps();
+    streamingHold = acquireHold ? holdMaps() : null;
     for (const listener of streamingListenersRef) listener(true);
   };
   const endStreaming = (): void => {
@@ -1801,29 +2023,131 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     if (failures.length > 1) throw new AggregateError(failures, "Terrain preparation camera cleanup failed.");
   }
 
+  function syncFallbackSphereGuard(): void {
+    const owned = fallbackExperience;
+    if (disposed || !fallbackWanted || !owned) {
+      owned?.globeMesh.setEnabled(false);
+      owned?.reliefMesh.setEnabled(false);
+      owned?.light.setEnabled(false);
+      fallbackGuardRepresentation = null;
+      if (!fallbackWanted) {
+        fallbackShowAnyway = false;
+        publishFallbackDecision(null);
+      }
+      return;
+    }
+
+    const camera = simMode ? scene.activeCamera : geospatialCamera;
+    let eyeAltM: number | null = null;
+    let eyeLatDeg: number | null = null;
+    let eyeLonDeg: number | null = null;
+    if (!simMode && cameraController) {
+      const pose = cameraController.getPose();
+      const geo = ecefToGeodetic(pose.eye[0], pose.eye[1], pose.eye[2]);
+      eyeAltM = geo.altMeters;
+      eyeLatDeg = geo.latRad * RAD_TO_DEG;
+      eyeLonDeg = geo.lonRad * RAD_TO_DEG;
+    } else if (camera?.globalPosition) {
+      const world = worldMatrix();
+      if (world) {
+        world.invertToRef(coastlineInvWorld);
+        Vector3.TransformCoordinatesToRef(camera.globalPosition, coastlineInvWorld, coastlineEyeEcef);
+      } else {
+        coastlineEyeEcef.copyFrom(camera.globalPosition);
+      }
+      const geo = ecefToGeodetic(coastlineEyeEcef.x, coastlineEyeEcef.y, coastlineEyeEcef.z);
+      eyeAltM = geo.altMeters;
+      eyeLatDeg = geo.latRad * RAD_TO_DEG;
+      eyeLonDeg = geo.lonRad * RAD_TO_DEG;
+    }
+
+    const viewportHeightPx = worldViewportHeight(canvas) || canvas.height || 0;
+    const verticalFovRad = camera?.fov ?? cameraFieldOfViewRad();
+    const focalLengthPx = verticalFocalLengthPx(viewportHeightPx, verticalFovRad);
+    const shellDeltaM = eyeLatDeg !== null ? ellipsoidVsSphereRadiusDeltaM(eyeLatDeg, PLANET_RADIUS_METERS) : null;
+    const groundBoundUnderEyeM = shellDeltaM !== null ? Math.max(0, shellDeltaM) : null;
+    const errorBoundM = eyeLatDeg !== null
+      ? conservativeSphereErrorBoundM(eyeLatDeg, PLANET_RADIUS_METERS, options.budgets.fallbackSegments())
+      : null;
+    const nearPlaneM = camera?.minZ ?? 0;
+    const eyeContact = cameraController?.getEyeContact();
+    const globalRelief = evaluateGlobalReliefCandidate({
+      eyeAltM,
+      eyeLatDeg,
+      eyeLonDeg,
+      nearPlaneM,
+      meshSagittaM: FALLBACK_RELIEF_SAGITTA_M,
+    });
+
+    const decision = decideSurfaceRepresentation({
+      eyeAltM,
+      eyeLatDeg,
+      sphereMinClearanceM: getSphereMinClearanceM(settings),
+      focalLengthPx: Number.isFinite(focalLengthPx) ? focalLengthPx : null,
+      nearPlaneM,
+      safeSpaceEnabled: eyeContact?.enabled ?? true,
+      safeSpaceClearanceM: eyeContact?.clearanceMeters,
+      previousRepresentation: fallbackGuardRepresentation,
+      showAnyway: fallbackShowAnyway,
+      globalRelief,
+      sphere: {
+        available: true,
+        radiusM: PLANET_RADIUS_METERS,
+        groundBoundUnderEyeM,
+        errorBoundM,
+        nearestDepthM: eyeAltM !== null && groundBoundUnderEyeM !== null ? eyeAltM - groundBoundUnderEyeM : null,
+      },
+    });
+
+    if (fallbackShowAnyway && (decision.representation === "local" || (decision.representation === "sky" && !decision.canShowAnyway))) {
+      fallbackShowAnyway = false;
+    }
+
+    const showRelief = decision.representation === "global-relief";
+    const showSphere = decision.representation === "sphere";
+    const wasRelief = owned.reliefMesh.isEnabled();
+    const wasSphere = owned.globeMesh.isEnabled();
+    owned.reliefMesh.setEnabled(showRelief);
+    owned.globeMesh.setEnabled(showSphere);
+    owned.light.setEnabled(!sky.isLighting() && showSphere);
+    if (showRelief && !wasRelief) ensureFallbackMeshCompiled(owned.reliefMesh);
+    if (showSphere && !wasSphere) ensureFallbackMeshCompiled(owned.globeMesh);
+    if (fallbackGuardRepresentation !== decision.representation) {
+      recordMapDebugEvent("fallback-policy", {
+        representation: decision.representation,
+        approximate: decision.approximate,
+        eyeClearanceM: decision.eyeClearanceM,
+        rejected: decision.rejected.map(r => r.reason),
+      });
+    }
+    fallbackGuardRepresentation = decision.representation;
+    publishFallbackDecision(decision);
+  }
+
   function ensureFallbackExperience(): void {
+    fallbackWanted = true;
     if (fallbackExperienceCreated) {
       scene.clearColor = DEFAULT_FALLBACK_BACKGROUND;
-      fallbackExperience?.globeMesh.setEnabled(true);
-      fallbackExperience?.light.setEnabled(!sky.isLighting());
+      syncFallbackSphereGuard();
       recordMapDebugEvent("fallback-show");
       return;
     }
 
     fallbackExperience = createFallbackExperience(scene, worldRoot, ambientFillMultiplier, !sky.isLighting(), options.budgets.fallbackSegments());
     fallbackExperienceCreated = true;
+    syncFallbackSphereGuard();
     recordMapDebugEvent("fallback-create");
   }
 
   function hideFallbackExperience(): void {
-    fallbackExperience?.globeMesh.setEnabled(false);
-    fallbackExperience?.light.setEnabled(false);
+    fallbackWanted = false;
+    syncFallbackSphereGuard();
     recordMapDebugEvent("fallback-hide");
   }
 
   function adoptGoogleCoverage(): void {
     if (status.mode !== "google-tiles" || !tilesRuntime?.tiles.visibleTiles.size) return;
-    if (!startupHeld && !rasterTilesRuntime && !fallbackExperience?.globeMesh.isEnabled()) return;
+    if (!startupHeld && !rasterTilesRuntime && !fallbackWanted && !fallbackExperience?.globeMesh.isEnabled() && !fallbackExperience?.reliefMesh.isEnabled()) return;
     // Selection publishes drawable Google content before loading finishes.
     // Retire the previous surface in this same frame: retaining it until
     // load-end draws overlapping ground throughout ongoing streaming.
@@ -1837,9 +2161,23 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     releaseStartupHold();
   }
 
+  function hasRasterCoverageForView(): boolean {
+    if (!rasterTilesRuntime) return false;
+    if ((rasterTilesRuntime.getMetrics().visibleTiles ?? 0) === 0) return false;
+    if (simMode || !cameraController) return true;
+    const hasCoverage = (rasterTilesRuntime as { hasVisibleCoverageAt?: (latDeg: number, lonDeg: number) => boolean }).hasVisibleCoverageAt;
+    if (typeof hasCoverage !== "function") return true;
+    const pose = cameraController.getPose();
+    const eyeGeo = ecefToGeodetic(pose.eye[0], pose.eye[1], pose.eye[2]);
+    const eyeLatDeg = eyeGeo.latRad * RAD_TO_DEG;
+    const eyeLonDeg = eyeGeo.lonRad * RAD_TO_DEG;
+    const target = cameraController.getViewState();
+    return hasCoverage(eyeLatDeg, eyeLonDeg) && hasCoverage(target.latDeg, target.lonDeg);
+  }
+
   function adoptRasterCoverage(): void {
-    if (status.mode !== "raster-basemap" || (rasterTilesRuntime?.getMetrics().visibleTiles ?? 0) === 0) return;
-    if (!tilesRuntime && !fallbackExperience?.globeMesh.isEnabled()) return;
+    if (status.mode !== "raster-basemap" || !hasRasterCoverageForView()) return;
+    if (!tilesRuntime && !fallbackWanted && !fallbackExperience?.globeMesh.isEnabled() && !fallbackExperience?.reliefMesh.isEnabled()) return;
     hideFallbackExperience();
     if (tilesRuntime) {
       recordMapDebugEvent("google-runtime-dispose");
@@ -1971,7 +2309,7 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
         onLoadStart: () => {
           recordMapDebugEvent("raster-load-start");
           status.message = `${activeRasterBaseMap?.label ?? "Raster"} tiles are loading.`;
-          beginStreaming();
+          beginStreaming(!mapsUpdateInWork());
           emitStatus();
         },
         onLoadEnd: (visibleTiles, activeTiles) => {
@@ -1982,12 +2320,14 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
             adoptRasterCoverage();
           }
           endStreaming();
-          scheduler.requestRender();
+          if (!mapsUpdateInWork()) scheduler.requestRender();
           emitStatus();
         },
         onLoadError: (error, url) => {
-          recordMapDebugEvent("raster-load-error", { error: error.message, url });
-          status.lastError = rasterTileError = `${error.message} (${url})`;
+          const safeError = redactProviderUrls(error.message);
+          const safeUrl = redactProviderUrls(url);
+          recordMapDebugEvent("raster-load-error", { error: safeError, url: safeUrl });
+          status.lastError = rasterTileError = `${safeError} (${safeUrl})`;
           status.message = `${activeRasterBaseMap?.label ?? "Raster"} reported tile load errors.`;
           if (url.startsWith("terrain:")) {
             void sourceRetirement.recordTileError("elevation", { error, url });
@@ -2023,22 +2363,133 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     emitStatus();
   }
 
+  function clearProviderPendingTimer(): void {
+    if (providerPendingTimer !== null) {
+      const stop = providerPendingTimer;
+      providerPendingTimer = null;
+      stop();
+    }
+  }
+
+  function stopProviderSubscription(): void {
+    clearProviderPendingTimer();
+    if (providerUnsubscribe !== null) {
+      const stop = providerUnsubscribe;
+      providerUnsubscribe = null;
+      stop();
+    }
+  }
+
+  function armProviderPendingGrace(): void {
+    clearProviderPendingTimer();
+    const hasUsableSurface = status.mode === "google-tiles" && (tilesRuntime?.tiles.visibleTiles.size ?? 0) > 0
+      || status.mode === "raster-basemap" && rasterTilesRuntime !== null;
+    if (hasUsableSurface) return;
+    status.mode = "fallback";
+    status.lastError = null;
+    status.message = "Checking Google 3D Tiles access.";
+    ensureGeospatialCamera();
+    ensureFallbackExperience();
+    emitStatus();
+    const graceMs = Math.max(0, Math.min(PROVIDER_PENDING_GRACE_MS, options.budgets.googleStartupTimeoutMs(simMode)));
+    providerPendingTimer = clock.after(() => {
+      providerPendingTimer = null;
+      if (disposed || !googleWanted || status.mode === "google-tiles") return;
+      if (activeRasterBaseMap) {
+        enableRasterBaseMapMode(null);
+        status.message = `${activeRasterBaseMap.label} active while checking Google 3D Tiles access.`;
+        emitStatus();
+      }
+    }, graceMs);
+  }
+
+  function handleProviderAccess(access: GoogleTilesAccess): void {
+    if (disposed || !useProvider || !googleWanted) return;
+    recordMapDebugEvent("google-provider-access", { status: access.status });
+    if (access.status === "pending") {
+      // A fresh lookup (auth recovery, user switch, or explicit retry) clears
+      // any previous runtime failure guard so the next resolved key can try once.
+      failedProviderKey = null;
+      armProviderPendingGrace();
+      return;
+    }
+    clearProviderPendingTimer();
+    if (access.status === "ready") {
+      const nextKey = access.apiKey.trim();
+      if (!nextKey) {
+        mapSelection++;
+        normalizedApiKey = "";
+        activeProviderKey = null;
+        status.googleApiKeyProvided = false;
+        enableFallbackMode(providerAccessFailureMessage("missing"));
+        return;
+      }
+      if (status.mode === "google-tiles" && tilesRuntime && activeProviderKey === nextKey) {
+        // Same authenticated key already running: avoid restarting or doubling downloads.
+        return;
+      }
+      if (failedProviderKey !== null && failedProviderKey === nextKey) {
+        // Same key already failed Google tile startup without an explicit retry or auth reset.
+        return;
+      }
+      failedProviderKey = null;
+      activeProviderKey = nextKey;
+      normalizedApiKey = nextKey;
+      status.googleApiKeyProvided = true;
+      enableGoogleTilesMode();
+      return;
+    }
+    // Auth failure, access denial, missing config, timeout, network, or service error.
+    mapSelection++;
+    normalizedApiKey = "";
+    activeProviderKey = null;
+    failedProviderKey = null;
+    status.googleApiKeyProvided = false;
+    enableFallbackMode(providerAccessFailureMessage(access.status));
+  }
+
+  function startProviderGoogleMode(): void {
+    if (disposed || !keyProvider) return;
+    googleWanted = true;
+    failedProviderKey = null;
+    stopProviderSubscription();
+    let delivered = false;
+    providerUnsubscribe = keyProvider.subscribe(access => {
+      delivered = true;
+      handleProviderAccess(access);
+    });
+    if (!delivered && !disposed && googleWanted) {
+      armProviderPendingGrace();
+    }
+  }
+
   function enableGoogleTilesMode(): void {
     if (disposed) return;
     const selection = ++mapSelection;
-    const loading = normalizedApiKey ? options.mapPorts.google.ready?.() : null;
+    const loading = (normalizedApiKey || useHosted) ? options.mapPorts.google.ready?.() : null;
     if (loading) {
-      // The map shown stays until the code comes, and is the raster map or the plain globe if there is none yet.
+      // Reuse a visible map. On a cold start the plain globe needs no downloads.
+      // Creating a second map here would start terrain and imagery requests and
+      // allocate a full atlas just to discard them when the Google code arrives.
       recordMapDebugEvent("google-code-wait");
       if (!tilesRuntime && !rasterTilesRuntime) {
-        if (activeRasterBaseMap) enableRasterBaseMapMode(null);
-        else if (!fallbackExperienceCreated) { status.mode = "fallback"; ensureGeospatialCamera(); ensureFallbackExperience(); }
+        status.mode = "fallback";
+        ensureGeospatialCamera();
+        ensureFallbackExperience();
+        clearGoogleWatchdog();
+        googleTilesStartupWatchdog = clock.after(() => {
+          if (disposed || selection !== mapSelection || !googleWanted || tilesRuntime || rasterTilesRuntime) return;
+          enableFallbackMode("The Google 3D Tiles renderer is taking too long to download.");
+        }, options.budgets.googleStartupTimeoutMs(simMode));
       }
       status.message = "Loading Google 3D Tiles.";
       emitStatus();
-      void loading.then(() => { if (!disposed && selection === mapSelection) enableGoogleTilesMode(); }, (error: unknown) => {
+      void loading.then(() => {
+        if (!disposed && selection === mapSelection && (!useProvider || googleWanted)) enableGoogleTilesMode();
+      }, (error: unknown) => {
         if (disposed || selection !== mapSelection) return;
-        enableFallbackMode(`Google 3D Tiles could not be loaded (${getErrorMessage(error)}).`);
+        if (useProvider && activeProviderKey) failedProviderKey = activeProviderKey;
+        enableFallbackMode(`Google 3D Tiles could not be loaded (${redactProviderUrls(getErrorMessage(error))}).`);
       });
       return;
     }
@@ -2047,6 +2498,7 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     releaseStartupHold();
     endStreaming();
     clearGoogleWatchdog();
+    googleStartupStage = "none";
     const retainRasterCoverage = (rasterTilesRuntime?.getMetrics().visibleTiles ?? 0) > 0;
     // Preserve the last usable raster surface until Google has visible tiles.
     if (!retainRasterCoverage) {
@@ -2076,16 +2528,17 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
       googleLight.intensity = ambientFillMultiplier;
       googleLight.setEnabled(!sky.isLighting());
 
-      // Hold a continuous-render reference from startup until the first tiles
-      // become visible. This ensures tiles.update() is called every frame so
-      // the tile-load loop progresses without requiring a camera gesture.
-      holdStartup();
+      // In legacy frame-driven mode, hold a continuous-render reference until
+      // the first tiles appear. In work-pass mode, `needs-update` and async
+      // completion events wake `prepareWork` without spinning idle frames.
+      holdStartup(!mapsUpdateInWork());
 
       tilesRuntime = startMap(() => createGoogleTilesRuntime({
         ...options.mapPorts.google,
         coastline: coastlineRuntime,
         createTerrainLoader: options.mapPorts.raster?.createTerrainLoader,
         requestRender: () => scheduler.requestRender(),
+        requestWork: requestMapWork,
         nowMs: clock.nowMs,
         onDownloadBytes: downloadMeter.addBytes,
         scene,
@@ -2095,6 +2548,11 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
           if (status.mode === "google-tiles") for (const listener of [...googleDetailListeners]) listener();
         },
         onSurfaceChange: currentSurfaceChanged,
+        onStartupProgress: stage => {
+          if (status.mode !== "google-tiles") return;
+          googleStartupStage = stage;
+          recordMapDebugEvent("google-startup-stage", { stage });
+        },
         // An external-camera host attaches its world to a floating-origin parent.
         // Before that happens, terrain preparation owns the active camera and
         // its normal camera-based detail selection remains the safe behavior.
@@ -2114,24 +2572,24 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
           const finest = settings.get("map.focus.detailBelow.google");
           return { ...request, finestErrorPx: typeof finest === "number" ? finest : null };
         },
-        onLoadError: (error, url) => {
+        onLoadError: (error, stage) => {
           if (status.mode !== "google-tiles") return;
-          recordMapDebugEvent("google-load-error", { error: error.message, url });
-          status.lastError = error.message;
+          const safeError = redactProviderUrls(error.message);
+          recordMapDebugEvent("google-load-error", { stage, error: safeError });
+          status.lastError = safeError;
           status.message = "Google tiles reported load errors.";
           emitStatus();
 
           if (!tilesRuntime || tilesRuntime.tiles.visibleTiles.size === 0) {
-            enableFallbackMode(
-              `Google 3D tiles could not be loaded (${error.message}). Check key permissions and API access for tile.googleapis.com.`,
-            );
+            if (useProvider && activeProviderKey) failedProviderKey = activeProviderKey;
+            enableFallbackMode(safeError);
           }
         },
         onLoadStart: () => {
           if (status.mode !== "google-tiles") return;
           recordMapDebugEvent("google-load-start");
           status.message = "Google tiles are loading.";
-          beginStreaming();
+          beginStreaming(!mapsUpdateInWork());
           emitStatus();
         },
         onLoadEnd: (visibleTiles, activeTiles) => {
@@ -2140,7 +2598,7 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
           status.lastError = null;
           status.message = `Google tiles loaded (visible: ${visibleTiles}, active: ${activeTiles}).`;
           endStreaming();
-          scheduler.requestRender();
+          if (!mapsUpdateInWork()) scheduler.requestRender();
           emitStatus();
 
           if (visibleTiles > 0) {
@@ -2162,6 +2620,7 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
       status.mode = "google-tiles";
       status.message = "Google Photorealistic 3D Tiles mode active.";
       status.lastError = null;
+      if (mapsUpdateInWork()) requestMapWork();
       emitStatus();
 
       googleTilesStartupWatchdog = clock.after(() => {
@@ -2170,19 +2629,21 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
         }
 
         if (!tilesRuntime || tilesRuntime.tiles.visibleTiles.size === 0) {
-          enableFallbackMode(
-            "No Google tiles became visible after startup. Confirm your API key is valid, Maps Tiles API is enabled, and localhost is allowed in key restrictions.",
-          );
+          if (useProvider && activeProviderKey) failedProviderKey = activeProviderKey;
+          enableFallbackMode(googleWatchdogMessage(googleStartupStage));
         }
       }, options.budgets.googleStartupTimeoutMs(simMode));
 
       options.log.info("[runtime] Google tiles runtime initialized");
     } catch (error) {
-      options.log.error("[runtime] Google tiles initialization failed, entering fallback mode", error);
-      enableFallbackMode(getErrorMessage(error));
+      const safeError = redactProviderUrls(getErrorMessage(error));
+      options.log.error("[runtime] Google tiles initialization failed, entering fallback mode", safeError);
+      if (useProvider && activeProviderKey) failedProviderKey = activeProviderKey;
+      enableFallbackMode(safeError);
     }
   }
 
+  authority.own(stopProviderSubscription);
   authority.own(clearGoogleWatchdog);
   authority.own(() => { cancelPreparation?.(platform.abortError("Map runtime destroyed.")); });
   authority.own(endStreaming);
@@ -2217,6 +2678,8 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     mapsSuspended = suspend;
     vectorOverlay?.setSuspended(suspend || requestedRenderPause);
     if (suspend) {
+      clearWorkCapTimer();
+      mapWorkRequested = false;
       streamingBeforeSuspension = streamingHeld;
       startupHoldBeforeSuspension = startupHeld;
       endStreaming();
@@ -2230,8 +2693,11 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
       const google = tilesRuntime?.getLoadingState();
       const googlePending = google ? google.queued + google.downloading + google.parsing + google.waitingToParse > 0 : false;
       const rasterPending = rasterTilesRuntime?.hasPendingTiles?.() ?? (rasterTilesRuntime?.getLoadingDiagnostics?.().pendingTiles ?? 0) > 0;
-      if (streamingBeforeSuspension && (googlePending || rasterPending)) beginStreaming();
-      if (startupHoldBeforeSuspension && tilesRuntime && tilesRuntime.tiles.visibleTiles.size === 0 && !startupHeld) holdStartup();
+      if (streamingBeforeSuspension && (googlePending || rasterPending)) beginStreaming(!mapsUpdateInWork());
+      if (startupHoldBeforeSuspension && tilesRuntime && tilesRuntime.tiles.visibleTiles.size === 0 && !startupHeld) holdStartup(!mapsUpdateInWork());
+      if (mapsUpdateInWork() && (googlePending || rasterPending || (tilesRuntime && tilesRuntime.tiles.visibleTiles.size === 0))) {
+        requestMapWork();
+      }
       streamingBeforeSuspension = false;
       startupHoldBeforeSuspension = false;
     }
@@ -2284,7 +2750,8 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
   syncCoastlineShaderOnly();
 
   if (shouldStartGoogle) {
-    enableGoogleTilesMode();
+    if (useProvider) startProviderGoogleMode();
+    else enableGoogleTilesMode();
   } else {
     if (activeRasterBaseMap) {
       enableRasterBaseMapMode(null);
@@ -2295,19 +2762,38 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
       emitStatus();
     }
 
-    options.log.warn("[runtime] No Google Maps API key found. Starting without Google 3D tiles.");
+    if (options.preferGoogleTiles !== false) {
+      options.log.warn("[runtime] No Google Maps API key found. Starting without Google 3D tiles.");
+    }
   }
 
   function applyMapSource(source: "google" | RasterBaseMapSource): void {
     if (disposed) return;
+    fallbackShowAnyway = false;
     recordMapDebugEvent("map-source-selection", { source });
     if (source === "google") {
+      googleWanted = true;
+      if (useProvider) {
+        if (status.mode !== "google-tiles") startProviderGoogleMode();
+        return;
+      }
       if (status.mode !== "google-tiles") enableGoogleTilesMode();
       return;
     }
+    googleWanted = false;
+    failedProviderKey = null;
+    stopProviderSubscription();
     mapSelection++;
     if (activeRasterBaseMap?.id === source.id && activeRasterBaseMap.version === source.version
-      && activeRasterBaseMap.urlTemplate === source.urlTemplate && status.mode === "raster-basemap") return;
+      && activeRasterBaseMap.urlTemplate === source.urlTemplate && status.mode === "raster-basemap") {
+      // An explicit choice of the fallback basemap clears any prior Google fallback notice.
+      if (status.lastError !== null && status.lastError !== rasterTileError) {
+        status.lastError = null;
+        status.message = `${source.label} raster basemap active.`;
+        emitStatus();
+      }
+      return;
+    }
     activeRasterBaseMap = source;
     enableRasterBaseMapMode(null);
   }
@@ -2355,7 +2841,7 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
       // both committed values once, before constructing an authenticated session.
       const sourceChanged = changed.has("map.source.basemap");
       let keyChanged = false;
-      if (changed.has("map.source.googleKey")) {
+      if (changed.has("map.source.googleKey") && !useProvider && !useHosted) {
         const savedKey = settings.get("map.source.googleKey");
         const nextKey = typeof savedKey === "string" ? savedKey.trim() : "";
         keyChanged = nextKey !== normalizedApiKey;
@@ -2380,9 +2866,16 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     watch("map.source.elevation", value => applyTerrainSource(resolveTerrainSource(String(value)))),
     ...(settings.has(DRAW_ONLY_CHANGES_ID) ? [watch(DRAW_ONLY_CHANGES_ID, () => {
       // A load under way moves to the other hold; the new one is taken first so it never lapses.
-      if (startupHold) { const old = startupHold; startupHold = holdMaps(); releaseMaps(old); }
-      if (streamingHold) { const old = streamingHold; streamingHold = holdMaps(); releaseMaps(old); }
+      if (startupHeld) { const old = startupHold; startupHold = mapsUpdateInWork() ? null : holdMaps(); releaseMaps(old); }
+      if (streamingHeld) { const old = streamingHold; streamingHold = mapsUpdateInWork() ? null : holdMaps(); releaseMaps(old); }
+      if (mapsUpdateInWork() && (startupHeld || streamingHeld)) requestMapWork();
       scheduler.requestRender();
+    })] : []),
+    ...(settings.has(SPHERE_MIN_CLEARANCE_SETTING_ID) ? [watch(SPHERE_MIN_CLEARANCE_SETTING_ID, () => {
+      if (fallbackWanted) {
+        syncFallbackSphereGuard();
+        scheduler.requestRender();
+      }
     })] : []),
     subscribe(changed => {
       if (
@@ -2600,7 +3093,7 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
       get enabledMeshCount() { return scene.meshes.filter(mesh => mesh.isEnabled()).length; },
       get rasterVisibleTiles() { return rasterTilesRuntime?.getMetrics().visibleTiles ?? 0; },
       get rasterActiveTiles() { return rasterTilesRuntime?.getMetrics().activeTiles ?? 0; },
-      get fallbackEnabled() { return fallbackExperience?.globeMesh.isEnabled() ?? false; },
+      get fallbackEnabled() { return (fallbackExperience?.globeMesh.isEnabled() ?? false) || (fallbackExperience?.reliefMesh.isEnabled() ?? false); },
       get activeCamera() { return scene.activeCamera?.name ?? null; },
       get schedulerActive() { return scheduler.isActive(); },
       get pendingTextureCount() { return scene.textures.filter(texture => !texture.isReady()).length; },
@@ -3004,6 +3497,22 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
       cameraController?.configureOrbitTargetHeight(options);
       scheduler.requestRender();
     },
+    getFallbackSurfaceDecision: () => fallbackGuardDecision,
+    getFallbackShowAnyway: () => fallbackShowAnyway,
+    setFallbackShowAnyway(enabled: boolean): void {
+      if (disposed || fallbackShowAnyway === enabled) return;
+      fallbackShowAnyway = enabled;
+      if (fallbackWanted) {
+        syncFallbackSphereGuard();
+        scheduler.requestRender();
+      }
+    },
+    onFallbackSurfacePolicyChange(listener: (decision: SurfacePolicyDecision | null) => void): () => void {
+      if (disposed) return () => undefined;
+      fallbackPolicyListeners.add(listener);
+      listener(fallbackGuardDecision);
+      return () => { fallbackPolicyListeners.delete(listener); };
+    },
     getTileMetrics(): BabylonTileMetrics | null {
       if (tilesRuntime) {
         return {
@@ -3087,9 +3596,19 @@ export function createGlobeRuntime(canvas: HTMLCanvasElement, options: GlobeRunt
     },
     setRasterBaseMap(source): void {
       if (disposed) return;
+      googleWanted = false;
+      failedProviderKey = null;
+      stopProviderSubscription();
       mapSelection++;
       if (activeRasterBaseMap?.id === source.id && activeRasterBaseMap.version === source.version
-        && activeRasterBaseMap.urlTemplate === source.urlTemplate && status.mode === "raster-basemap") return;
+        && activeRasterBaseMap.urlTemplate === source.urlTemplate && status.mode === "raster-basemap") {
+        if (status.lastError !== null && status.lastError !== rasterTileError) {
+          status.lastError = null;
+          status.message = `${source.label} raster basemap active.`;
+          emitStatus();
+        }
+        return;
+      }
       activeRasterBaseMap = source;
       enableRasterBaseMapMode(null);
     },

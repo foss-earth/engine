@@ -148,7 +148,9 @@ describe("raster imagery and terrain lifecycle", () => {
     vi.spyOn(imageryRuntimeModule, "createImageryRuntime").mockImplementation(options => {
       surface = options.surface;
       return { supported: true, attachPatch() {}, detachPatch() {}, setPatchVisible() {}, hasCoverage: () => true,
-        update() {}, dispose() {}, setOffset() {}, setSource() {} } as unknown as imageryRuntimeModule.ImageryRuntime;
+        update() {}, dispose() {}, setOffset() {}, setSource() {},
+        getDiagnostics: () => ({ allocationError: undefined } as unknown as ReturnType<imageryRuntimeModule.ImageryRuntime["getDiagnostics"]>),
+      } as unknown as imageryRuntimeModule.ImageryRuntime;
     });
     // 2/2/1's four children beside 2/3/1.
     const tiles = [{ z: 3, x: 4, y: 2 }, { z: 3, x: 5, y: 2 }, { z: 3, x: 4, y: 3 }, { z: 3, x: 5, y: 3 }, { z: 2, x: 3, y: 1 }];
@@ -197,7 +199,9 @@ describe("raster imagery and terrain lifecycle", () => {
     vi.spyOn(imageryRuntimeModule, "createImageryRuntime").mockImplementation(options => {
       surface = options.surface;
       return { supported: true, attachPatch() {}, detachPatch() {}, setPatchVisible() {}, hasCoverage: () => true,
-        update() {}, dispose() {}, setOffset() {}, setSource() {} } as unknown as imageryRuntimeModule.ImageryRuntime;
+        update() {}, dispose() {}, setOffset() {}, setSource() {},
+        getDiagnostics: () => ({ allocationError: undefined } as unknown as ReturnType<imageryRuntimeModule.ImageryRuntime["getDiagnostics"]>),
+      } as unknown as imageryRuntimeModule.ImageryRuntime;
     });
     const leafOf = (tile: TerrainTile) => ({ tile, key: `${tile.z}/${tile.x}/${tile.y}`, needed: true, distanceMeters: 20, errorPx: 10,
       inCore: true, inProximity: true, inFrustum: true });
@@ -266,7 +270,9 @@ describe("raster imagery and terrain lifecycle", () => {
     vi.spyOn(imageryRuntimeModule, "createImageryRuntime").mockImplementation(options => {
       surface = options.surface;
       return { supported: true, attachPatch() {}, detachPatch() {}, setPatchVisible() {}, hasCoverage: () => true,
-        update() {}, dispose() {}, setOffset() {}, setSource() {} } as unknown as imageryRuntimeModule.ImageryRuntime;
+        update() {}, dispose() {}, setOffset() {}, setSource() {},
+        getDiagnostics: () => ({ allocationError: undefined } as unknown as ReturnType<imageryRuntimeModule.ImageryRuntime["getDiagnostics"]>),
+      } as unknown as imageryRuntimeModule.ImageryRuntime;
     });
     const engine = new NullEngine(), scene = new Scene(engine);
     const runtime = createRasterTilesRuntime({ scene, source: RASTER_BASE_MAP_SOURCES[0], imagery: "atlas", getSurfaceHeightMeters: () => 12 });
@@ -282,7 +288,9 @@ describe("raster imagery and terrain lifecycle", () => {
     vi.spyOn(imageryRuntimeModule, "createImageryRuntime").mockImplementation(options => {
       surface = options.surface;
       return { supported: true, attachPatch() {}, detachPatch() {}, setPatchVisible() {}, hasCoverage: () => true,
-        update() {}, dispose() {}, setOffset() {}, setSource() {} } as unknown as imageryRuntimeModule.ImageryRuntime;
+        update() {}, dispose() {}, setOffset() {}, setSource() {},
+        getDiagnostics: () => ({ allocationError: undefined } as unknown as ReturnType<imageryRuntimeModule.ImageryRuntime["getDiagnostics"]>),
+      } as unknown as imageryRuntimeModule.ImageryRuntime;
     });
     const tile = { z: 2, x: 2, y: 1 }, key = "2/2/1";
     const leaves = [{ tile, key, needed: true, distanceMeters: 20, errorPx: 10, inCore: true, inProximity: true, inFrustum: true }];

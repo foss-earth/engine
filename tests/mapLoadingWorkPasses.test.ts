@@ -76,6 +76,7 @@ async function runLoad(workPasses: boolean, script: Script): Promise<Run> {
     return `${textureIds.get(key)}:${writes.get(key)?.copy().digest("hex") ?? "unwritten"}`;
   };
   let queued: ((time: number) => void) | null = null, handle = 0, frameAt = 0, drewThisFrame = false, lastShown = "nothing drawn";
+  const timers: Array<{ due: number; cb: () => void; cancelled: boolean }> = [];
   let scheduler!: WorkRenderScheduler;
   // Assigned once the fixture returns; the scheduler calls back only from a host frame, after that.
   const state: { host?: ReturnType<typeof createGlobeHostFixture> } = {};
@@ -166,6 +167,14 @@ async function runLoad(workPasses: boolean, script: Script): Promise<Run> {
       },
     };
     return { external: undefined, preferGoogleTiles: false, googleApiKey: null, rasterBaseMap: RASTER_BASE_MAP_SOURCES[0],
+      clock: {
+        nowMs: defaults.clock.nowMs,
+        after: (cb, ms) => {
+          const entry = { due: defaults.clock.nowMs() + Math.max(0, ms), cb, cancelled: false };
+          timers.push(entry);
+          return () => { entry.cancelled = true; };
+        },
+      },
       scheduler, workPasses, mapPorts: { ...defaults.mapPorts, raster } };
   });
   state.host = host;
@@ -178,6 +187,12 @@ async function runLoad(workPasses: boolean, script: Script): Promise<Run> {
       hostFrame = frame;
       const time = 1000 + frame * FRAME_MS;
       host.setTime(time);
+      for (let i = 0; i < timers.length;) {
+        const entry = timers[i]!;
+        if (entry.cancelled) { timers.splice(i, 1); continue; }
+        if (entry.due <= time + 1e-6) { timers.splice(i, 1); entry.cb(); continue; }
+        i++;
+      }
       script.at?.[frame]?.(host);
       frameRequests = []; rasterUpdates = 0; drewThisFrame = false;
       const callback = queued as ((time: number) => void) | null;
@@ -288,5 +303,88 @@ describe("maps loading in work passes (P-112)", () => {
     const result = await compare({ frames: 120, settings: { "map.loading.drawOnlyChanges": false } });
     expect(result.after.drawn).toEqual(result.before.drawn);
     expect(result.after.shown).toEqual(result.before.shown);
+  });
+
+  it("parks with zero recurring rAF while fetches are held pending, then draws late arrivals without input", async () => {
+    const pending: Array<() => void> = [];
+    let rafCalls = 0, draws = 0, queued: ((time: number) => void) | null = null, handle = 0, frameAt = 0;
+    let scheduler!: WorkRenderScheduler;
+    const state: { host?: ReturnType<typeof createGlobeHostFixture> } = {};
+    const host = createGlobeHostFixture(document, defaults => {
+      scheduler = createRenderScheduler({
+        requestFrame: cb => { rafCalls += 1; queued = time => { frameAt = time; cb(time); }; return ++handle; },
+        cancelFrame: () => { queued = null; },
+        work: (time, frame) => state.host!.runtime.prepareWork(time, frame),
+        tick: () => {
+          const rt = state.host!.runtime;
+          rt.prepareFrame(frameAt);
+          defaults.scene.render();
+          rt.afterFrame(frameAt, true);
+          draws += 1;
+        },
+        shouldKeepRendering: () => state.host!.runtime.shouldKeepRendering(),
+        minFrameIntervalMs: () => state.host!.runtime.minFrameIntervalMs(),
+      });
+      const base = createTextureDevicePorts({ scene: defaults.scene, transfer: (_b, _l, submit) => submit() });
+      const device: ImageryAtlasDevicePorts = {
+        createRawTexture: options => base.createRawTexture(options),
+        updateTextureData() {},
+      };
+      const raster: GlobeRuntimeOptions["mapPorts"]["raster"] = {
+        ...defaults.mapPorts.raster,
+        attachTerrainLighting: () => ({}) as ReturnType<GlobeRuntimeOptions["mapPorts"]["raster"]["attachTerrainLighting"]>,
+        createTerrainLoader: () => ({
+          dispose() {}, setPaused() {}, getMetrics: () => ({ active: pending.length, decoding: 0, queued: 0, decodedBytes: 0 }),
+          load: (tile: TerrainTile) => new Promise<TerrainGrid>(resolve => {
+            pending.push(() => resolve({ ...tile, size: 2, heights: new Float32Array([10, 10, 10, 10]) }));
+          }),
+          loadPatch: (tile: TerrainTile) => new Promise<TerrainGrid>(resolve => {
+            pending.push(() => resolve({ ...tile, size: 2, heights: new Float32Array([10, 10, 10, 10]) }));
+          }),
+        }) as unknown as ReturnType<GlobeRuntimeOptions["mapPorts"]["raster"]["createTerrainLoader"]>,
+        imageryPorts: {
+          device, capabilities: { backend: "webgl2", maxTextureSize: 8192, explicitGradients: true },
+          createAbortController: () => new AbortController(),
+          loader: { load: (_url, expected) => new Promise(resolve => {
+            pending.push(() => resolve({
+              width: expected.width, height: expected.height, compressedBytes: 10,
+              pages: Array.from({ length: (expected.width / 256) * (expected.height / 256) }, () => [new Uint8Array(4)]),
+            }));
+          }) },
+        },
+      };
+      return { external: undefined, preferGoogleTiles: false, googleApiKey: null, rasterBaseMap: RASTER_BASE_MAP_SOURCES[0],
+        scheduler, workPasses: true, mapPorts: { ...defaults.mapPorts, raster } };
+    });
+    state.host = host;
+    try {
+      host.runtime.setViewState(VIEW);
+      // Drain initial frame and any synchronous wakes while requests remain blocked in flight.
+      for (let i = 0; i < 6 && queued; i++) {
+        const time = 1000 + i * FRAME_MS;
+        host.setTime(time);
+        const cb = queued; queued = null; cb(time);
+        await flush();
+      }
+      expect(pending.length).toBeGreaterThan(0);
+      // Scheduler must now be parked with zero pending animation frames while blocked.
+      expect(queued).toBeNull();
+      const parkedRaf = rafCalls, parkedDraws = draws;
+      // Release delayed answers without any camera input: work lane wakes and draws the update.
+      while (pending.length) pending.shift()!();
+      await flush();
+      expect(rafCalls).toBeGreaterThan(parkedRaf);
+      for (let i = 0; i < 20 && queued; i++) {
+        const time = 2000 + i * FRAME_MS;
+        host.setTime(time);
+        const cb = queued; queued = null; cb(time);
+        await flush();
+      }
+      expect(draws).toBeGreaterThan(parkedDraws);
+      expect(queued).toBeNull();
+    } finally {
+      scheduler.stop();
+      host.disposeHost();
+    }
   });
 });

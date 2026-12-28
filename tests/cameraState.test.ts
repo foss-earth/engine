@@ -374,3 +374,81 @@ describe("CameraController after a view handed back nearer than the zoom limit",
     expect(controller.orbitTargetHeightAt(44.97, -93.26)).toBe(267);
   });
 });
+
+describe("CameraController eye clearance safety guard", () => {
+  function eyeAlt(camera: GeospatialCamera, controller: CameraController): number {
+    const pose = controller.getPose();
+    return ecefToGeodetic(pose.eye[0], pose.eye[1], pose.eye[2]).altMeters;
+  }
+
+  it("lifts minimally on a 6 m late terrain rise with 15 m Safe space clearance (21 m deficit) while preserving anchor/heading/pitch/range", () => {
+    const camera = createCamera(44.977753, -93.265011, 0, 100);
+    const controller = new CameraController(camera, { nowMs: () => 0, hasPickablePointAt: () => false });
+    controller.setEyeContact({ ...DEFAULT_EYE_CONTACT, enabled: true, clearanceMeters: 15 });
+    const before = controller.getViewState();
+    const result = controller.ensureEyeClearance(106); // eye at 100 m, ground at 106 m -> 21 m deficit
+    expect(result.lifted).toBe(true);
+    expect(result.liftMeters).toBeCloseTo(21, 1);
+    expect(result.clearanceMeters).toBeCloseTo(15, 1);
+    expect(eyeAlt(camera, controller)).toBeCloseTo(121, 1);
+
+    const after = controller.getViewState();
+    expect(after.latDeg).toBeCloseTo(before.latDeg, 5);
+    expect(after.lonDeg).toBeCloseTo(before.lonDeg, 5);
+    expect(after.headingDeg).toBeCloseTo(before.headingDeg, 5);
+    expect(after.pitchDeg).toBeCloseTo(before.pitchDeg, 5);
+    expect(after.zoomMeters).toBeCloseTo(before.zoomMeters, 5);
+  });
+
+  it("respects near plane and numerical tolerance even when Safe space is disabled", () => {
+    const camera = Object.assign(createCamera(44.977753, -93.265011, 0, 100), { minZ: 2 });
+    const controller = new CameraController(camera, { nowMs: () => 0, hasPickablePointAt: () => false });
+    controller.setEyeContact({ ...DEFAULT_EYE_CONTACT, enabled: false });
+    expect(controller.requiredEyeClearanceMeters()).toBeCloseTo(2.5, 4);
+    const result = controller.ensureEyeClearance(99); // clearance 1 m < 2.5 m
+    expect(result.lifted).toBe(true);
+    expect(result.liftMeters).toBeCloseTo(1.5, 2);
+    expect(result.clearanceMeters).toBeCloseTo(2.5, 2);
+  });
+
+  it("guards late terrain rises on revision change while preserving smooth Safe space follow during ordinary motion", () => {
+    let ground = 0;
+    const camera = createCamera(44.977753, -93.265011, 0, 100);
+    const controller = new CameraController(camera, { nowMs: () => 0, hasPickablePointAt: () => false });
+    controller.setEyeContact({ ...DEFAULT_EYE_CONTACT, enabled: true, clearanceMeters: 15 });
+    controller.configureOrbitTargetHeight({ resolveSurfaceHeightMeters: () => ground });
+
+    // Initial baseline at revision 1: eye at 100 m over 0 m ground.
+    expect(controller.guardEyeAboveGround(1).lifted).toBe(false);
+
+    // Distant tile changes revision 2; eye is at 25 m (min zoom), ground is 15 m -> 10 m clearance (above near plane, inside 15 m Safe space).
+    ground = 0;
+    controller.setViewState({ zoomMeters: 25 });
+    expect(controller.guardEyeAboveGround(2).lifted).toBe(false);
+
+    // Late terrain rises on revision 3 past the clearance floor under the eye (ground 0 -> 31 m while eye at 25 m -> 21 m deficit).
+    ground = 31;
+    const lifted = controller.guardEyeAboveGround(3);
+    expect(lifted.lifted).toBe(true);
+    expect(lifted.liftMeters).toBeCloseTo(21, 1);
+    expect(eyeAlt(camera, controller)).toBeCloseTo(46, 1);
+
+    // Tracked point / external mode disables guard lift.
+    controller.setCenterFollowsGround(false);
+    ground = 200;
+    expect(controller.guardEyeAboveGround(4).lifted).toBe(false);
+  });
+
+  it("lifts ground-following settleOnGround when a slope directly beneath the eye rises past near-plane clearance", () => {
+    const camera = Object.assign(createCamera(0, 0, 0, 100), { minZ: 2 });
+    camera.pitch = Math.PI / 4; // tilted so eye is south of center
+    const controller = new CameraController(camera, { nowMs: () => 0, hasPickablePointAt: () => false });
+    controller.setEyeContact({ ...DEFAULT_EYE_CONTACT, enabled: false });
+    controller.configureOrbitTargetHeight({
+      // Ground is 0 m at center (lat >= -0.0002), 80 m ridge under eye (lat < -0.0002).
+      resolveSurfaceHeightMeters: (latDeg) => (latDeg < -0.0002 ? 80 : 0),
+    });
+    expect(controller.settleOnGround(1)).toBe(true);
+    expect(eyeAlt(camera, controller)).toBeGreaterThanOrEqual(82.5 - 0.05);
+  });
+});

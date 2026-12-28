@@ -26,6 +26,10 @@ import { cameraAxes, lineOfSightTarget, orbitAbout, rotateAbout, tiltAt, turnAbo
 import type { AnchoredMotionConstraint, AnchoredMotionResult, GlideMotion, NavigationAnchor } from "../input/navigationAnchors.js";
 import { ORBIT_GLIDE_REST_DEG, type GlideAnchors } from "../input/inertialCameraController.js";
 import { worldViewportHeight } from "../browser/worldViewport.js";
+import {
+  DEFAULT_NUMERICAL_CLEARANCE_TOLERANCE_M,
+  minimumRequiredEyeClearanceM,
+} from "../terrain/surfaceRepresentationPolicy.js";
 import type { SurfaceHit } from "../surface/contracts.js";
 
 // ─── Camera State Limits ────────────────────────────────────────────
@@ -67,6 +71,20 @@ export interface EyeContactSurface {
   sample(latDeg: number, lonDeg: number): Pick<SurfaceHit, "heightMeters" | "quality"> | null;
   minQuality(): number;
   pending(): boolean;
+}
+
+export interface EyeClearanceOptions {
+  nearPlaneMeters?: number;
+  numericalToleranceMeters?: number;
+}
+
+export interface EyeClearanceResult {
+  lifted: boolean;
+  liftMeters: number;
+  eyeAltMeters: number;
+  groundMeters: number | null;
+  requiredClearanceMeters: number;
+  clearanceMeters: number | null;
 }
 
 // ─── Pitch Conversion ───────────────────────────────────────────────
@@ -220,6 +238,10 @@ export class CameraController {
   private zoomCeilingMeters: number | null = null;
   /** Off while a tracked point is the centre (`setCenterFollowsGround`). */
   private centerFollowsGround = true;
+  /** Last surface revision checked by `guardEyeAboveGround`. */
+  private lastGuardRevision: number | null = null;
+  /** Ground height under the eye observed at `lastGuardRevision`, metres. */
+  private lastGuardGroundMeters: number | null = null;
 
   private readonly ports: CameraControllerPorts;
 
@@ -464,8 +486,13 @@ export class CameraController {
     const ground = this.restingGroundMeters;
     if (ground === null) return false;
     const eyeMeters = ecefToGeodetic(...this.poseOf(fields).eye).altMeters;
+    const nearFloor = minimumRequiredEyeClearanceM({
+      safeSpaceEnabled: false,
+      nearPlaneM: this.cameraNearPlaneMeters(),
+      numericalToleranceM: DEFAULT_NUMERICAL_CLEARANCE_TOLERANCE_M,
+    });
     let groundMeters = ground;
-    if (this.groundPending || eyeMeters < ground) {
+    if (this.groundPending || eyeMeters < ground + nearFloor) {
       this.smoothedSurfaceHeightMeters = ground;
       this.lastSurfaceHeightResolveMs = this.ports.nowMs();
     } else {
@@ -476,15 +503,158 @@ export class CameraController {
     this.groundPending = false;
     if (groundMeters === ground) this.restingGroundMeters = null;
     const heightMeters = groundMeters + this.orbitTargetOffsetMeters;
-    if (Math.abs(heightMeters - altMeters) >= 0.01) {
+    let moved = Math.abs(heightMeters - altMeters) >= 0.01;
+    if (moved) {
       const { x, y, z } = geodeticToEcef(latRad, lonRad, heightMeters);
       // A placement, not a motion: Babylon's collision sweep would hold an eye under the ground there.
       const collisions = this.camera.checkCollisions;
       this.camera.checkCollisions = false;
       try { this.camera.center = new Vector3(x, y, z); } finally { this.camera.checkCollisions = collisions; }
     }
+    // Also verify the eye clears any slope directly beneath it (not just the orbit target).
+    const eyeCheck = this.ensureEyeClearance(undefined, { nearPlaneMeters: this.cameraNearPlaneMeters() });
+    if (eyeCheck.lifted) moved = true;
     if (this.restingPose) this.restingPose = this.currentFields();
-    return this.restingGroundMeters !== null || Math.abs(heightMeters - altMeters) >= 0.01;
+    return this.restingGroundMeters !== null || moved;
+  }
+
+  private cameraNearPlaneMeters(): number {
+    const minZ = (this.camera as unknown as { minZ?: number }).minZ;
+    return typeof minZ === "number" && Number.isFinite(minZ) ? Math.max(0, minZ) : 0;
+  }
+
+  /**
+   * Minimum vertical eye clearance required above terrain (metres): Safe space
+   * clearance (default 15 m) when enabled, plus near-plane + numerical tolerance
+   * in either mode.
+   */
+  requiredEyeClearanceMeters(options?: EyeClearanceOptions): number {
+    return minimumRequiredEyeClearanceM({
+      safeSpaceEnabled: this.eyeContact.enabled,
+      safeSpaceClearanceM: this.eyeContact.clearanceMeters,
+      nearPlaneM: options?.nearPlaneMeters ?? this.cameraNearPlaneMeters(),
+      numericalToleranceM: options?.numericalToleranceMeters ?? DEFAULT_NUMERICAL_CLEARANCE_TOLERANCE_M,
+    });
+  }
+
+  /**
+   * Applies the minimal vertical lift needed so the eye clears `groundUnderEyeMeters`
+   * (or the configured surface resolver under the eye) by `requiredEyeClearanceMeters`.
+   * Preserves horizontal anchor, heading, pitch, and orbit range. Recomputes and
+   * refines so the resulting pose clears the bound even across curved/oblique frames.
+   */
+  ensureEyeClearance(groundUnderEyeMeters?: number | null, options?: EyeClearanceOptions): EyeClearanceResult {
+    const requiredClearanceMeters = this.requiredEyeClearanceMeters(options);
+    let eye = ecefToGeodetic(...this.poseOf(this.currentFields()).eye);
+    const resolvedGround = groundUnderEyeMeters !== undefined
+      ? (typeof groundUnderEyeMeters === "number" && Number.isFinite(groundUnderEyeMeters) ? groundUnderEyeMeters : null)
+      : this.resolveSurfaceHeightMeters?.(eye.latRad * RAD_TO_DEG, eye.lonRad * RAD_TO_DEG) ?? null;
+    if (resolvedGround === null || !Number.isFinite(resolvedGround)) {
+      return {
+        lifted: false,
+        liftMeters: 0,
+        eyeAltMeters: eye.altMeters,
+        groundMeters: null,
+        requiredClearanceMeters,
+        clearanceMeters: null,
+      };
+    }
+
+    let totalLift = 0;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const deficit = resolvedGround + requiredClearanceMeters - eye.altMeters;
+      if (!(deficit > 1e-4)) break;
+      this.addCenterHeightMeters(deficit);
+      totalLift += deficit;
+      eye = ecefToGeodetic(...this.poseOf(this.currentFields()).eye);
+    }
+
+    if (totalLift > 0 && this.restingPose) {
+      this.restingPose = this.currentFields();
+    }
+
+    return {
+      lifted: totalLift > 0,
+      liftMeters: totalLift,
+      eyeAltMeters: eye.altMeters,
+      groundMeters: resolvedGround,
+      requiredClearanceMeters,
+      clearanceMeters: eye.altMeters - resolvedGround,
+    };
+  }
+
+  /**
+   * Reveal-boundary terrain guard for normal navigation.
+   *
+   * - If the eye is inside the surface or near plane (`clearance < nearPlane + tolerance`),
+   *   lifts immediately by the minimal deficit in either Safe space mode.
+   * - If a new surface revision raises the ground under the eye (or `force` / `groundPending`),
+   *   lifts immediately to full `requiredEyeClearanceMeters` (including Safe space clearance).
+   * - During ordinary motion after placement (same revision, eye above near plane),
+   *   leaves smooth Safe space push (`stepEyeContact`) untouched.
+   */
+  guardEyeAboveGround(
+    surfaceRevision?: number,
+    options?: EyeClearanceOptions & { force?: boolean; groundUnderEyeMeters?: number | null },
+  ): EyeClearanceResult {
+    const requiredClearanceMeters = this.requiredEyeClearanceMeters(options);
+    const eye = ecefToGeodetic(...this.poseOf(this.currentFields()).eye);
+    if (!this.centerFollowsGround) {
+      return {
+        lifted: false,
+        liftMeters: 0,
+        eyeAltMeters: eye.altMeters,
+        groundMeters: null,
+        requiredClearanceMeters,
+        clearanceMeters: null,
+      };
+    }
+
+    const ground = options?.groundUnderEyeMeters !== undefined
+      ? (typeof options.groundUnderEyeMeters === "number" && Number.isFinite(options.groundUnderEyeMeters)
+        ? options.groundUnderEyeMeters
+        : null)
+      : this.resolveSurfaceHeightMeters?.(eye.latRad * RAD_TO_DEG, eye.lonRad * RAD_TO_DEG) ?? null;
+    if (ground === null || !Number.isFinite(ground)) {
+      this.lastGuardRevision = surfaceRevision ?? null;
+      this.lastGuardGroundMeters = null;
+      return {
+        lifted: false,
+        liftMeters: 0,
+        eyeAltMeters: eye.altMeters,
+        groundMeters: null,
+        requiredClearanceMeters,
+        clearanceMeters: null,
+      };
+    }
+
+    const nearFloor = minimumRequiredEyeClearanceM({
+      safeSpaceEnabled: false,
+      nearPlaneM: options?.nearPlaneMeters ?? this.cameraNearPlaneMeters(),
+      numericalToleranceM: options?.numericalToleranceMeters ?? DEFAULT_NUMERICAL_CLEARANCE_TOLERANCE_M,
+    });
+    const clearance = eye.altMeters - ground;
+    const revisionChanged = surfaceRevision === undefined || surfaceRevision !== this.lastGuardRevision;
+    const groundRose = revisionChanged && (this.lastGuardGroundMeters === null || ground > this.lastGuardGroundMeters + 1e-3);
+    const underground = clearance < nearFloor;
+    const needsLift = clearance < requiredClearanceMeters && (underground || groundRose || options?.force === true || this.groundPending);
+
+    this.lastGuardRevision = surfaceRevision ?? null;
+    this.lastGuardGroundMeters = ground;
+
+    if (!needsLift) {
+      return {
+        lifted: false,
+        liftMeters: 0,
+        eyeAltMeters: eye.altMeters,
+        groundMeters: ground,
+        requiredClearanceMeters,
+        clearanceMeters: clearance,
+      };
+    }
+
+    if (this.groundPending) this.groundPending = false;
+    return this.ensureEyeClearance(ground, options);
   }
 
   private getCurrentCenterHeightMeters(): number {

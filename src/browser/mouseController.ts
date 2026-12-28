@@ -55,7 +55,7 @@ const SELECTION_DOUBLE_CLICK_MS = 800;
 export function attachMouseController(
   canvas: HTMLCanvasElement,
   camera: CameraInputTarget<HTMLCanvasElement>,
-  options: { isOrbitMode?: () => boolean; getSettings?: () => InputSettings; heldPress?: HeldPress | null; attachAnchorPanDebugOverlay?: (canvas: HTMLCanvasElement) => AnchorPanDebugOverlay; pointSelection?: PointSelection | null } = {},
+  options: { isOrbitMode?: () => boolean; primaryMouseDragInvertPitch?: () => boolean; getSettings?: () => InputSettings; heldPress?: HeldPress | null; attachAnchorPanDebugOverlay?: (canvas: HTMLCanvasElement) => AnchorPanDebugOverlay; pointSelection?: PointSelection | null } = {},
 ): () => void {
   // Below the drag threshold a press is a click, and events pass through to
   // Babylon so picking and sphere-click handlers still fire.
@@ -243,7 +243,11 @@ export function attachMouseController(
         camera.holdAnchors?.(orbitAnchors);
       }
       const sensitivity = (options.getSettings?.().sensitivity.mouse.orbit ?? 1) * (commandOrbit ? rates().commandOrbitSensitivity : 1);
-      const pitchSign = options.isOrbitMode?.() ? -1 : 1;
+      const orbitMode = options.isOrbitMode?.() ?? false;
+      const trackedPrimaryOrbit = activeButton === 0 && orbitMode;
+      const pitchSign = trackedPrimaryOrbit
+        ? (options.primaryMouseDragInvertPitch?.() ? -1 : 1)
+        : orbitMode ? -1 : 1;
       orbitWith(
         camera,
         pitchSign * dy * rates().mouseOrbitDegPerPx * sensitivity,

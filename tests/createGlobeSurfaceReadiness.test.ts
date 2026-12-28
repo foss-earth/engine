@@ -2,6 +2,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { VertexBuffer } from "@babylonjs/core";
 import type { CurrentSurfaceReadiness } from "../src/index.js";
+import { Texture } from "@babylonjs/core";
+import { createGlobeHostFixture } from "../fixtures/composition/globeHost.js";
 import { createLocalSurfaceHost } from "../fixtures/surface-readiness/mapHost.js";
 import { getTerrainRegionHighlight } from "../src/babylon/terrainRegionHighlight.js";
 import { RASTER_BASE_MAP_SOURCES } from "../src/map/rasterBaseMaps.js";
@@ -224,5 +226,158 @@ it("shows a prepared region in the world on request, and nothing once hidden", a
     expect(host.scene.getMeshByName("terrain-region-zone")).toBeNull();
     expect(getTerrainRegionHighlight(host.scene)).toBeNull();
     lease.release();
+  } finally { host.disposeHost(); }
+});
+
+it("guards fallback surfaces with global relief, sphere policy, Show anyway, and polar withholding", () => {
+  const host = createGlobeHostFixture(document, { external: undefined, preferGoogleTiles: false, googleApiKey: null });
+  try {
+    const sphereMesh = host.scene.getMeshByName("fallback-globe");
+    const reliefMesh = host.scene.getMeshByName("fallback-global-relief");
+    expect(sphereMesh).not.toBeNull();
+    expect(reliefMesh).not.toBeNull();
+
+    const decisions: Array<{ representation: string; approximate: boolean; canShowAnyway: boolean } | null> = [];
+    const unsubscribe = host.runtime.onFallbackSurfacePolicyChange?.(d => {
+      decisions.push(d ? { representation: d.representation, approximate: d.approximate, canShowAnyway: d.canShowAnyway } : null);
+    });
+
+    // Very close low-pitch view over Minneapolis (25 m, 1° pitch): eye is ~0.4 m ASL,
+    // inside GLOBAL_TERRAIN (~362 m) and below sphere cutoff -> sky with Show anyway hidden.
+    host.runtime.setViewState({ latDeg: 44.9778, lonDeg: -93.265, pitchDeg: 1, headingDeg: 0, zoomMeters: 25 });
+    host.runtime.prepareFrame(10); host.runtime.afterFrame(10, false);
+    expect(sphereMesh!.isEnabled()).toBe(false);
+    expect(reliefMesh!.isEnabled()).toBe(false);
+    expect(host.runtime.getFallbackSurfaceDecision?.()).toMatchObject({
+      representation: "sky",
+      canShowAnyway: false,
+      showAnywayHint: "zoom-out",
+    });
+
+    // Safe close view over Minneapolis (10 km, 65° pitch): eye ~9 km ASL is well above
+    // drawn relief (~400 m) but projected error exceeds 4 px -> sky offering Show anyway.
+    host.runtime.setViewState({ latDeg: 44.9778, lonDeg: -93.265, pitchDeg: 65, headingDeg: 0, zoomMeters: 10_000 });
+    host.runtime.prepareFrame(15); host.runtime.afterFrame(15, false);
+    expect(sphereMesh!.isEnabled()).toBe(false);
+    expect(reliefMesh!.isEnabled()).toBe(false);
+    expect(host.runtime.getFallbackSurfaceDecision?.()).toMatchObject({
+      representation: "sky",
+      canShowAnyway: true,
+    });
+
+    // Clicking Show anyway enables real global relief (labeled approximate) and keeps sphere off.
+    host.runtime.setFallbackShowAnyway?.(true);
+    expect(reliefMesh!.isEnabled()).toBe(true);
+    expect(sphereMesh!.isEnabled()).toBe(false);
+    expect(host.runtime.getFallbackSurfaceDecision?.()).toMatchObject({
+      representation: "global-relief",
+      approximate: true,
+      canShowAnyway: false,
+    });
+
+    // Moving underground clears the override automatically and hides both meshes.
+    host.runtime.setViewState({ latDeg: 44.9778, lonDeg: -93.265, pitchDeg: 1, headingDeg: 0, zoomMeters: 25 });
+    host.runtime.prepareFrame(18); host.runtime.afterFrame(18, false);
+    expect(host.runtime.getFallbackShowAnyway?.()).toBe(false);
+    expect(reliefMesh!.isEnabled()).toBe(false);
+    expect(sphereMesh!.isEnabled()).toBe(false);
+
+    // At high altitude inside Mercator coverage, real global relief beats the featureless sphere.
+    host.settings.set("map.preview.sphereMinClearanceM", 0);
+    host.runtime.setViewState({ latDeg: 0, lonDeg: 0, pitchDeg: 89, headingDeg: 0, zoomMeters: 20_000_000 });
+    host.runtime.prepareFrame(25); host.runtime.afterFrame(25, false);
+    expect(host.runtime.getFallbackSurfaceDecision?.()?.representation).toBe("global-relief");
+    expect(reliefMesh!.isEnabled()).toBe(true);
+    expect(sphereMesh!.isEnabled()).toBe(false);
+
+    // Beyond Web Mercator polar coverage (|lat| > 85.051°), relief is withheld and sphere guard applies.
+    host.runtime.setViewState({ latDeg: 89, lonDeg: 0, pitchDeg: 89, headingDeg: 0, zoomMeters: 20_000_000 });
+    host.runtime.prepareFrame(30); host.runtime.afterFrame(30, false);
+    expect(host.runtime.getFallbackSurfaceDecision?.()?.representation).toBe("sphere");
+    expect(reliefMesh!.isEnabled()).toBe(false);
+    expect(sphereMesh!.isEnabled()).toBe(true);
+
+    // Raising map.preview.sphereMinClearanceM above polar altitude hides the sphere immediately (live update).
+    host.settings.set("map.preview.sphereMinClearanceM", 2_000_000);
+    host.runtime.setViewState({ latDeg: 89, lonDeg: 0, pitchDeg: 89, headingDeg: 0, zoomMeters: 1_500_000 });
+    host.runtime.prepareFrame(40); host.runtime.afterFrame(40, false);
+    expect(sphereMesh!.isEnabled()).toBe(false);
+    expect(reliefMesh!.isEnabled()).toBe(false);
+    expect(host.runtime.getFallbackSurfaceDecision?.()).toMatchObject({ representation: "sky" });
+
+    expect(decisions.length).toBeGreaterThan(3);
+    unsubscribe?.();
+  } finally { host.disposeHost(); }
+});
+
+it("keeps fallback policy active over land when only distant non-covering raster tiles are visible", () => {
+  const imageRequests: Array<{ url: string; load(): void }> = [];
+  const host = createGlobeHostFixture(document, defaults => ({
+    external: undefined,
+    preferGoogleTiles: false,
+    googleApiKey: null,
+    rasterImagery: "legacy",
+    mapPorts: {
+      ...defaults.mapPorts,
+      raster: {
+        ...defaults.mapPorts.raster,
+        loadMapTexture: (url, scene, onLoad) => {
+          imageRequests.push({ url, load: onLoad });
+          return new Texture(null, scene);
+        },
+        attachTerrainLighting: () => ({}) as ReturnType<typeof defaults.mapPorts.raster.attachTerrainLighting>,
+        createTerrainLoader: () => ({
+          dispose() {},
+          getMetrics: () => ({ active: 0, decoding: 0, queued: 0, decodedBytes: 0 }),
+          setPaused() {},
+          load: () => new Promise(() => {}),
+          loadPatch: () => new Promise(() => {}),
+        }),
+      },
+    },
+  }));
+  try {
+    host.settings.set("map.ocean", "off");
+    const raster = { ...RASTER_BASE_MAP_SOURCES[0], minZoom: 2, maxZoom: 2 };
+    host.runtime.setMapSource(raster);
+    host.runtime.setViewState({ latDeg: 44.9778, lonDeg: -93.265, pitchDeg: 65, headingDeg: 0, zoomMeters: 10_000 });
+    host.runtime.prepareFrame(10); host.runtime.afterFrame(10, false);
+
+    // Minneapolis (44.9778, -93.265) lies inside z=2 tile (x=0, y=1); ArcGIS {z}/{y}/{x} is /2/1/0.
+    const isMinneapolis = (url: string) => /\/2\/1\/0(?:\D|$)/.test(url);
+    const distant = imageRequests.filter(req => !isMinneapolis(req.url));
+    const local = imageRequests.filter(req => isMinneapolis(req.url));
+    expect(distant.length).toBeGreaterThan(0);
+    expect(local.length).toBeGreaterThan(0);
+    distant[0].load();
+    host.runtime.prepareFrame(20); host.runtime.afterFrame(20, false);
+
+    expect(host.runtime.getTileMetrics()?.visibleTiles ?? 0).toBeGreaterThanOrEqual(1);
+    expect(host.runtime.getFallbackSurfaceDecision?.()).toMatchObject({ representation: "sky", canShowAnyway: true });
+
+    host.runtime.setFallbackShowAnyway?.(true);
+    expect(host.runtime.getFallbackSurfaceDecision?.()).toMatchObject({
+      representation: "global-relief",
+      approximate: true,
+    });
+    expect(host.scene.getMeshByName("fallback-global-relief")?.isEnabled()).toBe(true);
+
+    // Once the tile actually covering Minneapolis loads, fallback retires cleanly.
+    local.forEach(req => req.load());
+    host.runtime.prepareFrame(30); host.runtime.afterFrame(30, false);
+    expect(host.runtime.getFallbackSurfaceDecision?.()).toBeNull();
+    expect(host.runtime.getFallbackShowAnyway?.()).toBe(false);
+    expect(host.scene.getMeshByName("fallback-global-relief")?.isEnabled()).toBe(false);
+  } finally { host.disposeHost(); }
+});
+
+it("does not re-queue prepareWork while no map runtime is active or while suspended", () => {
+  const host = createLocalSurfaceHost(document);
+  try {
+    // Enter fallback without any active Google/raster tiles runtime.
+    host.runtime.setMapSource("google");
+    host.tiles().emit("load-error", { error: new Error("Synthetic outage"), url: "https://fixture.invalid/root.json" });
+    host.runtime.prepareWork(100);
+    expect(host.runtime.shouldKeepRendering()).toBe(false);
   } finally { host.disposeHost(); }
 });

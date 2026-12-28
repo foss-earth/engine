@@ -286,12 +286,15 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
   };
   const wakeManaged = (): void => { if (!disposed) try { options.requestRender(); } catch (error) { reportManaged(error); } };
 
-  /** The largest atlas the budget and the renderer allow. */
-  const allocate = (overlap = false): { layout: ImageryAtlasLayout; atlas: ImageryAtlas } | { error: string } => {
+  const MIN_ATLAS_BYTES = 32 * MiB;
+  const tryAllocate = (
+    maxBytes: number,
+    overlap: boolean,
+  ): { layout: ImageryAtlasLayout; atlas: ImageryAtlas } | { error: string; poolRefused?: boolean; permanent?: boolean } => {
     // A managed table swap uses an unbound second physical block for each
     // configured logical patch, entirely inside the existing GPU byte budget.
-    const nextLayout = planAtlasForBackend(capabilities, limits.gpuBytes, tuning.tablePatches * (managed ? 2 : 1));
-    if (!nextLayout) return { error: "This renderer cannot hold the imagery atlas." };
+    const nextLayout = planAtlasForBackend(capabilities, maxBytes, tuning.tablePatches * (managed ? 2 : 1));
+    if (!nextLayout) return { error: "This renderer cannot hold the imagery atlas.", permanent: true };
     try {
       return { layout: nextLayout, atlas: createImageryAtlas(options.scene, nextLayout, tuning.anisotropy, device, managed ? {
         generation: () => managed.generation(), reserveGpu: (bytes, label, flags) => managed.reserveGpu(bytes, label, flags),
@@ -300,8 +303,49 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
         overlap, requestRender: wakeManaged, onError: reportManaged,
       } : undefined) };
     } catch (error) {
-      return { error: `The imagery atlas could not be created: ${error instanceof Error ? error.message : String(error)}` };
+      const message = error instanceof Error ? error.message : String(error);
+      const permanent = /whole-batch|generation changed/.test(message);
+      const poolRefused = /Shared GPU admission refused/.test(message);
+      return { error: `The imagery atlas could not be created: ${message}`, poolRefused, permanent };
     }
+  };
+
+  /**
+   * The largest atlas the budget and the renderer allow. Under GPU memory or
+   * shared-pool pressure, steps down monotonically toward 32 MiB instead of
+   * failing completely (never shrinking an existing atlas on an upward budget change).
+   */
+  const allocate = (
+    overlap = false,
+    policy: { allowStepDown: boolean; minBytes?: number } = { allowStepDown: true },
+  ): { layout: ImageryAtlasLayout; atlas: ImageryAtlas; downgradedNote: string | null } | { error: string } => {
+    const requestedBytes = limits.gpuBytes;
+    const firstAttempt = tryAllocate(requestedBytes, overlap);
+    if (!("error" in firstAttempt)) return { ...firstAttempt, downgradedNote: null };
+    if (!policy.allowStepDown || firstAttempt.permanent || requestedBytes <= MIN_ATLAS_BYTES) {
+      return { error: firstAttempt.error };
+    }
+    const floorBytes = Math.max(MIN_ATLAS_BYTES, policy.minBytes ?? MIN_ATLAS_BYTES);
+    let candidate = requestedBytes;
+    const factor = firstAttempt.poolRefused ? 0.75 : 0.5;
+    while (candidate > floorBytes) {
+      const stepped = Math.min(candidate - 8 * MiB, Math.floor((candidate * factor) / MiB) * MiB);
+      const nextBytes = Math.max(floorBytes, stepped);
+      if (nextBytes >= candidate) break;
+      candidate = nextBytes;
+      if (policy.minBytes !== undefined && candidate <= policy.minBytes) break;
+      const attempt = tryAllocate(candidate, overlap);
+      if (!("error" in attempt)) {
+        const requestedMiB = Math.round(requestedBytes / MiB);
+        const actualMiB = Math.round(attempt.layout.estimatedBytes / MiB);
+        return {
+          ...attempt,
+          downgradedNote: `Requested ${requestedMiB} MiB could not be allocated (${firstAttempt.error}). Using ${actualMiB} MiB instead.`,
+        };
+      }
+      if (attempt.permanent) break;
+    }
+    return { error: firstAttempt.error };
   };
   let layout: ImageryAtlasLayout | null = null;
   let atlas: ImageryAtlas | null = null;
@@ -309,13 +353,13 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
   let retiredAtlas: ImageryAtlas | null = null;
   let allocationError: string | null = null;
   let unsupportedReason: string | null = null;
-  const first = allocate();
+  const first = allocate(false, { allowStepDown: true });
   if ("error" in first) { unsupportedReason = first.error; if (managed) { pendingReallocation = "page-tables"; capacityBlocked = true; } }
-  else ({ layout, atlas } = first);
+  else { ({ layout, atlas } = first); allocationError = first.downgradedNote; }
   const backendLimited = capabilities.backend === "webgl" && !capabilities.explicitGradients;
   // A texture-size cap can hold the atlas well below the budget; a memory
-  // limit that follows is then the renderer's.
-  const atlasCappedByBackend = (): boolean => layout !== null && layout.estimatedBytes < limits.gpuBytes * 0.75;
+  // limit that follows is then the renderer's (distinct from allocation pressure).
+  const atlasCappedByBackend = (): boolean => layout !== null && allocationError === null && layout.estimatedBytes < limits.gpuBytes * 0.75;
   /** Pages the budget allows selection to use inside the atlas. */
   const pageBudget = (): number => {
     const capacity = atlas?.capacity ?? 0;
@@ -1042,14 +1086,19 @@ export function createImageryRuntime(options: ImageryRuntimeOptions): ImageryRun
    */
   function reallocate(reason: "gpu-budget" | "page-tables" | "source"): void {
     if (!atlas && !managed) return;
-    const next = allocate(managed ? atlas !== null || managedRetired.size > 0 : false);
+    const currentEstimatedBytes = layout?.estimatedBytes ?? 0;
+    const isUpwardBudgetChange = reason === "gpu-budget" && currentEstimatedBytes > 0 && limits.gpuBytes > currentEstimatedBytes;
+    const next = allocate(
+      managed ? atlas !== null || managedRetired.size > 0 : false,
+      { allowStepDown: true, minBytes: isUpwardBudgetChange ? currentEstimatedBytes : undefined },
+    );
     if ("error" in next) {
       allocationError = `${next.error} The atlas stays at ${Math.round((layout?.estimatedBytes ?? 0) / MiB)} MiB.`;
       if (managed) { pendingReallocation = reason; capacityBlocked = true; capacityKey = managed.capacityKey(); }
       options.onFeedback?.();
       return;
     }
-    allocationError = null; pendingReallocation = null;
+    allocationError = next.downgradedNote; pendingReallocation = null;
     if (reason !== "source") reload = reason === "gpu-budget"
       ? { cause: "reload", reason, parameter: "map.imagery.gpuBudget", value: limits.gpuBytes / MiB }
       : { cause: "reload", reason, parameter: "map.imagery.pageTablePatches", value: tuning.tablePatches };

@@ -39,7 +39,7 @@ import {
   type StagedTerrainPositions,
 } from "./meshRefinement.js";
 import type { GlobeViewState } from "../view.js";
-import { lonLatToMercator, mercatorX, mercatorY, tileContains } from "../terrain/imagery/imageryGeometry.js";
+import { WEB_MERCATOR_MAX_LAT_DEG, lonLatToMercator, mercatorX, mercatorY, tileContains } from "../terrain/imagery/imageryGeometry.js";
 import { createImageryRuntime, type ImageryDiagnostics, type ImageryFocusRequest, type ImageryRuntime, type ImageryRuntimeOptions } from "./imagery/createImageryRuntime.js";
 import { IMAGERY_TABLE_MAX_CELLS_LOG2 } from "../terrain/imagery/imageryAtlasLayout.js";
 import type { Material, MaterialPluginBase } from "@babylonjs/core";
@@ -47,6 +47,7 @@ import type { ImageryLoader } from "../terrain/imagery/imageryResidency.js";
 import type { RasterBaseMapSource } from "../map/rasterBaseMaps.js";
 import type { SettingsRegistry } from "@g-ai/tabs-ui/settings";
 import { IMAGERY_LIMIT_IDS, IMAGERY_TUNING_IDS, imageryLimitsFrom, imageryTuningFrom } from "../settings/imageryParameters.js";
+import { attachTerrainDecal } from "./terrainDecal.js";
 import { attachTerrainRegionHighlight } from "./terrainRegionHighlight.js";
 import { OceanSurfaceMaterialPlugin, type OceanSurfaceMode } from "./imagery/oceanSurfacePlugin.js";
 import {
@@ -227,6 +228,8 @@ export interface RasterTilesRuntime {
   getMetrics(): RasterTileMetrics;
   /** Visible loaded tiles split into sea and land, using the same filter as `getMetrics`. */
   getVisibleSurfaceCounts(): { sea: number; land: number };
+  /** True when an enabled, loaded, non-failed imagery tile covers the given WGS84 coordinate. */
+  hasVisibleCoverageAt(latDeg: number, lonDeg: number): boolean;
   /**
    * The region's tiles at a tier's elevation level, or at the finest the
    * elevation source and the finest terrain level allow. `outline` receives
@@ -534,6 +537,7 @@ function createTileRecord(
   options.attachTerrainLighting(material);
   // Its surface inside a shown aircraft region is tinted red.
   attachTerrainRegionHighlight(material);
+  attachTerrainDecal(material);
   const record: RasterTileRecord = {
     key,
     tile,
@@ -1583,6 +1587,14 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
 
   let imageryRuntime: ImageryRuntime | null = null;
   let imageryUnavailableReason: string | null = null;
+  let lastGpuBudgetNote: string | null = null;
+  const syncGpuBudgetNote = (): void => {
+    if (!imageryRuntime) return;
+    const nextNote = imageryRuntime.getDiagnostics().allocationError;
+    if (nextNote === lastGpuBudgetNote) return;
+    lastGpuBudgetNote = nextNote;
+    settings.setNote("map.imagery.gpuBudget", nextNote);
+  };
   try { if (options.imagery === "atlas") {
     const created = createImageryRuntime({
       ...options.imageryPorts, now: options.nowMs, after: options.after, log: options.log,
@@ -1600,7 +1612,10 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
       requestRender: requestWork,
       onDownloadBytes: options.onDownloadBytes,
       onError: (error, url) => options.onLoadError?.(error, url),
-      onFeedback: () => options.onDetailFeedback?.(),
+      onFeedback: () => {
+        syncGpuBudgetNote();
+        options.onDetailFeedback?.();
+      },
       onCoverageChange: () => {
         for (const record of cache.values()) {
           record.refreshImagery();
@@ -1617,6 +1632,7 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
       // Explicit managed admission never silently falls back to hidden native
       // per-tile allocation. Keep its truthful unavailable/retry feedback.
       imageryRuntime = created;
+      syncGpuBudgetNote();
       if (settings.has("map.imagery.showPredictions") && settings.get("map.imagery.showPredictions") === true) created.setPredictionVisible(true);
     } else {
       // Report it rather than hide it: the map still draws, but detail is unavailable.
@@ -1685,7 +1701,7 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
     if (newLimits) { appliedLimits = JSON.stringify(limits); imageryRuntime?.setLimits(limits); }
     if (newTuning) { appliedTuning = JSON.stringify(tuning); imageryRuntime?.setTuning(tuning); }
     // A budget the renderer could not allocate says so where it was changed.
-    if ((newLimits || newTuning) && imageryRuntime) settings.setNote("map.imagery.gpuBudget", imageryRuntime.getDiagnostics().allocationError);
+    if ((newLimits || newTuning) && imageryRuntime) syncGpuBudgetNote();
     if (changed.has("map.imagery.showPredictions")) imageryRuntime?.setPredictionVisible(settings.get("map.imagery.showPredictions") === true);
     if (changed.has("map.imagery.anisotropy")) {
       const samples = Math.round(setting("map.imagery.anisotropy"));
@@ -1810,6 +1826,19 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
     return { sea, land };
   }
 
+  function hasVisibleCoverageAt(latDeg: number, lonDeg: number): boolean {
+    if (!Number.isFinite(latDeg) || !Number.isFinite(lonDeg)) return false;
+    if (Math.abs(latDeg) > WEB_MERCATOR_MAX_LAT_DEG) return false;
+    if (visibleLevels.length === 0) return false;
+    const z = Math.min(visibleLevels[0], 26);
+    const n = 2 ** z;
+    const at = lonLatToMercator(lonDeg, latDeg);
+    const x = ((Math.floor(at.x * n) % n) + n) % n;
+    const y = Math.max(0, Math.min(n - 1, Math.floor(at.y * n)));
+    const record = coveringVisibleRecord({ z, x, y });
+    return Boolean(record && record.mesh.isEnabled() && record.loaded && !record.failed && !record.elevationOnly);
+  }
+
   function beginLoad(): void {
     loadingCount += 1;
     if (!loadCycleActive) {
@@ -1829,12 +1858,39 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
   // Failed loads are requested again through tile selection, which otherwise
   // runs only when the camera moves. Terrain preparation holds it still.
   let nextRetryAt = Infinity;
+  let scheduledRetryAt = Infinity;
   let retryTimer: (() => void) | undefined;
+  let selectionTimer: (() => void) | undefined;
+  function clearSelectionTimer(): void {
+    const stop = selectionTimer;
+    selectionTimer = undefined;
+    stop?.();
+  }
+  function clearRetryTimer(): void {
+    const stop = retryTimer;
+    retryTimer = undefined;
+    scheduledRetryAt = Infinity;
+    stop?.();
+  }
+  function scheduleSelectionReselect(at: number): void {
+    if (disposed || suspended || selectionTimer) return;
+    selectionTimer = options.after(() => {
+      selectionTimer = undefined;
+      if (!disposed && !suspended) requestWork();
+    }, Math.max(0, at - options.nowMs()));
+  }
   function scheduleRetry(at: number): void {
-    if (disposed || at >= nextRetryAt) return;
-    nextRetryAt = at;
-    retryTimer?.();
-    retryTimer = options.after(() => { retryTimer = undefined; requestWork(); }, Math.max(0, at - options.nowMs()));
+    if (disposed) return;
+    if (at < nextRetryAt) nextRetryAt = at;
+    if (suspended) return;
+    if (retryTimer && at >= scheduledRetryAt) return;
+    clearRetryTimer();
+    scheduledRetryAt = at;
+    retryTimer = options.after(() => {
+      retryTimer = undefined;
+      scheduledRetryAt = Infinity;
+      if (!disposed && !suspended) requestWork();
+    }, Math.max(0, at - options.nowMs()));
   }
 
   function finishLoad(record: RasterTileRecord): void {
@@ -2346,6 +2402,7 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
   }
 
   function selectTiles(view: ImageryView | null, focus: TerrainFocus | null, refine: TerrainRefinePoint | null, proximity: TerrainProximityConfig | undefined): void {
+    clearSelectionTimer();
     selectionDirty = false;
     selectedSinceDrop = true;
     heightsArrived = false;
@@ -2566,13 +2623,15 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
         || refineChanged(selectedRefine, refine) || proximityChanged(selectedProximity, proximity);
       if (selectionDirty || retryDue || terrainTarget() !== selectedTarget) {
         nextRetryAt = Infinity;
+        clearRetryTimer();
         selectTiles(view, focus, refine, proximity);
       } else if (moved || heightsArrived) {
         // While the view moves or heights arrive, select at most every
         // interval; the view it stops at, and the last heights, are always
-        // selected for.
-        if (now - selectedAt >= setting("map.terrain.reselectWhileMoving")) selectTiles(view, focus, refine, proximity);
-        else requestWork();
+        // selected for via one cancellable deadline instead of polling each frame.
+        const interval = setting("map.terrain.reselectWhileMoving");
+        if (now - selectedAt >= interval) selectTiles(view, focus, refine, proximity);
+        else scheduleSelectionReselect(selectedAt + interval);
       }
       prepareHiddenTerrain();
       if (visibilityDirty) recomputeVisibility();
@@ -2634,9 +2693,13 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
       if (suspended === next || disposed) return;
       suspended = next;
       terrain.setPaused(next);
-      if (next) imageryRuntime?.resetPrediction();
-      if (!next) {
+      if (next) {
+        clearSelectionTimer();
+        clearRetryTimer();
+        imageryRuntime?.resetPrediction();
+      } else {
         selectionDirty = true;
+        if (nextRetryAt !== Infinity) scheduleRetry(nextRetryAt);
         options.requestRender?.();
       }
       options.onSurfaceChange?.("status");
@@ -2665,6 +2728,7 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
     },
     getMetrics,
     getVisibleSurfaceCounts,
+    hasVisibleCoverageAt,
     getRevision: () => revision,
     getDrawRevision: drawRevision,
     setDetailTarget(offset): void {
@@ -2724,9 +2788,11 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
       work.close();
       disposed = true;
       revision += 1;
-      const records = [...cache.values()], retired = [...retiredMeshes], ownedImagery = imageryRuntime, stopRetry = retryTimer;
+      const records = [...cache.values()], retired = [...retiredMeshes], ownedImagery = imageryRuntime;
+      clearSelectionTimer();
+      clearRetryTimer();
       retiredMeshes.clear();
-      imageryRuntime = null; retryTimer = undefined;
+      imageryRuntime = null;
       for (const record of records) record.settled = true;
       cache.clear();
       visibleRecords = [];
@@ -2745,7 +2811,7 @@ export function createRasterTilesRuntime(options: RasterTilesRuntimeOptions): Se
         unsubscribeSettings, unsubscribeCoastline, () => hydroCache.dispose(), () => setTerrainHillshadeEnabled(options.scene, false), () => terrain.dispose(), () => ownedImagery?.dispose(), () => meshWorkers?.dispose(), () => heightBatches?.dispose(),
         ...records.map(record => () => disposeTile(record)),
         ...retired.map(mesh => () => mesh.dispose()),
-        () => surfaceSampler.setCoverage([]), () => surfaceSampler.clearDecodedGrids(), () => stopRetry?.(),
+        () => surfaceSampler.setCoverage([]), () => surfaceSampler.clearDecodedGrids(),
         () => options.onSurfaceChange?.("disposed"),
       ], "Raster runtime cleanup failed."); } catch (error) { work.recordCleanupFailure(error); throw error; }
     },

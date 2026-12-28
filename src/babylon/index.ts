@@ -1,3 +1,5 @@
+export { hasTerrainDecalSurface, setTerrainDecal, type TerrainDecal } from "./terrainDecal.js";
+export { packTerrainStrokes, type TerrainStroke, type TerrainStrokeStyle } from "./terrainStrokes.js";
 export { createSurfaceQuery } from "./surfaceQuery.js";
 export type { CurrentDisplayedSurface, CurrentSurfaceObservation, CurrentSurfaceReadiness, SurfaceLocality, SurfaceLocation } from "../surface/currentReadiness.js";
 export { CameraController, type CameraControllerPorts, type OrbitTargetHeightOptions } from "./cameraState.js";
