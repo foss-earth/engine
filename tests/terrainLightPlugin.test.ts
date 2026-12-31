@@ -1,4 +1,15 @@
-import { FreeCamera, NullEngine, OpenPBRMaterial, PBRMaterial, PBRMetallicRoughnessMaterial, Scene, ShaderLanguage, StandardMaterial, Vector3, type BaseTexture, type Material, type UniformBuffer } from "@babylonjs/core";
+import { FreeCamera } from "@babylonjs/core/Cameras/freeCamera.js";
+import { NullEngine } from "@babylonjs/core/Engines/nullEngine.js";
+import { OpenPBRMaterial } from "@babylonjs/core/Materials/PBR/openpbrMaterial.js";
+import { PBRMaterial } from "@babylonjs/core/Materials/PBR/pbrMaterial.js";
+import { PBRMetallicRoughnessMaterial } from "@babylonjs/core/Materials/PBR/pbrMetallicRoughnessMaterial.js";
+import type { BaseTexture } from "@babylonjs/core/Materials/Textures/baseTexture.js";
+import type { Material } from "@babylonjs/core/Materials/material.js";
+import { ShaderLanguage } from "@babylonjs/core/Materials/shaderLanguage.js";
+import { StandardMaterial } from "@babylonjs/core/Materials/standardMaterial.js";
+import type { UniformBuffer } from "@babylonjs/core/Materials/uniformBuffer.js";
+import { Vector3 } from "@babylonjs/core/Maths/math.vector.js";
+import { Scene } from "@babylonjs/core/scene.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEG_TO_RAD, geodeticToEcef, WGS84_E2 } from "../src/camera/cameraMath.js";
 import { mercatorXY, nightPixelAt } from "@foss-earth/sky";
@@ -651,6 +662,10 @@ terrainNight *= (1.0 - terrainOceanMaskFactor);
       expect(defs).toContain("azimuthFraction");
       expect(defs).toContain("orbitBlend");
       expect(defs).toContain("smoothstep(6471000.0, 6671000.0, liveRadius)");
+      expect(defs).toContain("terrainAerialParams.w > 1.5");
+      expect(defs).toContain("dot(closest - along * viewDir, sunDir)");
+      expect(defs).toContain("0.6 * surfaceSun / (0.2 + abs(surfaceSun))");
+      expect(defs).toContain("surfaceRow, 48.0, 5.0, 0.5 + 0.5 * nu");
     }
     // Packed aerial LUT bands jump discontinuously across azimuth boundaries;
     // WebGL2 must sample explicit LOD 0 so implicit derivatives/anisotropy never

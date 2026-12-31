@@ -1,15 +1,13 @@
-import {
-  MaterialDefines,
-  MaterialPluginBase,
-  ShaderLanguage,
-  StandardMaterial,
-  type AbstractEngine,
-  type BaseTexture,
-  type Material,
-  type Scene,
-  type SubMesh,
-  type UniformBuffer,
-} from "@babylonjs/core";
+import type { AbstractEngine } from "@babylonjs/core/Engines/abstractEngine.js";
+import type { BaseTexture } from "@babylonjs/core/Materials/Textures/baseTexture.js";
+import type { Material } from "@babylonjs/core/Materials/material.js";
+import { MaterialDefines } from "@babylonjs/core/Materials/materialDefines.js";
+import { MaterialPluginBase } from "@babylonjs/core/Materials/materialPluginBase.js";
+import { ShaderLanguage } from "@babylonjs/core/Materials/shaderLanguage.js";
+import { StandardMaterial } from "@babylonjs/core/Materials/standardMaterial.js";
+import type { UniformBuffer } from "@babylonjs/core/Materials/uniformBuffer.js";
+import type { SubMesh } from "@babylonjs/core/Meshes/subMesh.js";
+import type { Scene } from "@babylonjs/core/scene.js";
 import { WGS84_E2 } from "../../camera/cameraMath.js";
 
 
@@ -45,7 +43,7 @@ export interface TerrainLightingAdapter {
 }
 
 export interface TerrainAerialPerspective {
-  /** RGBA16F transfer lookup with 64 view-zenith rows per band and 32 distance samples. */
+  /** Phase-factored RGBA16F atlas, with distance or local solar elevation along each row. */
   lutTexture: BaseTexture;
   /** Observer position in scene coordinates before floating-origin subtraction, m. */
   eyePosition: Vec3;
@@ -55,7 +53,8 @@ export interface TerrainAerialPerspective {
   eyeUp: Vec3;
   /** Unit vector toward the Sun in scene coordinates. */
   sunDirection: Vec3;
-  /** [builtEyeRadiusMeters, builtHorizonMu, solarIlluminanceOverWhiteDivFp16, clusterEndFlag]. */
+  /** [builtEyeRadiusMeters, builtHorizonMu, solarIlluminanceOverWhiteDivFp16, layout].
+   * Layout 0 is finite, 1 is finite with denser descending samples, 2 is orbital terrain. */
   params: readonly [number, number, number, number];
 }
 /**
@@ -616,9 +615,9 @@ fn terrainNightRadiance(positionW: vec3f) -> f32 {
 }
 #endif`;
 
-// Must match AERIAL_CAMERA_LUT_LAYOUT in Sky: amortized phase-factored RGBA16F
-// LUT (32 distance slices × 64 view-zenith rows × (1 + 3·azimuths) bands,
-// 112 KiB in flight / 448 KiB above 10 km) sampled with zero per-pixel loops.
+// Matches Sky's AERIAL_CAMERA_LUT_LAYOUT. Finite paths use distance and
+// zenith. In orbit sample by solar elevation at the ground hit or tangent,
+// keeping the shadow aligned as the camera moves. Both use seven taps.
 const GLSL_AERIAL = `#ifdef TERRAIN_AERIAL_PERSPECTIVE
 uniform sampler2D terrainAerialLut;
 vec3 terrainSampleAerialLut(vec2 uv) {
@@ -627,6 +626,36 @@ vec3 terrainSampleAerialLut(vec2 uv) {
 #else
   return texture2D(terrainAerialLut, uv).rgb;
 #endif
+}
+vec3 terrainAerialTransfer(vec3 linearColor, float nu, float scale, float u, float rowF, float rows,
+    float azimuths, float azimuthFraction) {
+  float totalRows = rows * (1.0 + 3.0 * azimuths);
+  float bandStep = rows / totalRows;
+  float v0 = (rowF + 0.5) / totalRows;
+  float az = azimuthFraction * (azimuths - 1.0);
+  float lo = min(azimuths - 2.0, floor(az));
+  float hi = lo + 1.0;
+  float w = az - lo;
+  vec3 trans = terrainSampleAerialLut(vec2(u, v0));
+  vec3 rVal = mix(
+    terrainSampleAerialLut(vec2(u, v0 + (1.0 + lo) * bandStep)),
+    terrainSampleAerialLut(vec2(u, v0 + (1.0 + hi) * bandStep)),
+    w
+  );
+  vec3 mVal = mix(
+    terrainSampleAerialLut(vec2(u, v0 + (1.0 + azimuths + lo) * bandStep)),
+    terrainSampleAerialLut(vec2(u, v0 + (1.0 + azimuths + hi) * bandStep)),
+    w
+  );
+  vec3 msVal = mix(
+    terrainSampleAerialLut(vec2(u, v0 + (1.0 + 2.0 * azimuths + lo) * bandStep)),
+    terrainSampleAerialLut(vec2(u, v0 + (1.0 + 2.0 * azimuths + hi) * bandStep)),
+    w
+  );
+  float phaseR = 0.059683103659 * (1.0 + nu * nu);
+  float denomM = max(1.64 - 1.6 * nu, 1e-4);
+  float phaseM = 0.016277210089 * (1.0 + nu * nu) / (denomM * sqrt(denomM));
+  return linearColor * trans + max((rVal * phaseR + mVal * phaseM + msVal) * scale, vec3(0.0));
 }
 vec3 terrainApplyAerial(vec3 linearColor, vec3 positionW) {
   vec3 toFrag = positionW - terrainAerialEye.xyz;
@@ -642,6 +671,18 @@ vec3 terrainApplyAerial(vec3 linearColor, vec3 positionW) {
   vec3 sunDir = terrainAerialSunDir.xyz;
   float mu = clamp(dot(viewDir, up), -1.0, 1.0);
   float nu = clamp(dot(viewDir, sunDir), -1.0, 1.0);
+  if (terrainAerialParams.w > 1.5) {
+    vec3 closest = liveRadius * (up - mu * viewDir);
+    float impact = length(closest);
+    if (mu >= 0.0 || impact >= 6471000.0) { return linearColor; }
+    float along = sqrt(max(0.0, (6371000.0 - impact) * (6371000.0 + impact)));
+    float surfaceSun = clamp(dot(closest - along * viewDir, sunDir) / max(6371000.0, impact), -1.0, 1.0);
+    float solarU = 0.5 + 0.6 * surfaceSun / (0.2 + abs(surfaceSun));
+    float surfaceRow = 31.0 * (1.0 - sqrt(along / 6371000.0))
+      + 16.0 * sqrt(max(0.0, impact - 6371000.0) / 100000.0);
+    return terrainAerialTransfer(linearColor, nu, scale, (0.5 + 63.0 * solarU) / 64.0,
+      surfaceRow, 48.0, 5.0, 0.5 + 0.5 * nu);
+  }
   float muSun = clamp(dot(up, sunDir), -1.0, 1.0);
   float width = sqrt(max(0.0, (1.0 - mu * mu) * (1.0 - muSun * muSun)));
   float azimuthFraction = clamp(0.5 + 0.5 * (nu - mu * muSun) / max(width, 1e-6), 0.0, 1.0);
@@ -688,39 +729,43 @@ vec3 terrainApplyAerial(vec3 linearColor, vec3 positionW) {
   float uDist = isDesc ? (1.0 - sqrt(max(0.0, 1.0 - frac))) : frac;
   float u = (0.5 + uDist * 31.0) / 32.0;
   float azimuths = clusterEnd ? 9.0 : 2.0;
-  float totalRows = 64.0 * (1.0 + 3.0 * azimuths);
-  float bandStep = 64.0 / totalRows;
-  float v0 = (rowF + 0.5) / totalRows;
-  float az = azimuthFraction * (azimuths - 1.0);
-  float lo = min(azimuths - 2.0, floor(az));
-  float hi = lo + 1.0;
-  float w = az - lo;
-  vec3 trans = terrainSampleAerialLut(vec2(u, v0));
-  vec3 rVal = mix(
-    terrainSampleAerialLut(vec2(u, v0 + (1.0 + lo) * bandStep)),
-    terrainSampleAerialLut(vec2(u, v0 + (1.0 + hi) * bandStep)),
-    w
-  );
-  vec3 mVal = mix(
-    terrainSampleAerialLut(vec2(u, v0 + (1.0 + azimuths + lo) * bandStep)),
-    terrainSampleAerialLut(vec2(u, v0 + (1.0 + azimuths + hi) * bandStep)),
-    w
-  );
-  vec3 msVal = mix(
-    terrainSampleAerialLut(vec2(u, v0 + (1.0 + 2.0 * azimuths + lo) * bandStep)),
-    terrainSampleAerialLut(vec2(u, v0 + (1.0 + 2.0 * azimuths + hi) * bandStep)),
-    w
-  );
-  float phaseR = 0.059683103659 * (1.0 + nu * nu);
-  float denomM = max(1.64 - 1.6 * nu, 1e-4);
-  float phaseM = 0.016277210089 * (1.0 + nu * nu) / (denomM * sqrt(denomM));
-  return linearColor * trans + max((rVal * phaseR + mVal * phaseM + msVal) * scale, vec3(0.0));
+  return terrainAerialTransfer(linearColor, nu, scale, u, rowF, 64.0, azimuths, azimuthFraction);
 }
 #endif`;
 
 const WGSL_AERIAL = `#ifdef TERRAIN_AERIAL_PERSPECTIVE
 var terrainAerialLutSampler: sampler;
 var terrainAerialLut: texture_2d<f32>;
+fn terrainAerialTransfer(linearColor: vec3f, nu: f32, scale: f32, u: f32, rowF: f32, rows: f32,
+    azimuths: f32, azimuthFraction: f32) -> vec3f {
+  let totalRows = rows * (1.0 + 3.0 * azimuths);
+  let bandStep = rows / totalRows;
+  let v0 = (rowF + 0.5) / totalRows;
+  let az = azimuthFraction * (azimuths - 1.0);
+  let lo = min(azimuths - 2.0, floor(az));
+  let hi = lo + 1.0;
+  let w = az - lo;
+  let trans = textureSampleLevel(terrainAerialLut, terrainAerialLutSampler, vec2f(u, v0), 0.0).rgb;
+  let rVal = mix(
+    textureSampleLevel(terrainAerialLut, terrainAerialLutSampler, vec2f(u, v0 + (1.0 + lo) * bandStep), 0.0).rgb,
+    textureSampleLevel(terrainAerialLut, terrainAerialLutSampler, vec2f(u, v0 + (1.0 + hi) * bandStep), 0.0).rgb,
+    w
+  );
+  let mVal = mix(
+    textureSampleLevel(terrainAerialLut, terrainAerialLutSampler, vec2f(u, v0 + (1.0 + azimuths + lo) * bandStep), 0.0).rgb,
+    textureSampleLevel(terrainAerialLut, terrainAerialLutSampler, vec2f(u, v0 + (1.0 + azimuths + hi) * bandStep), 0.0).rgb,
+    w
+  );
+  let msVal = mix(
+    textureSampleLevel(terrainAerialLut, terrainAerialLutSampler, vec2f(u, v0 + (1.0 + 2.0 * azimuths + lo) * bandStep), 0.0).rgb,
+    textureSampleLevel(terrainAerialLut, terrainAerialLutSampler, vec2f(u, v0 + (1.0 + 2.0 * azimuths + hi) * bandStep), 0.0).rgb,
+    w
+  );
+  let phaseR = 0.059683103659 * (1.0 + nu * nu);
+  let denomM = max(1.64 - 1.6 * nu, 1e-4);
+  let phaseM = 0.016277210089 * (1.0 + nu * nu) / (denomM * sqrt(denomM));
+  return linearColor * trans + max((rVal * phaseR + mVal * phaseM + msVal) * scale, vec3f(0.0));
+}
 fn terrainApplyAerial(linearColor: vec3f, positionW: vec3f) -> vec3f {
   let toFrag = positionW - uniforms.terrainAerialEye.xyz;
   let dist = length(toFrag);
@@ -735,6 +780,18 @@ fn terrainApplyAerial(linearColor: vec3f, positionW: vec3f) -> vec3f {
   let sunDir = uniforms.terrainAerialSunDir.xyz;
   var mu = clamp(dot(viewDir, up), -1.0, 1.0);
   let nu = clamp(dot(viewDir, sunDir), -1.0, 1.0);
+  if (uniforms.terrainAerialParams.w > 1.5) {
+    let closest = liveRadius * (up - mu * viewDir);
+    let impact = length(closest);
+    if (mu >= 0.0 || impact >= 6471000.0) { return linearColor; }
+    let along = sqrt(max(0.0, (6371000.0 - impact) * (6371000.0 + impact)));
+    let surfaceSun = clamp(dot(closest - along * viewDir, sunDir) / max(6371000.0, impact), -1.0, 1.0);
+    let solarU = 0.5 + 0.6 * surfaceSun / (0.2 + abs(surfaceSun));
+    let surfaceRow = 31.0 * (1.0 - sqrt(along / 6371000.0))
+      + 16.0 * sqrt(max(0.0, impact - 6371000.0) / 100000.0);
+    return terrainAerialTransfer(linearColor, nu, scale, (0.5 + 63.0 * solarU) / 64.0,
+      surfaceRow, 48.0, 5.0, 0.5 + 0.5 * nu);
+  }
   let muSun = clamp(dot(up, sunDir), -1.0, 1.0);
   let width = sqrt(max(0.0, (1.0 - mu * mu) * (1.0 - muSun * muSun)));
   let azimuthFraction = clamp(0.5 + 0.5 * (nu - mu * muSun) / max(width, 1e-6), 0.0, 1.0);
@@ -787,33 +844,7 @@ fn terrainApplyAerial(linearColor: vec3f, positionW: vec3f) -> vec3f {
   let uDist = select(frac, 1.0 - sqrt(max(0.0, 1.0 - frac)), isDesc);
   let u = (0.5 + uDist * 31.0) / 32.0;
   let azimuths = select(2.0, 9.0, clusterEnd);
-  let totalRows = 64.0 * (1.0 + 3.0 * azimuths);
-  let bandStep = 64.0 / totalRows;
-  let v0 = (rowF + 0.5) / totalRows;
-  let az = azimuthFraction * (azimuths - 1.0);
-  let lo = min(azimuths - 2.0, floor(az));
-  let hi = lo + 1.0;
-  let w = az - lo;
-  let trans = textureSampleLevel(terrainAerialLut, terrainAerialLutSampler, vec2f(u, v0), 0.0).rgb;
-  let rVal = mix(
-    textureSampleLevel(terrainAerialLut, terrainAerialLutSampler, vec2f(u, v0 + (1.0 + lo) * bandStep), 0.0).rgb,
-    textureSampleLevel(terrainAerialLut, terrainAerialLutSampler, vec2f(u, v0 + (1.0 + hi) * bandStep), 0.0).rgb,
-    w
-  );
-  let mVal = mix(
-    textureSampleLevel(terrainAerialLut, terrainAerialLutSampler, vec2f(u, v0 + (1.0 + azimuths + lo) * bandStep), 0.0).rgb,
-    textureSampleLevel(terrainAerialLut, terrainAerialLutSampler, vec2f(u, v0 + (1.0 + azimuths + hi) * bandStep), 0.0).rgb,
-    w
-  );
-  let msVal = mix(
-    textureSampleLevel(terrainAerialLut, terrainAerialLutSampler, vec2f(u, v0 + (1.0 + 2.0 * azimuths + lo) * bandStep), 0.0).rgb,
-    textureSampleLevel(terrainAerialLut, terrainAerialLutSampler, vec2f(u, v0 + (1.0 + 2.0 * azimuths + hi) * bandStep), 0.0).rgb,
-    w
-  );
-  let phaseR = 0.059683103659 * (1.0 + nu * nu);
-  let denomM = max(1.64 - 1.6 * nu, 1e-4);
-  let phaseM = 0.016277210089 * (1.0 + nu * nu) / (denomM * sqrt(denomM));
-  return linearColor * trans + max((rVal * phaseR + mVal * phaseM + msVal) * scale, vec3f(0.0));
+  return terrainAerialTransfer(linearColor, nu, scale, u, rowF, 64.0, azimuths, azimuthFraction);
 }
 #endif`;
 
