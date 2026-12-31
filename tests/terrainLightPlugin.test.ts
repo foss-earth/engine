@@ -652,6 +652,12 @@ terrainNight *= (1.0 - terrainOceanMaskFactor);
       expect(defs).toContain("orbitBlend");
       expect(defs).toContain("smoothstep(6471000.0, 6671000.0, liveRadius)");
     }
+    // Packed aerial LUT bands jump discontinuously across azimuth boundaries;
+    // WebGL2 must sample explicit LOD 0 so implicit derivatives/anisotropy never
+    // bleed across bands and paint radial spokes around nadir.
+    expect(glslDefs).toContain("textureLod(terrainAerialLut, uv, 0.0)");
+    expect(glslDefs).toContain("textureLod(terrainNightMap,");
+    expect(wgslDefs).toContain("textureSampleLevel(terrainAerialLut,");
   });
 
   it("adds fog only when it is set: off, no define and no uniform written; on, each program written once per change", () => {

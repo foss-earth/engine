@@ -586,7 +586,12 @@ float terrainNightRadiance(vec3 positionW) {
   vec2 offset = tile - terrainNightWindow.xy;
   offset.x -= terrainNightWindow.z * floor(offset.x / terrainNightWindow.z);
   float inside = step(0.0, offset.y) * step(offset.x, terrainNightWindow.w) * step(offset.y, terrainNightWindow.w);
-  vec4 texel = texture2D(terrainNightMap, tile / terrainNightWindow.w);
+  vec4 texel =
+#ifdef WEBGL2
+    textureLod(terrainNightMap, tile / terrainNightWindow.w, 0.0);
+#else
+    texture2D(terrainNightMap, tile / terrainNightWindow.w);
+#endif
   float on = step(dot(p, terrainLightSun.xyz), terrainNightPicture.w * length(p));
   return max(texel.r * ${NIGHT.highByte} + texel.g * ${NIGHT.lowByte} - terrainNightLight.w, 0.0) * inside * on;
 }
@@ -616,6 +621,13 @@ fn terrainNightRadiance(positionW: vec3f) -> f32 {
 // 112 KiB in flight / 448 KiB above 10 km) sampled with zero per-pixel loops.
 const GLSL_AERIAL = `#ifdef TERRAIN_AERIAL_PERSPECTIVE
 uniform sampler2D terrainAerialLut;
+vec3 terrainSampleAerialLut(vec2 uv) {
+#ifdef WEBGL2
+  return textureLod(terrainAerialLut, uv, 0.0).rgb;
+#else
+  return texture2D(terrainAerialLut, uv).rgb;
+#endif
+}
 vec3 terrainApplyAerial(vec3 linearColor, vec3 positionW) {
   vec3 toFrag = positionW - terrainAerialEye.xyz;
   float dist = length(toFrag);
@@ -683,20 +695,20 @@ vec3 terrainApplyAerial(vec3 linearColor, vec3 positionW) {
   float lo = min(azimuths - 2.0, floor(az));
   float hi = lo + 1.0;
   float w = az - lo;
-  vec3 trans = texture2D(terrainAerialLut, vec2(u, v0)).rgb;
+  vec3 trans = terrainSampleAerialLut(vec2(u, v0));
   vec3 rVal = mix(
-    texture2D(terrainAerialLut, vec2(u, v0 + (1.0 + lo) * bandStep)).rgb,
-    texture2D(terrainAerialLut, vec2(u, v0 + (1.0 + hi) * bandStep)).rgb,
+    terrainSampleAerialLut(vec2(u, v0 + (1.0 + lo) * bandStep)),
+    terrainSampleAerialLut(vec2(u, v0 + (1.0 + hi) * bandStep)),
     w
   );
   vec3 mVal = mix(
-    texture2D(terrainAerialLut, vec2(u, v0 + (1.0 + azimuths + lo) * bandStep)).rgb,
-    texture2D(terrainAerialLut, vec2(u, v0 + (1.0 + azimuths + hi) * bandStep)).rgb,
+    terrainSampleAerialLut(vec2(u, v0 + (1.0 + azimuths + lo) * bandStep)),
+    terrainSampleAerialLut(vec2(u, v0 + (1.0 + azimuths + hi) * bandStep)),
     w
   );
   vec3 msVal = mix(
-    texture2D(terrainAerialLut, vec2(u, v0 + (1.0 + 2.0 * azimuths + lo) * bandStep)).rgb,
-    texture2D(terrainAerialLut, vec2(u, v0 + (1.0 + 2.0 * azimuths + hi) * bandStep)).rgb,
+    terrainSampleAerialLut(vec2(u, v0 + (1.0 + 2.0 * azimuths + lo) * bandStep)),
+    terrainSampleAerialLut(vec2(u, v0 + (1.0 + 2.0 * azimuths + hi) * bandStep)),
     w
   );
   float phaseR = 0.059683103659 * (1.0 + nu * nu);
